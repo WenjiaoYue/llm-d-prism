@@ -555,7 +555,7 @@ const PrismHome = ({ onNavigate }) => {
                                 <div className="flex items-center mb-2">
                                     <h3 className="text-sm font-bold text-slate-200 tracking-wide transition-colors group-hover:text-violet-400 select-none">Simulation</h3>
                                 </div>
-                                <p className="text-xs text-slate-400 leading-relaxed mb-2">Replay production chat, API calling, and coding traces against an inference endpoint.</p>
+                                <p className="text-xs text-slate-400 leading-relaxed mb-2">Replay production Chat, Tool &amp; API Use, and Code Generation traces against an inference endpoint.</p>
                             </div>
                             <span className="w-full py-1.5 bg-gradient-to-r from-violet-500 to-fuchsia-600 text-white rounded-lg font-medium text-[10px] flex items-center justify-center group-hover:from-violet-400 group-hover:to-fuchsia-500 shadow-[0_0_15px_rgba(139,92,246,0.2)] transform group-hover:scale-[1.02] transition-all cursor-pointer mt-auto">
                                 Launch <ArrowRight className="ml-1 h-3 w-3" />
