@@ -23,7 +23,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { oauthRouter, validateGitHubToken } from './oauth.ts';
 import { resultsRouter } from './results/index.ts';
-import { simulationRouter } from './simulation/index.ts';
+import { simulationProxyRouter } from './simulation-proxy.ts';
 import { storage } from './results/gcs.ts';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -54,7 +54,7 @@ app.use(express.urlencoded({ limit: '50mb', extended: true }));
 app.use(oauthRouter);
 app.use('/api', limiter);
 app.use(resultsRouter);
-app.use(simulationRouter);
+app.use(simulationProxyRouter);
 
 // Google Auth Client
 const auth = new GoogleAuth();
