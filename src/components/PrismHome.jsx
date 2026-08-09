@@ -354,7 +354,7 @@ const PrismHome = ({ onNavigate }) => {
                             </p>
                         </div>
                         
-                        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-4 w-full">
+                        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4 w-full">
                         {/* Card 1: Results Store */}
                         <div 
                             onClick={() => onNavigate('results-store')}
@@ -534,6 +534,33 @@ const PrismHome = ({ onNavigate }) => {
                                 Launch <ArrowRight className="ml-1 h-3 w-3" />
                             </button>
                         </div>
+
+                        {/* Card 6: Simulation */}
+                        <button
+                            type="button"
+                            onClick={() => onNavigate('simulation')}
+                            className="text-left bg-slate-900/60 shadow-xl border border-slate-800/80 hover:border-violet-500/25 rounded-xl p-3.5 hover:shadow-[0_8px_30px_rgba(139,92,246,0.08)] hover:-translate-y-1 transition-all duration-300 cursor-pointer flex flex-col justify-between h-full group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500/50"
+                        >
+                            <div>
+                                <div className="relative h-20 w-full mb-2 bg-slate-950/60 rounded-xl border border-slate-900 overflow-hidden flex items-center justify-center group-hover:border-violet-500/20 transition-all duration-300">
+                                    <div className="absolute inset-0 bg-[linear-gradient(to_right,#0f172a_1px,transparent_1px),linear-gradient(to_bottom,#0f172a_1px,transparent_1px)] bg-[size:8px_8px] opacity-50" />
+                                    <svg className="w-full h-full p-2.5 relative z-10" viewBox="0 0 160 50" fill="none">
+                                        <path d="M18 34 C 34 34, 37 12, 52 12 S 70 38, 84 30 S 99 15, 112 18 S 126 33, 142 20" stroke="#8b5cf6" strokeWidth="1.8" fill="none" strokeLinecap="round" />
+                                        <path d="M18 40 H142" stroke="rgba(255,255,255,0.08)" />
+                                        <circle cx="52" cy="12" r="3" fill="#a78bfa" className="animate-pulse" />
+                                        <circle cx="112" cy="18" r="3" fill="#d946ef" />
+                                        <path d="M25 9 V40 M62 9 V40 M99 9 V40 M136 9 V40" stroke="rgba(139,92,246,0.12)" strokeDasharray="2 3" />
+                                    </svg>
+                                </div>
+                                <div className="flex items-center mb-2">
+                                    <h3 className="text-sm font-bold text-slate-200 tracking-wide transition-colors group-hover:text-violet-400 select-none">Simulation</h3>
+                                </div>
+                                <p className="text-xs text-slate-400 leading-relaxed mb-2">Replay production chat, API calling, and coding traces against an inference endpoint.</p>
+                            </div>
+                            <span className="w-full py-1.5 bg-gradient-to-r from-violet-500 to-fuchsia-600 text-white rounded-lg font-medium text-[10px] flex items-center justify-center group-hover:from-violet-400 group-hover:to-fuchsia-500 shadow-[0_0_15px_rgba(139,92,246,0.2)] transform group-hover:scale-[1.02] transition-all cursor-pointer mt-auto">
+                                Launch <ArrowRight className="ml-1 h-3 w-3" />
+                            </span>
+                        </button>
                     </div>
                 </div>
             </section>

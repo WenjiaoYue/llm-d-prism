@@ -31,6 +31,10 @@ Prism helps you choose, configure and optimize the right AI inference infrastruc
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for general development guidelines, coding standards, and how to submit changes.
 
+The Utility Suite also includes trace-driven **Simulation** for OpenAI-compatible
+endpoints. See the [Simulation Runner design and setup guide](docs/simulation-runner-design.md)
+for its API schemas, trace storage, and AIPerf/Trace-Replayer installation.
+
 ## Setup & Deployment
 
 ### Local Development

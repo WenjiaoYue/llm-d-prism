@@ -75,11 +75,17 @@ const STATUS_MAP = {
 };
 
 // Status is never conveyed by color alone: the chip always carries a dot + label.
-export function StatusChip({ status, label, size = 'sm', className, ...props }) {
+export function StatusChip({ status, label, size = 'sm', className, pulse = false, ...props }) {
     const meta = STATUS_MAP[status] || { tone: 'neutral', label: status };
     return (
         <Badge tone={meta.tone} size={size} className={className} {...props}>
-            <span className="w-1.5 h-1.5 rounded-full bg-current shrink-0" aria-hidden="true" />
+            <span
+                className={cn(
+                    'w-1.5 h-1.5 rounded-full bg-current shrink-0',
+                    pulse && 'motion-safe:animate-pulse [animation-duration:1.5s]'
+                )}
+                aria-hidden="true"
+            />
             {label || meta.label}
         </Badge>
     );

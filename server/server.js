@@ -23,6 +23,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { oauthRouter, validateGitHubToken } from './oauth.ts';
 import { resultsRouter } from './results/index.ts';
+import { simulationRouter } from './simulation/index.ts';
 import { storage } from './results/gcs.ts';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -35,24 +36,25 @@ const LOCAL_DIR = path.resolve(
 const app = express();
 const port = process.env.PORT || 3000;
 
-// Enable gzip compression
-app.use(compression());
-app.use(express.json({ limit: '50mb' }));
-app.use(express.urlencoded({ limit: '50mb', extended: true }));
-app.use(oauthRouter);
-app.use(resultsRouter);
-
 // Trust the first proxy (Cloud Run Load Balancer) to properly resolve X-Forwarded-For
 app.set('trust proxy', 1);
 
-// Rate Limiting: 200 requests per 15 minutes per IP
+// Apply API rate limiting before feature routers.
 const limiter = rateLimit({
     windowMs: 1 * 60 * 1000, // 1 minute
     max: 50000, // Effectively unlimited for local dev
     standardHeaders: true,
     legacyHeaders: false,
 });
+
+// Enable gzip compression
+app.use(compression());
+app.use(express.json({ limit: '50mb' }));
+app.use(express.urlencoded({ limit: '50mb', extended: true }));
+app.use(oauthRouter);
 app.use('/api', limiter);
+app.use(resultsRouter);
+app.use(simulationRouter);
 
 // Google Auth Client
 const auth = new GoogleAuth();
