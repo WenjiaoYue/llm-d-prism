@@ -17,7 +17,13 @@ import {
     Settings,
     Library,
     Blocks,
-    Server
+    Server,
+    Search,
+    Eye,
+    ActivitySquare,
+    FlaskConical,
+    Network,
+    ClipboardCheck
 } from 'lucide-react';
 import { cn } from '../utils/cn';
 
@@ -35,6 +41,18 @@ const MENU_GROUPS = [
             { id: 'pd-disaggregation', label: 'Prefill/decode disagg', icon: Split, view: 'pd-disaggregation', disabled: true },
             { id: 'wide-ep', label: 'Wide expert parallelism', icon: Brain, view: 'wide-ep', disabled: true },
             { id: 'agentic-serving', label: 'Agentic serving', icon: Compass, view: 'agentic-serving', separator: true }
+        ]
+    },
+    {
+        title: "Optimization",
+        optimization: true,
+        items: [
+            { id: 'optimization-cluster', label: 'Cluster overview', icon: Network, view: 'optimization-cluster' },
+            { id: 'optimization-observe', label: 'Observe', icon: Eye, view: 'optimization-observe' },
+            { id: 'optimization-evaluate', label: 'Evaluate', icon: Search, view: 'optimization-evaluate' },
+            { id: 'optimization-explore', label: 'Explore', icon: Compass, view: 'optimization-explore' },
+            { id: 'optimization-deploy', label: 'Plan & Deploy', icon: ClipboardCheck, view: 'optimization-deploy' },
+            { id: 'optimization-simulate', label: 'Simulate & TCO', icon: FlaskConical, view: 'optimization-simulate' }
         ]
     },
     {
@@ -95,10 +113,35 @@ const ITEM_THEMES = {
         activeBg: 'bg-gradient-to-r from-emerald-950/20 via-teal-950/10 to-slate-950/20 border-emerald-500/20 text-emerald-300',
         activeIcon: 'bg-gradient-to-br from-emerald-500 to-teal-500 text-white shadow-[0_0_15px_rgba(16,185,129,0.35)]',
         indicator: 'bg-gradient-to-b from-emerald-400 to-teal-500 shadow-[0_0_8px_rgba(16,185,129,0.6)]'
+    },
+    'optimization-evaluate': {
+        activeBg: 'bg-gradient-to-r from-sky-950/20 via-blue-950/10 to-slate-950/20 border-sky-500/20 text-sky-300',
+        activeIcon: 'bg-gradient-to-br from-sky-500 to-blue-500 text-white shadow-[0_0_15px_rgba(14,165,233,0.35)]',
+        indicator: 'bg-gradient-to-b from-sky-400 to-blue-500 shadow-[0_0_8px_rgba(14,165,233,0.6)]'
+    },
+    'optimization-explore': {
+        activeBg: 'bg-gradient-to-r from-indigo-950/20 via-blue-950/10 to-slate-950/20 border-indigo-500/20 text-indigo-300',
+        activeIcon: 'bg-gradient-to-br from-indigo-500 to-blue-500 text-white shadow-[0_0_15px_rgba(99,102,241,0.35)]',
+        indicator: 'bg-gradient-to-b from-indigo-400 to-blue-500 shadow-[0_0_8px_rgba(99,102,241,0.6)]'
+    },
+    'optimization-observation': {
+        activeBg: 'bg-gradient-to-r from-teal-950/20 via-cyan-950/10 to-slate-950/20 border-teal-500/20 text-teal-300',
+        activeIcon: 'bg-gradient-to-br from-teal-500 to-cyan-500 text-white shadow-[0_0_15px_rgba(20,184,166,0.35)]',
+        indicator: 'bg-gradient-to-b from-teal-400 to-cyan-500 shadow-[0_0_8px_rgba(20,184,166,0.6)]'
+    },
+    'optimization-simulation': {
+        activeBg: 'bg-gradient-to-r from-fuchsia-950/20 via-pink-950/10 to-slate-950/20 border-fuchsia-500/20 text-fuchsia-300',
+        activeIcon: 'bg-gradient-to-br from-fuchsia-500 to-pink-500 text-white shadow-[0_0_15px_rgba(217,70,239,0.35)]',
+        indicator: 'bg-gradient-to-b from-fuchsia-400 to-pink-500 shadow-[0_0_8px_rgba(217,70,239,0.6)]'
+    },
+    'optimization-cluster': {
+        activeBg: 'bg-gradient-to-r from-lime-950/20 via-green-950/10 to-slate-950/20 border-lime-500/20 text-lime-300',
+        activeIcon: 'bg-gradient-to-br from-lime-500 to-green-500 text-white shadow-[0_0_15px_rgba(132,204,22,0.35)]',
+        indicator: 'bg-gradient-to-b from-lime-400 to-green-500 shadow-[0_0_8px_rgba(132,204,22,0.6)]'
     }
 };
 
-export default function LeftNavigation({ currentView, onNavigate, isMobileOpen }) {
+export default function LeftNavigation({ currentView, onNavigate, isMobileOpen, optimizationEnabled = false }) {
     const [isExpanded, setIsExpanded] = useState(() => {
         const saved = localStorage.getItem('prism_sidebar_expanded');
         return saved !== null ? saved === 'true' : false;
@@ -114,7 +157,7 @@ export default function LeftNavigation({ currentView, onNavigate, isMobileOpen }
         }
     };
 
-    const visibleGroups = MENU_GROUPS.map(group => ({
+    const visibleGroups = MENU_GROUPS.filter(group => !group.optimization || optimizationEnabled).map(group => ({
         ...group,
         items: group.items.filter(item => !item.disabled)
     })).filter(group => group.items.length > 0);

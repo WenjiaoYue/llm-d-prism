@@ -1,0 +1,30 @@
+[
+  {
+    "guide_id": "optimized-baseline-xpu-e2e",
+    "source_ref": "llm-d@9867e46e56997dd29de383d594d8376d8c5247e9",
+    "content_hash": "1f4a9f4c2c02a35c5acae40c03a702c04b1b9642da28fa5f05ae0b3e73787527",
+    "maturity": "test-only",
+    "adapter_type": "optimized-baseline-xpu",
+    "manifest_path": "/root/wenxin/llm-d/guides/optimized-baseline/modelserver/xpu/vllm",
+    "guide_root": "/root/wenxin/llm-d",
+    "router_values_path": "/root/wenxin/llm-d/guides/optimized-baseline/router/optimized-baseline.values.yaml",
+    "direct_service_path": "/root/wenxin/sandbox-llm-d-prism/deploy/e2e/optimized-baseline-direct-service.yaml",
+    "harness_model_pvc_path": "/root/wenxin/sandbox-llm-d-prism/deploy/e2e/optimized-baseline-harness-model-pvc.yaml",
+    "router_chart": "oci://ghcr.io/llm-d/charts/llm-d-router-standalone",
+    "router_chart_version": "v0.9.0",
+    "router_release_name": "optimized-baseline-router",
+    "model_id": "Qwen/Qwen3-0.6B",
+    "proxy_environment": {
+      "HTTP_PROXY": "http://proxy.ims.intel.com:911",
+      "HTTPS_PROXY": "http://proxy.ims.intel.com:911",
+      "NO_PROXY": "localhost,127.0.0.1,.svc,.cluster.local",
+      "http_proxy": "http://proxy.ims.intel.com:911",
+      "https_proxy": "http://proxy.ims.intel.com:911",
+      "no_proxy": "localhost,127.0.0.1,.svc,.cluster.local"
+    },
+    "variant": "xpu-direct-model",
+    "readiness_deployment_name": "optimized-baseline-xpu-vllm-decode",
+    "endpoint_service_name": "direct-model",
+    "endpoint_service_port": 8000
+  }
+]

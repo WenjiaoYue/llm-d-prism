@@ -1,0 +1,84 @@
+# Example only. Replace image, hashes, and namespace names through the
+# deployment system. Do not add kubeconfig or authorization values here.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: llm-d-bench-evaluate
+  namespace: llm-d-bench-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: llm-d-bench-evaluate-readiness
+  namespace: llm-d-bench-system
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: llm-d-bench-evaluate-readiness
+  namespace: llm-d-bench-system
+subjects:
+  - kind: ServiceAccount
+    name: llm-d-bench-evaluate
+    namespace: llm-d-bench-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: llm-d-bench-evaluate-readiness
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: llm-d-bench-evaluate-runtime
+  namespace: llm-d-bench-system
+data:
+  LLM_D_BENCH_EVALUATE_RUNTIME_ENABLED: "true"
+  LLM_D_BENCH_GUIDE_ID: "optimized-baseline"
+  LLM_D_BENCH_GUIDE_SOURCE_REF: "llm-d@replace-with-pinned-commit"
+  LLM_D_BENCH_GUIDE_CONTENT_HASH: "replace-with-verified-content-hash"
+  LLM_D_BENCH_GUIDE_MANIFEST_ROOT: "/opt/llm-d-bench/manifests"
+  LLM_D_BENCH_GUIDE_MANIFEST_PATH: "/opt/llm-d-bench/manifests/optimized-baseline.yaml"
+  LLM_D_BENCH_KUBECTL_PATH: "/usr/local/bin/kubectl"
+  LLM_D_BENCH_NAMESPACE_PREFIX: "llm-d-bench-"
+  LLM_D_BENCH_LLMD_BENCHMARK_ROOT: "/opt/llm-d-benchmark"
+  LLM_D_BENCH_LLMD_BENCHMARK_VERSION: "0.7.0"
+  LLM_D_BENCH_READINESS_TIMEOUT_SECONDS: "300"
+  LLM_D_BENCH_BENCHMARK_TIMEOUT_SECONDS: "120"
+  LLM_D_BENCH_KUBECTL_TIMEOUT_SECONDS: "120"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: llm-d-bench-control-plane
+  namespace: llm-d-bench-system
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: llm-d-bench-control-plane
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: llm-d-bench-control-plane
+    spec:
+      serviceAccountName: llm-d-bench-evaluate
+      containers:
+        - name: control-plane
+          # This image must contain the sandbox source, kubectl, and the pinned
+          # local llm-d-benchmark checkout at /opt/llm-d-benchmark with its venv.
+          image: registry.example.invalid/llm-d-bench-control-plane:replace-me
+          envFrom:
+            - configMapRef:
+                name: llm-d-bench-evaluate-runtime
+          volumeMounts:
+            - name: guide-manifests
+              mountPath: /opt/llm-d-bench/manifests
+              readOnly: true
+      volumes:
+        - name: guide-manifests
+          configMap:
+            name: llm-d-bench-guide-manifests
