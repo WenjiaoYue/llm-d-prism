@@ -30,6 +30,8 @@ import {
     Activity,
     AlertTriangle,
     ArrowRight,
+    ChevronLeft,
+    ChevronRight,
     Clock3,
     Download,
     FileJson,
@@ -73,6 +75,7 @@ const SCENARIO_LABELS = Object.fromEntries(
 );
 const TERMINAL_STATUSES = new Set(['completed', 'failed', 'cancelled', 'canceled', 'stopped']);
 const RUNNING_STATUSES = new Set(['queued', 'pending', 'running', 'stopping', 'cancelling']);
+const STOPPABLE_STATUSES = new Set(['queued', 'pending', 'running']);
 
 function arrayFrom(payload, keys) {
     if (Array.isArray(payload)) return payload;
@@ -177,12 +180,12 @@ function taskStatusChip(status) {
 }
 
 function taskMetrics(task) {
-    const summary = task?.result?.summary || task?.summary || {};
+    const summary = task?.result?.summary || task?.live_summary || task?.summary || {};
     return {
-        requests: numberAt(summary, ['total_requests', 'requests_total', 'request_count']),
         requestRate: numberAt(summary, ['request_throughput.avg', 'throughput_rps', 'requests_per_second']),
         tokenRate: numberAt(summary, ['output_token_throughput.avg', 'throughput_tps', 'tokens_per_second']),
-        latency: numberAt(summary, ['latency.p90_ms', 'latency.mean_ms', 'request_latency.p90_ms', 'request_latency.avg', 'e2e_p90_ms']),
+        ttft: numberAt(summary, ['ttft.mean_ms', 'time_to_first_token.avg', 'ttft_ms']),
+        tpot: numberAt(summary, ['tpot.mean_ms', 'inter_token_latency.avg', 'tpot_ms']),
     };
 }
 
@@ -297,6 +300,40 @@ const TASK_WIZARD_STEPS = [
     'Task Details',
 ];
 
+function LatencyMetricTimeline({ title, metric, data, color }) {
+    return (
+        <Panel title={title}>
+            {data.length > 0 ? (
+                <>
+                    <div className="mb-3 flex flex-wrap gap-4 text-[10px] text-slate-400">
+                        <span className="flex items-center gap-1.5"><span className="h-2.5 w-3 border-t-2 border-blue-400 bg-blue-400/20" />Request arrival rate</span>
+                        <span className="flex items-center gap-1.5"><span className="h-2.5 w-3 border-t-2" style={{ borderColor: color, backgroundColor: `${color}26` }} />Average {metric}</span>
+                        <span className="flex items-center gap-1.5"><span className="h-0.5 w-3" style={{ backgroundColor: color }} />P95 {metric}</span>
+                    </div>
+                    <div className="h-64 w-full">
+                        <ResponsiveContainer width="100%" height="100%">
+                            <ComposedChart data={data} margin={{ top: 8, right: 16, left: 0, bottom: 4 }}>
+                                <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" vertical={false} />
+                                <XAxis dataKey="time_seconds" type="number" domain={['dataMin', 'dataMax']} tickFormatter={(value) => `${formatNumber(value)}s`} tick={{ fill: '#64748b', fontSize: 10 }} stroke="#334155" />
+                                <YAxis yAxisId="pressure" width={52} tick={{ fill: '#64748b', fontSize: 10 }} stroke="#334155" label={{ value: 'req/s', angle: -90, position: 'insideLeft', fill: '#64748b', fontSize: 10 }} />
+                                <YAxis yAxisId="metric" orientation="right" width={56} tick={{ fill: '#64748b', fontSize: 10 }} stroke="#334155" label={{ value: 'ms', angle: 90, position: 'insideRight', fill: '#64748b', fontSize: 10 }} />
+                                <Tooltip
+                                    labelFormatter={(value) => `Elapsed ${formatNumber(value)}s`}
+                                    formatter={(value, name) => [formatNumber(value, name === 'Request arrival rate' ? ' req/s' : ' ms'), name]}
+                                    contentStyle={{ background: '#020617', border: '1px solid #334155', borderRadius: 8, fontSize: 11 }}
+                                />
+                                <Area yAxisId="pressure" type="monotone" dataKey="request_arrival_rps" name="Request arrival rate" stroke="#60a5fa" strokeWidth={2} fill="#60a5fa" fillOpacity={0.14} dot={false} isAnimationActive={false} />
+                                <Area yAxisId="metric" type="monotone" dataKey="average_latency_ms" name={`Average ${metric}`} stroke={color} strokeWidth={2} fill={color} fillOpacity={0.14} connectNulls={false} dot={false} isAnimationActive={false} />
+                                <Line yAxisId="metric" type="monotone" dataKey="p95_latency_ms" name={`P95 ${metric}`} stroke={color} strokeWidth={2} strokeDasharray="5 3" connectNulls={false} dot={false} isAnimationActive={false} />
+                            </ComposedChart>
+                        </ResponsiveContainer>
+                    </div>
+                </>
+            ) : <p className="py-12 text-center text-xs text-slate-500">No per-request {metric} timestamps are available.</p>}
+        </Panel>
+    );
+}
+
 function createShortId() {
     return globalThis.crypto?.randomUUID?.().slice(0, 8)
         || Date.now().toString(36).slice(-8);
@@ -304,6 +341,19 @@ function createShortId() {
 
 function scenarioDisplayName(value) {
     return SCENARIO_LABELS[value] || displayName(value);
+}
+
+function backendOptionLabel(key) {
+    if (key === 'ttft_slo') return 'TTFT SLO';
+    if (key === 'tpot_slo') return 'TPOT SLO';
+    return displayName(key);
+}
+
+function backendOptionValue(key, value) {
+    if (key === 'ttft_slo' || key === 'tpot_slo') {
+        return `${formatNumber(Number(value) * 1000)} ms`;
+    }
+    return typeof value === 'object' ? JSON.stringify(value) : String(value);
 }
 
 export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav }) {
@@ -329,14 +379,21 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
     const [modelDiscoveryError, setModelDiscoveryError] = useState('');
     const [submitting, setSubmitting] = useState(false);
     const [stopping, setStopping] = useState(false);
+    const [stoppingTaskId, setStoppingTaskId] = useState('');
     const [rerunningTaskId, setRerunningTaskId] = useState('');
     const [deletingTaskId, setDeletingTaskId] = useState('');
+    const [taskPendingDelete, setTaskPendingDelete] = useState(null);
+    const [deleteError, setDeleteError] = useState('');
+    const [returnToTaskDetails, setReturnToTaskDetails] = useState(false);
     const [tasks, setTasks] = useState([]);
     const [total, setTotal] = useState(0);
-    const [counts, setCounts] = useState({ running: 0, completed: 0, failed: 0, cancelled: 0 });
+    const [counts, setCounts] = useState({
+        queued: 0, running: 0, completed: 0, failed: 0, cancelled: 0,
+    });
     const [listLoading, setListLoading] = useState(true);
+    const [page, setPage] = useState(0);
+    const [pageSize, setPageSize] = useState(10);
     const [statusFilter, setStatusFilter] = useState('');
-    const [scenarioFilter, setScenarioFilter] = useState('');
     const [searchInput, setSearchInput] = useState('');
     const [search, setSearch] = useState('');
     const [advancedFilters, setAdvancedFilters] = useState(EMPTY_ADVANCED_FILTERS);
@@ -541,9 +598,11 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
     const loadTasks = useCallback(async ({ quiet = false } = {}) => {
         if (!quiet) setListLoading(true);
         try {
-            const query = new URLSearchParams({ limit: '100' });
+            const query = new URLSearchParams({
+                limit: String(pageSize),
+                offset: String(page * pageSize),
+            });
             if (statusFilter) query.set('status', statusFilter);
-            if (scenarioFilter) query.set('scenario', scenarioFilter);
             if (search) query.set('search', search);
             if (advancedFilters.backend) query.set('backend', advancedFilters.backend);
             if (advancedFilters.model) query.set('model', advancedFilters.model);
@@ -555,9 +614,14 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
             const payload = await requestJson(`/api/simulation/tasks?${query.toString()}`);
             const nextTasks = arrayFrom(payload, ['tasks', 'items', 'data']);
             setTasks(nextTasks);
-            setTotal(Number(payload?.total ?? nextTasks.length));
+            const nextTotal = Number(payload?.total ?? nextTasks.length);
+            setTotal(nextTotal);
+            if (page > 0 && nextTasks.length === 0 && nextTotal > 0) {
+                setPage(Math.max(0, Math.ceil(nextTotal / pageSize) - 1));
+            }
             setCounts({
-                running: Number(payload?.counts?.running ?? nextTasks.filter((item) => RUNNING_STATUSES.has(String(item.status).toLowerCase())).length),
+                queued: Number(payload?.counts?.queued ?? nextTasks.filter((item) => item.status === 'queued').length),
+                running: Number(payload?.counts?.running ?? nextTasks.filter((item) => item.status === 'running').length),
                 completed: Number(payload?.counts?.completed ?? nextTasks.filter((item) => item.status === 'completed').length),
                 failed: Number(payload?.counts?.failed ?? nextTasks.filter((item) => item.status === 'failed').length),
                 cancelled: Number(payload?.counts?.cancelled ?? nextTasks.filter((item) => ['cancelled', 'canceled', 'stopped'].includes(item.status)).length),
@@ -570,7 +634,7 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
         } finally {
             if (!quiet) setListLoading(false);
         }
-    }, [advancedFilters, scenarioFilter, search, statusFilter]);
+    }, [advancedFilters, page, pageSize, search, statusFilter]);
 
     const loadTaskDetails = useCallback(async (id, { quiet = false, select = true, open = false } = {}) => {
         if (!id) return;
@@ -645,7 +709,10 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
     }, [loadCatalogs]);
 
     useEffect(() => {
-        const timeout = window.setTimeout(() => setSearch(searchInput.trim()), 250);
+        const timeout = window.setTimeout(() => {
+            setPage(0);
+            setSearch(searchInput.trim());
+        }, 250);
         return () => window.clearTimeout(timeout);
     }, [searchInput]);
 
@@ -655,7 +722,7 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
 
     const taskId = task?.id || task?.task_id;
     const taskStatus = String(task?.status || '').toLowerCase();
-    const hasActiveTasks = counts.running > 0
+    const hasActiveTasks = counts.queued > 0 || counts.running > 0
         || tasks.some((item) => RUNNING_STATUSES.has(String(item.status || '').toLowerCase()));
     useEffect(() => {
         if (!hasActiveTasks && !RUNNING_STATUSES.has(taskStatus)) return undefined;
@@ -933,8 +1000,8 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
         const dataset = selectedDataset?.display_name || displayName(form.dataset);
         const endpoint = form.endpointUrl.trim();
         const sla = [
-            form.ttftSlo !== '' ? `TTFT SLO ${form.ttftSlo}s` : '',
-            form.tpotSlo !== '' ? `TPOT SLO ${form.tpotSlo}s` : '',
+            form.ttftSlo !== '' ? `TTFT SLO ${form.ttftSlo} ms` : '',
+            form.tpotSlo !== '' ? `TPOT SLO ${form.tpotSlo} ms` : '',
         ].filter(Boolean);
         return {
             runName: `${model} · ${scenario} · ${dataset} · ${taskNameSuffix}`,
@@ -968,12 +1035,12 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                 ['num_producer', form.numProducer],
                 ['channel_capacity', form.channelCapacity],
                 ['threads', form.threads],
-                ['ttft_slo', form.ttftSlo],
-                ['tpot_slo', form.tpotSlo],
                 ['early_stop_error_threshold', form.earlyStopErrorThreshold],
             ].forEach(([key, value]) => {
                 if (value !== '') backendOptions[key] = Number(value);
             });
+            if (form.ttftSlo !== '') backendOptions.ttft_slo = Number(form.ttftSlo) / 1000;
+            if (form.tpotSlo !== '') backendOptions.tpot_slo = Number(form.tpotSlo) / 1000;
         } else if (form.randomSeed !== '') {
             backendOptions.random_seed = Number(form.randomSeed);
         }
@@ -1026,17 +1093,21 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
         }
     };
 
-    const stopTask = async () => {
-        if (!taskId) return;
+    const stopTask = async (item) => {
+        const id = item?.id || item?.task_id;
+        if (!id) return;
         setStopping(true);
+        setStoppingTaskId(id);
         setActionError('');
         try {
-            const payload = await requestJson(`/api/simulation/tasks/${encodeURIComponent(taskId)}/stop`, {
+            const payload = await requestJson(`/api/simulation/tasks/${encodeURIComponent(id)}/stop`, {
                 method: 'POST',
             });
-            setTask((current) => ({ ...current, status: payload?.status || 'cancelling', progress_message: 'Cancellation requested' }));
+            if (taskId === id) {
+                setTask((current) => ({ ...current, status: payload?.status || 'cancelling', progress_message: 'Cancellation requested' }));
+            }
             setTasks((current) => current.map((item) => (
-                (item.id || item.task_id) === taskId
+                (item.id || item.task_id) === id
                     ? { ...item, status: payload?.status || 'cancelling', progress_message: 'Cancellation requested' }
                     : item
             )));
@@ -1044,10 +1115,11 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
             setActionError(`Unable to stop simulation: ${error.message}`);
         } finally {
             setStopping(false);
+            setStoppingTaskId('');
         }
     };
 
-    const deleteSimulationTask = async (item) => {
+    const deleteSimulationTask = (item) => {
         const id = item?.id || item?.task_id;
         if (!id) return;
         const status = String(item.status || '').toLowerCase();
@@ -1055,9 +1127,25 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
             setActionError('Stop the simulation task before deleting it.');
             return;
         }
-        if (!window.confirm(`Delete task "${item.name || id}" and all of its backend data? This cannot be undone.`)) return;
+        setDeleteError('');
+        const reopenDetails = isTaskDetailOpen && taskId === id;
+        setReturnToTaskDetails(reopenDetails);
+        if (reopenDetails) setIsTaskDetailOpen(false);
+        setTaskPendingDelete(item);
+    };
+
+    const closeDeleteConfirmation = () => {
+        setTaskPendingDelete(null);
+        setDeleteError('');
+        if (returnToTaskDetails && task) setIsTaskDetailOpen(true);
+        setReturnToTaskDetails(false);
+    };
+
+    const confirmDeleteSimulationTask = async () => {
+        const id = taskPendingDelete?.id || taskPendingDelete?.task_id;
+        if (!id) return;
         setDeletingTaskId(id);
-        setActionError('');
+        setDeleteError('');
         try {
             await requestJson(`/api/simulation/tasks/${encodeURIComponent(id)}`, { method: 'DELETE' });
             setTasks((current) => current.filter((candidate) => (candidate.id || candidate.task_id) !== id));
@@ -1066,9 +1154,11 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                 setTask(null);
                 setIsTaskDetailOpen(false);
             }
+            setTaskPendingDelete(null);
+            setReturnToTaskDetails(false);
             await loadTasks({ quiet: true });
         } catch (error) {
-            setActionError(`Unable to delete simulation task: ${error.message}`);
+            setDeleteError(`Unable to delete simulation task: ${error.message}`);
         } finally {
             setDeletingTaskId('');
         }
@@ -1103,7 +1193,7 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
 
     const resultPayload = task?.result || task?.results || task?.output || null;
     const result = Array.isArray(resultPayload) ? resultPayload[0] || null : resultPayload;
-    const summary = result?.summary || task?.summary || {};
+    const summary = result?.summary || task?.live_summary || task?.summary || {};
     const artifacts = result?.artifacts || task?.artifacts || [];
     const backendMetrics = result?.backend_metrics || result?.backendMetrics || {};
     const timing = result?.timing || summary?.timing || backendMetrics?.timing
@@ -1155,6 +1245,16 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
             }))
             : []
     ), [summary?.latency_timeline]);
+    const ttftTimeline = useMemo(() => (
+        Array.isArray(summary?.ttft_timeline)
+            ? summary.ttft_timeline.map((point) => ({ ...point, time_seconds: point.end_seconds }))
+            : []
+    ), [summary?.ttft_timeline]);
+    const tpotTimeline = useMemo(() => (
+        Array.isArray(summary?.tpot_timeline)
+            ? summary.tpot_timeline.map((point) => ({ ...point, time_seconds: point.end_seconds }))
+            : []
+    ), [summary?.tpot_timeline]);
     const throughputTimeline = useMemo(() => (
         Array.isArray(summary?.throughput_timeline)
             ? summary.throughput_timeline.map((point) => ({
@@ -1192,6 +1292,9 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
     };
 
     const activeAdvancedFilterCount = Object.values(advancedFilters).filter((value) => value.trim()).length;
+    const totalPages = Math.max(1, Math.ceil(total / pageSize));
+    const pageStart = total === 0 ? 0 : page * pageSize + 1;
+    const pageEnd = Math.min(total, (page + 1) * pageSize);
     const advancedDateInvalid = Boolean(
         draftAdvancedFilters.createdAfter
         && draftAdvancedFilters.createdBefore
@@ -1202,8 +1305,8 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
         setIsAdvancedOpen(true);
     };
     const clearAllFilters = () => {
+        setPage(0);
         setStatusFilter('');
-        setScenarioFilter('');
         setSearchInput('');
         setSearch('');
         setAdvancedFilters({ ...EMPTY_ADVANCED_FILTERS });
@@ -1246,7 +1349,10 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                 <section aria-label="Simulation task summary" className="flex flex-col gap-3 rounded-xl border border-slate-900/80 bg-slate-900/40 px-3 py-2 lg:flex-row">
                     <button
                         type="button"
-                        onClick={() => setStatusFilter('')}
+                        onClick={() => {
+                            setPage(0);
+                            setStatusFilter('');
+                        }}
                         className={`flex min-w-44 items-center justify-between rounded-lg border px-4 py-2 text-left transition-all duration-300 ${
                             statusFilter === ''
                                 ? 'border-cyan-500/40 bg-slate-900 shadow-[0_0_12px_rgba(6,182,212,0.12)]'
@@ -1267,21 +1373,29 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                         <div className="flex items-center justify-between gap-1 rounded-lg border border-slate-900/60 p-1 select-none">
                             {[
                                 {
-                                    key: 'running', label: 'Running', value: counts.running,
+                                    key: 'completed', label: 'Completed', value: counts.completed,
                                     active: '-translate-y-0.5 border-emerald-500/35 bg-emerald-500/5 shadow-[0_0_12px_rgba(16,185,129,0.08)]',
                                     bar: 'bg-emerald-500/55', number: 'text-emerald-400',
                                 },
                                 {
-                                    key: 'completed', label: 'Completed', value: counts.completed,
-                                    active: '-translate-y-0.5 border-cyan-500/35 bg-cyan-500/5 shadow-[0_0_12px_rgba(6,182,212,0.08)]',
-                                    bar: 'bg-cyan-500/55', number: 'text-cyan-400',
+                                    key: 'running', label: 'Running', value: counts.running,
+                                    active: '-translate-y-0.5 border-blue-500/35 bg-blue-500/5 shadow-[0_0_12px_rgba(59,130,246,0.08)]',
+                                    bar: 'bg-blue-500/55', number: 'text-blue-400',
+                                },
+                                {
+                                    key: 'queued', label: 'Queued', value: counts.queued,
+                                    active: '-translate-y-0.5 border-amber-500/35 bg-amber-500/5 shadow-[0_0_12px_rgba(245,158,11,0.08)]',
+                                    bar: 'bg-amber-500/55', number: 'text-amber-400',
                                 },
                             ].map((stage, index) => (
                                 <React.Fragment key={stage.key}>
                                     {index > 0 && <ArrowRight className="h-3 w-3 shrink-0 text-slate-800" />}
                                     <button
                                         type="button"
-                                        onClick={() => setStatusFilter(statusFilter === stage.key ? '' : stage.key)}
+                                        onClick={() => {
+                                            setPage(0);
+                                            setStatusFilter(statusFilter === stage.key ? '' : stage.key);
+                                        }}
                                         className={`relative flex flex-1 items-center overflow-hidden rounded-md border py-1 pl-3 pr-2 transition-all duration-300 ${
                                             statusFilter === stage.key
                                                 ? stage.active
@@ -1314,7 +1428,10 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                                 <button
                                     key={stage.key}
                                     type="button"
-                                    onClick={() => setStatusFilter(statusFilter === stage.key ? '' : stage.key)}
+                                    onClick={() => {
+                                        setPage(0);
+                                        setStatusFilter(statusFilter === stage.key ? '' : stage.key);
+                                    }}
                                     className={`relative flex flex-1 items-center overflow-hidden rounded-md border py-1 pl-3 pr-2 transition-all duration-300 ${
                                         statusFilter === stage.key
                                             ? stage.active
@@ -1350,22 +1467,34 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                                 />
                             </div>
                         </div>
-                        <div id="simulation-status-filter" className="w-40 shrink-0">
+                        <div id="simulation-model-filter" className="w-48 shrink-0">
                             <MultiSelectDropdown
-                                label="Status"
-                                options={['queued', 'running', 'completed', 'failed', 'cancelled']}
-                                selected={statusFilter ? new Set([statusFilter]) : new Set()}
-                                onChange={(value) => setStatusFilter(value === statusFilter ? '' : value)}
-                                formatLabel={displayName}
+                                label="Model"
+                                options={facets.models}
+                                selected={advancedFilters.model ? new Set([advancedFilters.model]) : new Set()}
+                                onChange={(value) => {
+                                    setPage(0);
+                                    setAdvancedFilters((current) => ({
+                                        ...current,
+                                        model: value === current.model ? '' : value,
+                                    }));
+                                }}
+                                formatLabel={(value) => value}
                             />
                         </div>
-                        <div id="simulation-scenario-filter" className="w-40 shrink-0 border-r border-slate-800/40 pr-3">
+                        <div id="simulation-dataset-filter" className="w-48 shrink-0 border-r border-slate-800/40 pr-3">
                             <MultiSelectDropdown
-                                label="Scenario"
-                                options={scenarios.map((scenario) => scenario.value)}
-                                selected={scenarioFilter ? new Set([scenarioFilter]) : new Set()}
-                                onChange={(value) => setScenarioFilter(value === scenarioFilter ? '' : value)}
-                                formatLabel={(value) => scenarios.find((scenario) => scenario.value === value)?.label || scenarioDisplayName(value)}
+                                label="Dataset"
+                                options={facets.datasets}
+                                selected={advancedFilters.dataset ? new Set([advancedFilters.dataset]) : new Set()}
+                                onChange={(value) => {
+                                    setPage(0);
+                                    setAdvancedFilters((current) => ({
+                                        ...current,
+                                        dataset: value === current.dataset ? '' : value,
+                                    }));
+                                }}
+                                formatLabel={(value) => value}
                             />
                         </div>
                         <Button variant="secondary" size="sm" onClick={openAdvancedFilters}>
@@ -1385,7 +1514,7 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                             <Button variant="secondary" size="sm" onClick={() => loadTasks()}>
                                 <RefreshCw className="h-3 w-3" /> Refresh
                             </Button>
-                            {(statusFilter || scenarioFilter || searchInput || activeAdvancedFilterCount > 0) && (
+                            {(statusFilter || searchInput || activeAdvancedFilterCount > 0) && (
                                 <Button
                                     variant="secondary"
                                     size="sm"
@@ -1405,7 +1534,7 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                             <EmptyState
                                 icon={<Activity className="h-8 w-8" />}
                                 title="No simulation tasks found"
-                                message={statusFilter || scenarioFilter || search || activeAdvancedFilterCount > 0 ? 'Adjust the filters or create a new task.' : 'Create a task to replay a production trace.'}
+                                message={statusFilter || search || activeAdvancedFilterCount > 0 ? 'Adjust the filters or create a new task.' : 'Create a task to replay a production trace.'}
                                 action={<Button onClick={openNewTask}><Plus className="h-3.5 w-3.5" /> New Task</Button>}
                             />
                         </div>
@@ -1417,6 +1546,12 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                                 const metrics = taskMetrics(item);
                                 const isSelected = id === taskId;
                                 const itemProgress = Math.max(0, Math.min(100, Number(item.progress_percent ?? item.progress ?? 0)));
+                                const itemTimeline = Array.isArray(item?.live_summary?.completion_timeline)
+                                    ? item.live_summary.completion_timeline.map((point) => ({
+                                        ...point,
+                                        time_seconds: point.end_seconds,
+                                    }))
+                                    : [];
                                 return (
                                     <article
                                         key={id}
@@ -1429,13 +1564,54 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                                                 openTaskDetails(item);
                                             }
                                         }}
-                                        className={`cursor-pointer rounded-lg border p-4 shadow-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500/50 ${
+                                        className={`relative cursor-pointer overflow-hidden rounded-lg border p-4 shadow-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500/50 ${
                                             isSelected
                                                 ? 'border-cyan-500/60 bg-cyan-950/15 ring-1 ring-cyan-500/30'
                                                 : 'border-slate-800 bg-slate-900 hover:border-slate-700 hover:bg-slate-800/50'
                                         }`}
                                     >
-                                        <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
+                                        {status === 'running' && itemTimeline.length > 0 && (
+                                            <div
+                                                aria-hidden="true"
+                                                className="pointer-events-none absolute inset-y-0 right-0 z-0 w-3/4 opacity-20 [mask-image:linear-gradient(to_right,transparent,black_28%)]"
+                                            >
+                                                <ResponsiveContainer width="100%" height="100%">
+                                                    <AreaChart data={itemTimeline} margin={{ top: 8, right: 0, left: 0, bottom: 0 }}>
+                                                        <Area
+                                                            type="monotone"
+                                                            dataKey="arrived_requests"
+                                                            stroke="#60a5fa"
+                                                            strokeWidth={1.5}
+                                                            fill="#60a5fa"
+                                                            fillOpacity={0.2}
+                                                            dot={false}
+                                                            isAnimationActive={false}
+                                                        />
+                                                        <Area
+                                                            type="monotone"
+                                                            dataKey="successful_requests"
+                                                            stroke="#34d399"
+                                                            strokeWidth={1.5}
+                                                            fill="#34d399"
+                                                            fillOpacity={0.2}
+                                                            dot={false}
+                                                            isAnimationActive={false}
+                                                        />
+                                                        <Area
+                                                            type="monotone"
+                                                            dataKey="failed_requests"
+                                                            stroke="#fb7185"
+                                                            strokeWidth={1.5}
+                                                            fill="#fb7185"
+                                                            fillOpacity={0.2}
+                                                            dot={false}
+                                                            isAnimationActive={false}
+                                                        />
+                                                    </AreaChart>
+                                                </ResponsiveContainer>
+                                            </div>
+                                        )}
+                                        <div className="relative z-10 flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
                                             <div className="min-w-0 flex-1">
                                                 <div className="flex flex-wrap items-center gap-2">
                                                     <h3 className="truncate text-sm font-semibold text-slate-100">{item.name || 'Simulation task'}</h3>
@@ -1465,13 +1641,27 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                                                 )}
                                             </div>
                                             <div className="grid grid-cols-2 gap-x-5 gap-y-2 text-xs sm:grid-cols-4">
-                                                <div><div className="text-slate-600">Requests</div><div className="font-semibold text-slate-300">{formatNumber(metrics.requests)}</div></div>
                                                 <div><div className="text-slate-600">Req/s</div><div className="font-semibold text-slate-300">{formatNumber(metrics.requestRate)}</div></div>
                                                 <div><div className="text-slate-600">Tok/s</div><div className="font-semibold text-slate-300">{formatNumber(metrics.tokenRate)}</div></div>
-                                                <div><div className="text-slate-600">P90 latency</div><div className="font-semibold text-slate-300">{formatNumber(metrics.latency, ' ms')}</div></div>
+                                                <div><div className="text-slate-600">TTFT</div><div className="font-semibold text-slate-300">{formatNumber(metrics.ttft, ' ms')}</div></div>
+                                                <div><div className="text-slate-600">TPOT</div><div className="font-semibold text-slate-300">{formatNumber(metrics.tpot, ' ms')}</div></div>
                                             </div>
                                             <div className="flex items-center gap-2">
-                                                {!RUNNING_STATUSES.has(status) && (
+                                                {RUNNING_STATUSES.has(status) ? (
+                                                    <Button
+                                                        variant="dangerOutline"
+                                                        size="sm"
+                                                        onClick={(event) => {
+                                                            event.stopPropagation();
+                                                            stopTask(item);
+                                                        }}
+                                                        onKeyDown={(event) => event.stopPropagation()}
+                                                        disabled={!STOPPABLE_STATUSES.has(status)}
+                                                        isLoading={stoppingTaskId === id}
+                                                    >
+                                                        <Square className="h-3.5 w-3.5" /> Stop
+                                                    </Button>
+                                                ) : (
                                                     <Button
                                                         variant="secondary"
                                                         size="sm"
@@ -1485,25 +1675,52 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                                                         <RefreshCw className="h-3.5 w-3.5" /> Rerun
                                                     </Button>
                                                 )}
-                                                <Button
-                                                    variant="dangerOutline"
-                                                    size="sm"
-                                                    onClick={(event) => {
-                                                        event.stopPropagation();
-                                                        deleteSimulationTask(item);
-                                                    }}
-                                                    onKeyDown={(event) => event.stopPropagation()}
-                                                    disabled={RUNNING_STATUSES.has(status)}
-                                                    isLoading={deletingTaskId === id}
-                                                    title={RUNNING_STATUSES.has(status) ? 'Stop this task before deleting it' : 'Delete task and all backend data'}
-                                                >
-                                                    <Trash2 className="h-3.5 w-3.5" /> Delete
-                                                </Button>
+                                                {!RUNNING_STATUSES.has(status) && (
+                                                    <Button
+                                                        variant="dangerOutline"
+                                                        size="sm"
+                                                        onClick={(event) => {
+                                                            event.stopPropagation();
+                                                            deleteSimulationTask(item);
+                                                        }}
+                                                        onKeyDown={(event) => event.stopPropagation()}
+                                                        isLoading={deletingTaskId === id}
+                                                        title="Delete task and all backend data"
+                                                    >
+                                                        <Trash2 className="h-3.5 w-3.5" /> Delete
+                                                    </Button>
+                                                )}
                                             </div>
                                         </div>
                                     </article>
                                 );
                             })}
+                            <div className="mt-2 flex flex-col gap-3 border-t border-slate-800/60 px-1 pt-4 text-xs text-slate-400 sm:flex-row sm:items-center sm:justify-between">
+                                <span>
+                                    Showing {formatNumber(pageStart)}–{formatNumber(pageEnd)} of {formatNumber(total)} tasks
+                                </span>
+                                <div className="flex items-center gap-2">
+                                    <label htmlFor="simulation-page-size" className="text-slate-500">Rows per page</label>
+                                    <Select
+                                        id="simulation-page-size"
+                                        className="w-20"
+                                        value={String(pageSize)}
+                                        onChange={(event) => {
+                                            setPageSize(Number(event.target.value));
+                                            setPage(0);
+                                        }}
+                                    >
+                                        {[10, 20, 50, 100].map((size) => <option key={size} value={size}>{size}</option>)}
+                                    </Select>
+                                    <Button variant="secondary" size="sm" disabled={page === 0} onClick={() => setPage((current) => Math.max(0, current - 1))} aria-label="Previous page">
+                                        <ChevronLeft className="h-3.5 w-3.5" />
+                                    </Button>
+                                    <span className="min-w-20 text-center text-slate-300">Page {page + 1} of {totalPages}</span>
+                                    <Button variant="secondary" size="sm" disabled={page + 1 >= totalPages} onClick={() => setPage((current) => Math.min(totalPages - 1, current + 1))} aria-label="Next page">
+                                        <ChevronRight className="h-3.5 w-3.5" />
+                                    </Button>
+                                </div>
+                            </div>
                         </div>
                     )}
                 </section>
@@ -1647,6 +1864,7 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                                     size="sm"
                                     disabled={advancedDateInvalid}
                                     onClick={() => {
+                                        setPage(0);
                                         setAdvancedFilters({ ...draftAdvancedFilters });
                                         setIsAdvancedOpen(false);
                                     }}
@@ -1660,6 +1878,54 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                 )}
 
                 <div className="space-y-6">
+                    <Modal
+                        isOpen={Boolean(taskPendingDelete)}
+                        onClose={deletingTaskId ? undefined : closeDeleteConfirmation}
+                        closeOnBackdrop={!deletingTaskId}
+                        closeOnEscape={!deletingTaskId}
+                        size="md"
+                        title={(
+                            <span className="flex items-center gap-3">
+                                <span className="rounded-lg bg-rose-500/15 p-2 text-rose-400">
+                                    <Trash2 className="h-5 w-5" />
+                                </span>
+                                Delete Simulation Task
+                            </span>
+                        )}
+                        subtitle="This action cannot be undone."
+                        footer={(
+                            <>
+                                <Button variant="secondary" onClick={closeDeleteConfirmation} disabled={Boolean(deletingTaskId)}>
+                                    Cancel
+                                </Button>
+                                <Button variant="dangerOutline" onClick={confirmDeleteSimulationTask} isLoading={Boolean(deletingTaskId)}>
+                                    <Trash2 className="h-3.5 w-3.5" /> Delete Task
+                                </Button>
+                            </>
+                        )}
+                    >
+                        <div className="space-y-4">
+                            <div className="rounded-xl border border-rose-500/25 bg-rose-500/10 p-4">
+                                <div className="flex items-start gap-3">
+                                    <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-rose-400" />
+                                    <div>
+                                        <p className="text-sm font-semibold text-rose-100">
+                                            Delete “{taskPendingDelete?.name || taskPendingDelete?.id || taskPendingDelete?.task_id}”?
+                                        </p>
+                                        <p className="mt-1 text-xs leading-relaxed text-rose-200/70">
+                                            The task record, results, logs, and all backend artifacts will be permanently removed.
+                                        </p>
+                                    </div>
+                                </div>
+                            </div>
+                            {deleteError && (
+                                <p role="alert" className="rounded-lg border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-200">
+                                    {deleteError}
+                                </p>
+                            )}
+                        </div>
+                    </Modal>
+
                     <Modal
                         isOpen={isNewTaskOpen}
                         onClose={submitting ? undefined : () => setIsNewTaskOpen(false)}
@@ -2114,12 +2380,12 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                                     <h3 className="mb-3 text-sm font-semibold text-rose-300">SLA Targets</h3>
                                     <div className="grid gap-4 sm:grid-cols-2">
                                         <div>
-                                            <Label htmlFor="simulation-ttftSlo">TTFT SLO (seconds)</Label>
-                                            <Input id="simulation-ttftSlo" type="number" min="0" value={form.ttftSlo} onChange={(event) => update('ttftSlo', event.target.value)} placeholder="Optional" />
+                                            <Label htmlFor="simulation-ttftSlo">TTFT SLO (milliseconds)</Label>
+                                            <Input id="simulation-ttftSlo" type="number" min="0" step="1" value={form.ttftSlo} onChange={(event) => update('ttftSlo', event.target.value)} placeholder="Optional" />
                                         </div>
                                         <div>
-                                            <Label htmlFor="simulation-tpotSlo">TPOT SLO (seconds)</Label>
-                                            <Input id="simulation-tpotSlo" type="number" min="0" value={form.tpotSlo} onChange={(event) => update('tpotSlo', event.target.value)} placeholder="Optional" />
+                                            <Label htmlFor="simulation-tpotSlo">TPOT SLO (milliseconds)</Label>
+                                            <Input id="simulation-tpotSlo" type="number" min="0" step="1" value={form.tpotSlo} onChange={(event) => update('tpotSlo', event.target.value)} placeholder="Optional" />
                                         </div>
                                     </div>
                                 </div>
@@ -2171,7 +2437,12 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                         footer={(
                             <>
                                 {task && RUNNING_STATUSES.has(taskStatus) && (
-                                    <Button variant="dangerOutline" onClick={stopTask} isLoading={stopping}>
+                                    <Button
+                                        variant="dangerOutline"
+                                        onClick={() => stopTask(task)}
+                                        disabled={!STOPPABLE_STATUSES.has(taskStatus)}
+                                        isLoading={stopping && stoppingTaskId === taskId}
+                                    >
                                         <Square className="h-3.5 w-3.5" /> Stop
                                     </Button>
                                 )}
@@ -2298,7 +2569,8 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                                 <>
                                     <div className="mb-3 flex flex-wrap gap-4 text-[10px] text-slate-400">
                                         <span className="flex items-center gap-1.5"><span className="h-2.5 w-3 border-t-2 border-blue-400 bg-blue-400/20" />Arrived per interval</span>
-                                        <span className="flex items-center gap-1.5"><span className="h-2.5 w-3 border-t-2 border-cyan-400 bg-cyan-400/20" />Completed per interval</span>
+                                        <span className="flex items-center gap-1.5"><span className="h-2.5 w-3 border-t-2 border-emerald-400 bg-emerald-400/20" />Successful per interval</span>
+                                        <span className="flex items-center gap-1.5"><span className="h-2.5 w-3 border-t-2 border-rose-400 bg-rose-400/20" />Failed per interval</span>
                                         <span className="flex items-center gap-1.5"><span className="h-0.5 w-3 bg-violet-400" />Cumulative completed</span>
                                     </div>
                                     <div className="h-72 w-full">
@@ -2348,11 +2620,23 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                                                 <Area
                                                     yAxisId="interval"
                                                     type="monotone"
-                                                    dataKey="completed_requests"
-                                                    name="Completed requests"
-                                                    stroke="#22d3ee"
+                                                    dataKey="successful_requests"
+                                                    name="Successful requests"
+                                                    stroke="#34d399"
                                                     strokeWidth={2}
-                                                    fill="#22d3ee"
+                                                    fill="#34d399"
+                                                    fillOpacity={0.18}
+                                                    dot={false}
+                                                    isAnimationActive={false}
+                                                />
+                                                <Area
+                                                    yAxisId="interval"
+                                                    type="monotone"
+                                                    dataKey="failed_requests"
+                                                    name="Failed requests"
+                                                    stroke="#fb7185"
+                                                    strokeWidth={2}
+                                                    fill="#fb7185"
                                                     fillOpacity={0.18}
                                                     dot={false}
                                                     isAnimationActive={false}
@@ -2374,7 +2658,7 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                             ) : (
                                 <p className="py-12 text-center text-xs text-slate-500">
                                     {RUNNING_STATUSES.has(taskStatus)
-                                        ? 'Request processing data will appear when the task finishes.'
+                                        ? 'Request processing data will appear as requests complete.'
                                         : 'No request arrival or completion timestamps are available.'}
                                 </p>
                             )}
@@ -2436,7 +2720,7 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                             {latencyTimeline.length > 0 ? (
                                 <>
                                     <div className="mb-3 flex flex-wrap gap-4 text-[10px] text-slate-400">
-                                        <span className="flex items-center gap-1.5"><span className="h-2.5 w-3 border-t-2 border-blue-400 bg-blue-400/20" />Arrivals per interval</span>
+                                        <span className="flex items-center gap-1.5"><span className="h-2.5 w-3 border-t-2 border-blue-400 bg-blue-400/20" />Request arrival rate</span>
                                         <span className="flex items-center gap-1.5"><span className="h-2.5 w-3 border-t-2 border-amber-400 bg-amber-400/20" />Average latency</span>
                                         <span className="flex items-center gap-1.5"><span className="h-0.5 w-3 bg-rose-400" />P95 latency</span>
                                     </div>
@@ -2454,11 +2738,10 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                                                 />
                                                 <YAxis
                                                     yAxisId="pressure"
-                                                    allowDecimals={false}
                                                     width={48}
                                                     tick={{ fill: '#64748b', fontSize: 10 }}
                                                     stroke="#334155"
-                                                    label={{ value: 'requests', angle: -90, position: 'insideLeft', fill: '#64748b', fontSize: 10 }}
+                                                    label={{ value: 'req/s', angle: -90, position: 'insideLeft', fill: '#64748b', fontSize: 10 }}
                                                 />
                                                 <YAxis
                                                     yAxisId="latency"
@@ -2470,14 +2753,14 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                                                 />
                                                 <Tooltip
                                                     labelFormatter={(value) => `Elapsed ${formatNumber(value)}s`}
-                                                    formatter={(value, name) => [formatNumber(value, name.includes('latency') ? ' ms' : ''), name]}
+                                                    formatter={(value, name) => [formatNumber(value, name.includes('latency') ? ' ms' : ' req/s'), name]}
                                                     contentStyle={{ background: '#020617', border: '1px solid #334155', borderRadius: 8, fontSize: 11 }}
                                                 />
                                                 <Area
                                                     yAxisId="pressure"
                                                     type="monotone"
-                                                    dataKey="request_count"
-                                                    name="Arrivals"
+                                                    dataKey="request_arrival_rps"
+                                                    name="Request arrival rate"
                                                     stroke="#60a5fa"
                                                     strokeWidth={2}
                                                     fill="#60a5fa"
@@ -2519,6 +2802,13 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                                 </p>
                             )}
                         </Panel>}
+
+                        {detailTab === 'latency' && (
+                            <section className="grid gap-5 xl:grid-cols-2">
+                                <LatencyMetricTimeline title="TTFT over Time" metric="TTFT" data={ttftTimeline} color="#a78bfa" />
+                                <LatencyMetricTimeline title="TPOT over Time" metric="TPOT" data={tpotTimeline} color="#34d399" />
+                            </section>
+                        )}
 
                         {detailTab === 'throughput' && <section className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3" aria-label="Token and request statistics">
                             <DetailCard label="Successful Requests" value={formatNumber(successfulRequests)} detail={`${formatNumber(successfulRequests)} / ${formatNumber(totalRequests)} successful / total${failedRequests !== null ? ` · ${formatNumber(failedRequests)} failed` : ''}`} />
@@ -2618,7 +2908,7 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                                 {Object.keys(backendOptions).length ? (
                                     <dl className="grid gap-x-8 gap-y-3 text-xs sm:grid-cols-2 lg:grid-cols-3">
                                         {Object.entries(backendOptions).map(([key, value]) => (
-                                            <div key={key}><dt className="text-slate-500">{displayName(key)}</dt><dd className="mt-0.5 break-all font-mono text-slate-200">{typeof value === 'object' ? JSON.stringify(value) : String(value)}</dd></div>
+                                            <div key={key}><dt className="text-slate-500">{backendOptionLabel(key)}</dt><dd className="mt-0.5 break-all font-mono text-slate-200">{backendOptionValue(key, value)}</dd></div>
                                         ))}
                                     </dl>
                                 ) : <p className="text-xs text-slate-500">No backend-specific options were supplied.</p>}
