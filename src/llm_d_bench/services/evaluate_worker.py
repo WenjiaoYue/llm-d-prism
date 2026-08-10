@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from llm_d_bench.core.run_models import ProblemDetailsModel, RunStatus
 from llm_d_bench.core.run_store import JsonRunStore, RunStoreError
-from llm_d_bench.services.evaluate_executor import RunCaseExecutor
+from llm_d_bench.services.evaluate_executor import RunCaseExecutionError, RunCaseExecutor
 
 
 class EvaluateRunWorker:
@@ -30,8 +30,13 @@ class EvaluateRunWorker:
             self._store.update_case_status(run_id, case.id, RunStatus.RUNNING)
             try:
                 result = await self._executor.execute(current, case)
+                snapshot = result.quality.get("kubernetes_diagnostics")
+                if isinstance(snapshot, dict):
+                    self._store.update_case_diagnostics(run_id, case.id, snapshot)
                 self._store.record_case_result(run_id, case.id, result)
             except Exception as exc:
+                if isinstance(exc, RunCaseExecutionError) and exc.diagnostics_snapshot is not None:
+                    self._store.update_case_diagnostics(run_id, case.id, exc.diagnostics_snapshot)
                 self._store.update_case_status(
                     run_id,
                     case.id,

@@ -201,6 +201,16 @@ class RestrictedKubectlRunner:
         namespace = command[3] if is_namespace_command else _argument_after(command, "--namespace")
         if namespace is None or not namespace.startswith(self._namespace_prefix) or namespace == self._namespace_prefix:
             raise RuntimeConfigurationError("Kubernetes command namespace is outside the configured allowlist")
+        diagnostics_commands = {
+            ("kubectl", "get", "pods", "--namespace", namespace, "-o", "wide"),
+            ("kubectl", "get", "events", "--namespace", namespace, "--sort-by=.lastTimestamp"),
+            (
+                "kubectl", "logs", "--namespace", namespace, "-l", "llm-d.ai/role=decode",
+                "-c", "modelserver", "--tail=120",
+            ),
+        }
+        if tuple(command) in diagnostics_commands:
+            return
         allowed = {
             ("apply", "--namespace"),
             ("get", "service"),
@@ -359,6 +369,12 @@ class RegisteredGuideCommandRunner:
             rollout,
             ("kubectl", "create", "namespace", namespace),
             ("kubectl", "delete", "namespace", namespace, "--wait=false"),
+            ("kubectl", "get", "pods", "--namespace", namespace, "-o", "wide"),
+            ("kubectl", "get", "events", "--namespace", namespace, "--sort-by=.lastTimestamp"),
+            (
+                "kubectl", "logs", "--namespace", namespace, "-l", "llm-d.ai/role=decode",
+                "-c", "modelserver", "--tail=120",
+            ),
         }
         if rendered_overlay is not None:
             path = Path(rendered_overlay).resolve()

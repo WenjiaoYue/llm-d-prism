@@ -20,6 +20,14 @@ class RunCaseExecutor(Protocol):
 SuiteCore = Callable[[dict[str, Any], list[dict[str, Any]], dict[str, Any]], Awaitable[dict[str, Any]]]
 
 
+class RunCaseExecutionError(RuntimeError):
+    """Execution failure that preserves the diagnostics captured before cleanup."""
+
+    def __init__(self, detail: str, diagnostics_snapshot: dict[str, Any] | None = None) -> None:
+        super().__init__(detail)
+        self.diagnostics_snapshot = diagnostics_snapshot
+
+
 @dataclass
 class OptimalBenchSuiteCoreExecutor:
     """Use the extracted `_run_benchmark_suite_core` behavior for a RunCase.
@@ -47,7 +55,11 @@ class OptimalBenchSuiteCoreExecutor:
         execution = await self.suite_core(config, [case.workload_snapshot], task_context)
         scenario_result = (execution.get("scenario_results") or [{}])[0]
         if execution.get("status") not in {"completed", "partial"} or scenario_result.get("status") == "failed":
-            raise RuntimeError(scenario_result.get("error") or execution.get("error") or "benchmark execution failed")
+            snapshot = execution.get("diagnostics_snapshot")
+            raise RunCaseExecutionError(
+                scenario_result.get("error") or execution.get("error") or "benchmark execution failed",
+                snapshot if isinstance(snapshot, dict) else None,
+            )
 
         return RunResult(
             run_id=run.id,
@@ -61,6 +73,9 @@ class OptimalBenchSuiteCoreExecutor:
             deployment_config_signature=deployment_config_signature,
             evidence_refs=self._evidence_refs(execution.get("evidence_refs") or []),
             warnings=list(execution.get("warnings") or []),
+            quality={"kubernetes_diagnostics": execution["diagnostics_snapshot"]}
+            if isinstance(execution.get("diagnostics_snapshot"), dict)
+            else {},
         )
 
     @staticmethod

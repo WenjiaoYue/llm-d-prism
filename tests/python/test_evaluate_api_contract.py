@@ -211,6 +211,26 @@ def test_evaluate_cancel_only_stops_queued_runs(tmp_path: Path) -> None:
     assert missing.json()["code"] == "run_not_found"
 
 
+def test_terminal_case_diagnostics_return_persisted_snapshot(tmp_path: Path) -> None:
+    client, store = _client(tmp_path)
+    run = _queued_run(store)
+    case = run.cases[0]
+    snapshot = {
+        "namespace": "llm-d-bench-guide-a",
+        "pods": "pod-a Running",
+        "events": "Normal Ready",
+        "modelserver_logs": "model ready",
+        "captured_at": "2026-08-10T12:00:00Z",
+    }
+    store.update_case_diagnostics(run.id, case.id, snapshot)
+    store.update_case_status(run.id, case.id, RunStatus.FAILED)
+
+    response = client.get(f"/api/v1/evaluate/runs/{run.id}/cases/{case.id}/diagnostics")
+
+    assert response.status_code == 200
+    assert response.json() == {"available": True, "source": "snapshot", **snapshot}
+
+
 def test_evaluate_run_creation_honors_idempotency_key(tmp_path: Path) -> None:
     client, store = _client(tmp_path)
     payload = {

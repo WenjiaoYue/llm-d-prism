@@ -176,6 +176,20 @@ class JsonRunStore:
             self._write_json(self._run_path(run.id), run.model_dump(mode="json"))
             return run
 
+    def update_case_diagnostics(self, run_id: str, case_id: str, snapshot: dict) -> Run:
+        """Persist the redacted Kubernetes state captured before cleanup."""
+        with self._lock:
+            run = self.get_run(run_id)
+            if run is None:
+                raise RunStoreError(f"run not found: {run_id}")
+            case = next((item for item in run.cases if item.id == case_id), None)
+            if case is None:
+                raise RunStoreError(f"run case not found: {case_id}")
+            case.diagnostics_snapshot = snapshot
+            run.version += 1
+            self._write_json(self._run_path(run.id), run.model_dump(mode="json"))
+            return run
+
     def record_case_result(self, run_id: str, case_id: str, result: RunResult) -> Run:
         """Persist the measured result before marking its case successful."""
         with self._lock:

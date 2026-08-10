@@ -5,6 +5,10 @@
 *.dylib
 bin/
 
+# Python bytecode
+__pycache__/
+*.py[cod]
+
 # Test
 *.test
 *.out
@@ -41,3 +45,4 @@ zipline-upload.zip
 llm-d-prism.code-workspace
 private/
 var/
+.llm_d_bench/run_store/

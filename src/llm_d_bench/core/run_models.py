@@ -119,6 +119,7 @@ class RunCase(BaseModel):
     started_at: Optional[datetime] = None
     finished_at: Optional[datetime] = None
     failure: Optional[ProblemDetailsModel] = None
+    diagnostics_snapshot: Optional[Dict[str, Any]] = None
 
 
 class RunResult(BaseModel):

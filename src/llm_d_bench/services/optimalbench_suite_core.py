@@ -73,6 +73,9 @@ class OptimalBenchSuiteCore:
             nonlocal cleanup_attempted
             cleanup_attempted = True
             await self._teardown(task_context, config)
+            snapshot = config.get("_diagnostics_snapshot")
+            if isinstance(snapshot, dict):
+                result["diagnostics_snapshot"] = snapshot
 
         try:
             log(f"Deploying {config_type} config: {config_id}")

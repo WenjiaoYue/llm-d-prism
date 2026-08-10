@@ -146,6 +146,11 @@ class SandboxSuiteRuntimeBuilder:
         adapter = self._catalog.get_adapter(artifact.guide_id)
         if adapter is None:
             raise RuntimeError("unsupported_guide_mapping during cleanup")
+        diagnostics = getattr(adapter, "diagnostics", None)
+        if callable(diagnostics):
+            snapshot = await diagnostics(execution)
+            if isinstance(snapshot, dict):
+                config["_diagnostics_snapshot"] = snapshot
         cleanup = await adapter.cleanup(execution, artifact)
         if not cleanup.get("cleaned_up", False):
             raise RuntimeError(cleanup.get("error") or "deployment cleanup failed")

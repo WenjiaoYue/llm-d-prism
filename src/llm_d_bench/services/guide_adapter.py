@@ -58,6 +58,9 @@ class GuideAdapter(Protocol):
     async def readiness(self, execution: dict[str, Any]) -> ValidationResult:
         """Check deployment readiness."""
 
+    async def diagnostics(self, execution: dict[str, Any]) -> dict[str, Any]:
+        """Capture redacted Kubernetes state before temporary resources are cleaned up."""
+
     async def rollback(self, execution: dict[str, Any], artifact: GuideDeploymentArtifact) -> dict[str, Any]:
         """Roll back a deployment execution."""
 

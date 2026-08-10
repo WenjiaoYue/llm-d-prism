@@ -195,6 +195,7 @@ def test_kubectl_runner_rejects_unapproved_operation_and_namespace(tmp_path: Pat
     runner._validate(["kubectl", "create", "namespace", "llm-d-bench-run-1"])
     runner._validate(["kubectl", "delete", "namespace", "llm-d-bench-run-1"])
     runner._validate(["kubectl", "delete", "namespace", "llm-d-bench-run-1", "--wait=false"])
+    runner._validate(["kubectl", "get", "pods", "--namespace", "llm-d-bench-run-1", "-o", "wide"])
     with pytest.raises(RuntimeConfigurationError, match="operation"):
         runner._validate(["kubectl", "get", "pods", "--namespace", "llm-d-bench-run-1"])
 

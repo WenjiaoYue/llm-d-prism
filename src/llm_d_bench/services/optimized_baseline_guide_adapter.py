@@ -6,6 +6,7 @@ import re
 import shutil
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -206,6 +207,27 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
         execution["endpoint_url"] = f"http://{self._policy.direct_service_name}.{namespace}.svc:8000"
         execution["endpoint_classification"] = "real_model_direct_endpoint"
         return ValidationResult(accepted=True)
+
+    async def diagnostics(self, execution: dict[str, Any]) -> dict[str, Any]:
+        namespace = str(execution["namespace"])
+
+        async def capture(command: list[str]) -> str:
+            status, stdout, stderr = await self._command_runner(command)
+            return (stdout if status == 0 else stderr).strip()
+
+        pods = await capture(["kubectl", "get", "pods", "--namespace", namespace, "-o", "wide"])
+        events = await capture(["kubectl", "get", "events", "--namespace", namespace, "--sort-by=.lastTimestamp"])
+        logs = await capture([
+            "kubectl", "logs", "--namespace", namespace, "-l", "llm-d.ai/role=decode",
+            "-c", "modelserver", "--tail=120",
+        ])
+        return {
+            "namespace": namespace,
+            "pods": pods,
+            "events": events,
+            "modelserver_logs": logs,
+            "captured_at": datetime.now(timezone.utc).isoformat(),
+        }
 
     async def rollback(self, execution: dict[str, Any], artifact: GuideDeploymentArtifact) -> dict[str, Any]:
         namespace = str(execution["namespace"])

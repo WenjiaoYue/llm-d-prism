@@ -201,6 +201,13 @@ async def get_evaluate_case_diagnostics(run_id: str, case_id: str, request: Requ
             detail="the requested case does not belong to this Evaluate run",
             code="run_case_not_found",
         )
+    if case.status in {RunStatus.SUCCEEDED, RunStatus.FAILED, RunStatus.CANCELLED}:
+        if case.diagnostics_snapshot is not None:
+            return {"available": True, "source": "snapshot", **case.diagnostics_snapshot}
+        return {
+            "available": False,
+            "reason": "No Kubernetes diagnostics snapshot was captured for this completed case.",
+        }
     namespace_prefix = os.environ.get("LLM_D_BENCH_NAMESPACE_PREFIX", "")
     if not namespace_prefix:
         return {"available": False, "reason": "Kubernetes runtime diagnostics are not configured"}
@@ -210,7 +217,14 @@ async def get_evaluate_case_diagnostics(run_id: str, case_id: str, request: Requ
     logs = await _kubectl_output(
         "--namespace", namespace, "logs", "-l", "llm-d.ai/role=decode", "-c", "modelserver", "--tail=120"
     )
-    return {"available": True, "namespace": namespace, "pods": pods, "events": events, "modelserver_logs": logs}
+    return {
+        "available": True,
+        "source": "live",
+        "namespace": namespace,
+        "pods": pods,
+        "events": events,
+        "modelserver_logs": logs,
+    }
 
 
 @router.get("/runs")
