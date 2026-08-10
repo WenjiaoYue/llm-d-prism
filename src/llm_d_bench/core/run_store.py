@@ -105,12 +105,13 @@ class JsonRunStore:
         status: RunStatus | None = None,
     ) -> list[Run]:
         runs: list[Run] = []
-        for file_path in sorted(self._runs_dir.glob("*.json"), reverse=True):
+        for file_path in self._runs_dir.glob("*.json"):
             payload = self._read_json(file_path)
             run = Run.model_validate(payload)
             if status and run.status != status:
                 continue
             runs.append(run)
+        runs.sort(key=lambda run: (run.created_at, run.id), reverse=True)
         return runs[offset : offset + limit]
 
     def transition_run(

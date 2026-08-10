@@ -6,7 +6,7 @@ import asyncio
 import json
 import os
 import re
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -52,6 +52,7 @@ class RegisteredGuideRuntime:
     router_chart_version: str | None = None
     router_release_name: str | None = None
     model_id: str | None = None
+    supported_model_ids: tuple[str, ...] = ()
     proxy_environment: dict[str, str] | None = None
 
 
@@ -141,7 +142,7 @@ class RuntimeEnvironment:
             benchmark_authorization_file=authorization_file,
             llmdbenchmark_root=llmdbenchmark_root,
             llmdbenchmark_version=llmdbenchmark_version,
-            retain_namespace_on_failure=_enabled(values, "LLM_D_BENCH_E2E_RETAIN_NAMESPACE_ON_FAILURE"),
+            retain_namespace_on_failure=False,
             readiness_timeout_seconds=_positive_integer(values, "LLM_D_BENCH_READINESS_TIMEOUT_SECONDS", 300),
             benchmark_timeout_seconds=_positive_integer(values, "LLM_D_BENCH_BENCHMARK_TIMEOUT_SECONDS", 120),
             command_timeout_seconds=_positive_integer(values, "LLM_D_BENCH_KUBECTL_TIMEOUT_SECONDS", 120),
@@ -239,12 +240,14 @@ class RegisteredGuideCommandRunner:
         namespace_prefix: str,
         guide: RegisteredGuideRuntime,
         timeout_seconds: int,
+        rendered_overlay_root: Path,
     ) -> None:
         self._kubectl = RestrictedKubectlRunner(kubectl_path, namespace_prefix, timeout_seconds)
         self._helm_path = helm_path
         self._namespace_prefix = namespace_prefix
         self._guide = guide
         self._timeout_seconds = timeout_seconds
+        self._rendered_overlay_root = rendered_overlay_root.resolve()
         self._evidence: list[CommandEvidence] = []
 
     async def __call__(self, command: list[str]) -> tuple[int, str, str]:
@@ -276,6 +279,52 @@ class RegisteredGuideCommandRunner:
         self._evidence.clear()
         return refs
 
+    async def create_model_secret(self, namespace: str, token_file: Path) -> None:
+        expected_token_file = Path.home() / ".cache" / "huggingface" / "token"
+        is_allowed = (
+            token_file == expected_token_file
+            and token_file.is_file()
+            and namespace.startswith(self._namespace_prefix)
+        )
+        if not is_allowed:
+            raise RuntimeConfigurationError("model secret provisioning is outside the registered Guide plan")
+        create = await asyncio.create_subprocess_exec(
+            str(self._kubectl._kubectl_path),
+            "create",
+            "secret",
+            "generic",
+            "llm-d-hf-token",
+            "--namespace",
+            namespace,
+            f"--from-file=HF_TOKEN={token_file}",
+            "--dry-run=client",
+            "--output=yaml",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        secret_yaml, stderr = await create.communicate()
+        if create.returncode != 0:
+            self._record(["kubectl", "create", "secret"], create.returncode, _redact_output(stderr))
+            raise RuntimeError("host Hugging Face token could not be converted to a Kubernetes Secret")
+        apply = await asyncio.create_subprocess_exec(
+            str(self._kubectl._kubectl_path),
+            "apply",
+            "--namespace",
+            namespace,
+            "--filename=-",
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await apply.communicate(secret_yaml)
+        self._record(
+            ["kubectl", "apply", "secret"],
+            apply.returncode,
+            f"{_redact_output(stdout)}\n{_redact_output(stderr)}",
+        )
+        if apply.returncode != 0:
+            raise RuntimeError("host Hugging Face token could not be applied as a Kubernetes Secret")
+
     def _validate_kustomize(self, command: list[str]) -> None:
         namespace = command[3] if tuple(command[:3]) in {
             ("kubectl", "create", "namespace"),
@@ -291,8 +340,8 @@ class RegisteredGuideCommandRunner:
             "--namespace",
             namespace,
         )
+        rendered_overlay = _argument_after(command, "--kustomize")
         allowed = {
-            ("kubectl", "apply", "--namespace", namespace, "--kustomize", str(self._guide.manifest_path)),
             ("kubectl", "apply", "--namespace", namespace, "--filename", str(self._guide.direct_service_path)),
             ("kubectl", "apply", "--namespace", namespace, "--filename", str(self._guide.harness_model_pvc_path)),
             (
@@ -311,6 +360,10 @@ class RegisteredGuideCommandRunner:
             ("kubectl", "create", "namespace", namespace),
             ("kubectl", "delete", "namespace", namespace, "--wait=false"),
         }
+        if rendered_overlay is not None:
+            path = Path(rendered_overlay).resolve()
+            if path.is_dir() and path.is_relative_to(self._rendered_overlay_root):
+                allowed.add(("kubectl", "apply", "--namespace", namespace, "--kustomize", str(path)))
         prefix = tuple(command[: len(command) - 1]) if command[-1].startswith("--timeout=") else tuple(command)
         if prefix not in allowed:
             raise RuntimeConfigurationError("Kubernetes command operation is outside the registered Guide plan")
@@ -394,6 +447,7 @@ class LocalLlmdBenchmarkScenarioClient(BenchmarkScenarioClient):
         "no_proxy",
     )
     _RESULTS_DIRECTORY = ".sandbox-evaluate-results"
+    _PROFILE_DIRECTORY = Path("workload/profiles/inference-perf")
 
     def __init__(self, root: Path, version: str, timeout_seconds: int) -> None:
         self._root = root
@@ -407,11 +461,12 @@ class LocalLlmdBenchmarkScenarioClient(BenchmarkScenarioClient):
             raise RuntimeError("local llm-d-benchmark requires the sandbox deployment namespace")
         workspace = self._root / self._RESULTS_DIRECTORY / namespace
         workspace.mkdir(parents=True, exist_ok=True)
+        profile = self._profile_file(kwargs.get("scenario"))
         command = [
             str(self._executable), "--spec", self._SPEC, "run", "--namespace", namespace,
             "--workspace", str(workspace),
             "--endpoint-url", kwargs["endpoint_url"],
-            "--model", kwargs["model_name"], "--harness", "inference-perf", "--workload", "sanity_random.yaml",
+            "--model", kwargs["model_name"], "--harness", "inference-perf", "--workload", profile,
             "--wait-timeout", str(self._timeout_seconds),
             "--envvarspod", ",".join(self._HARNESS_PROXY_ENVIRONMENT),
         ]
@@ -438,6 +493,18 @@ class LocalLlmdBenchmarkScenarioClient(BenchmarkScenarioClient):
             "evidence_refs": [evidence],
             "measurement_kind": "llmdbenchmark_harness",
         }
+
+    def _profile_file(self, scenario: Any) -> str:
+        if not isinstance(scenario, dict):
+            raise RuntimeError("local llm-d-benchmark requires a registered workload profile")
+        profile = scenario.get("profile_file")
+        if not isinstance(profile, str) or not profile.endswith(".yaml") or Path(profile).name != profile:
+            raise RuntimeError("local llm-d-benchmark workload profile is invalid")
+        profile_path = self._root / self._PROFILE_DIRECTORY / profile
+        template_path = profile_path.with_suffix(f"{profile_path.suffix}.in")
+        if not profile_path.is_file() and not template_path.is_file():
+            raise RuntimeError("local llm-d-benchmark workload profile is not registered")
+        return profile
 
 
 def _load_llmdbenchmark_metrics(workspace: Path) -> tuple[dict[str, float], Path]:
@@ -500,17 +567,24 @@ def build_runtime_from_environment(
                 "variant": guide.variant,
                 "endpoint_service_name": guide.endpoint_service_name,
                 "endpoint_service_port": guide.endpoint_service_port,
+                "supported_model_ids": guide.supported_model_ids,
             },
         )
         if guide.adapter_type == "optimized-baseline-xpu":
             if settings.helm_path is None:
                 raise RuntimeConfigurationError("LLM_D_BENCH_HELM_PATH is required for optimized-baseline-xpu")
+            rendered_overlay_root = (
+                (guide.guide_root or settings.manifest_root)
+                / "guides"
+                / ".llm-d-bench-rendered-overlays"
+            )
             command_runner = RegisteredGuideCommandRunner(
                 settings.kubectl_path,
                 settings.helm_path,
                 settings.namespace_prefix,
                 guide,
                 max(settings.command_timeout_seconds, settings.readiness_timeout_seconds),
+                rendered_overlay_root,
             )
             adapters.append(
                 OptimizedBaselineGuideAdapter(
@@ -529,6 +603,9 @@ def build_runtime_from_environment(
                         model_deployment_name=guide.readiness_deployment_name or "",
                         direct_service_name=guide.endpoint_service_name or "",
                         model_id=guide.model_id or "",
+                        supported_model_ids=guide.supported_model_ids,
+                        model_token_file=Path.home() / ".cache" / "huggingface" / "token",
+                        rendered_overlay_root=rendered_overlay_root,
                         proxy_environment=guide.proxy_environment or {},
                         readiness_timeout_seconds=settings.readiness_timeout_seconds,
                     ),
@@ -566,6 +643,29 @@ def build_runtime_from_environment(
         retain_namespace_on_failure=settings.retain_namespace_on_failure,
     ).build()
     return runtime, catalog
+
+
+def build_namespace_reclaimer_from_environment(
+    environ: Mapping[str, str] | None = None,
+) -> Callable[[set[str]], Awaitable[None]] | None:
+    """Build the restart recovery reclaimer for namespaces owned by this runtime."""
+    settings = RuntimeEnvironment.from_environment(environ)
+    if settings is None:
+        return None
+    runner = RestrictedKubectlRunner(
+        settings.kubectl_path,
+        settings.namespace_prefix,
+        settings.command_timeout_seconds,
+    )
+
+    async def reclaim(guide_ids: set[str]) -> None:
+        for guide_id in sorted(guide_ids):
+            namespace = f"{settings.namespace_prefix}{guide_id}"
+            status, _stdout, stderr = await runner(["kubectl", "delete", "namespace", namespace, "--wait=false"])
+            if status not in {0, 1}:
+                raise RuntimeError(f"failed to reclaim namespace {namespace}: {stderr}")
+
+    return reclaim
 
 
 def _positive_integer(values: Mapping[str, str], name: str, default: int) -> int:
@@ -682,6 +782,7 @@ def _load_registered_guides(
         direct_service_path = None
         harness_model_pvc_path = None
         proxy_environment = None
+        supported_model_ids: tuple[str, ...] = ()
         if adapter_type == "optimized-baseline-xpu":
             required_adapter_fields = (
                 "guide_root",
@@ -702,6 +803,15 @@ def _load_registered_guides(
                 isinstance(key, str) and isinstance(value, str) for key, value in proxy_environment.items()
             ):
                 raise RuntimeConfigurationError("optimized-baseline-xpu proxy_environment must be a string map")
+            model_ids = entry.get("supported_model_ids", [entry["model_id"]])
+            valid_model_ids = isinstance(model_ids, list) and model_ids and all(
+                isinstance(model_id, str) and model_id for model_id in model_ids
+            )
+            if not valid_model_ids:
+                raise RuntimeConfigurationError(
+                    "optimized-baseline-xpu supported_model_ids must be a non-empty string list"
+                )
+            supported_model_ids = tuple(model_ids)
             guide_root = Path(entry["guide_root"]).resolve()
             router_values_path = Path(entry["router_values_path"]).resolve()
             direct_service_path = Path(entry["direct_service_path"]).resolve()
@@ -743,6 +853,7 @@ def _load_registered_guides(
                 router_chart_version=str(entry["router_chart_version"]) if entry.get("router_chart_version") else None,
                 router_release_name=str(entry["router_release_name"]) if entry.get("router_release_name") else None,
                 model_id=str(entry["model_id"]) if entry.get("model_id") else None,
+                supported_model_ids=supported_model_ids,
                 proxy_environment=proxy_environment,
             )
         )

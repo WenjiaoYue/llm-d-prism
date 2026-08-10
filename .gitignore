@@ -40,3 +40,4 @@ node_modules
 zipline-upload.zip
 llm-d-prism.code-workspace
 private/
+var/

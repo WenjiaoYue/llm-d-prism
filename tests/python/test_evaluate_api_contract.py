@@ -6,7 +6,7 @@ from llm_d_bench.api import create_app
 from llm_d_bench.core.run_models import ProblemDetailsModel, Run, RunCase, RunResult, RunStatus
 from llm_d_bench.core.run_store import JsonRunStore
 from llm_d_bench.services.evaluate_service import EvaluateService
-from llm_d_bench.services.guide_adapter import GuideDefinition
+from llm_d_bench.services.guide_adapter import GuideDefinition, ValidationResult
 from llm_d_bench.services.guide_catalog import GuideCatalog
 
 
@@ -33,6 +33,12 @@ class _GuideAdapter:
 
     def discover(self):
         return self._definition
+
+    def validate_inputs(self, definition, cluster_snapshot, overrides):
+        del definition, cluster_snapshot
+        if overrides.get("model_id") == "unregistered-model":
+            return ValidationResult(accepted=False, reasons=["unsupported_model_mapping"])
+        return ValidationResult(accepted=True)
 
 
 def _client(tmp_path: Path) -> tuple[TestClient, JsonRunStore]:
@@ -106,6 +112,22 @@ def test_evaluate_catalog_lists_only_registered_guides_and_rejects_unknown_guide
     assert [item["guide_id"] for item in catalog.json()["items"]] == ["guide-a", "guide-b"]
     assert rejected.status_code == 422
     assert rejected.json()["code"] == "unsupported_guide_mapping"
+
+
+def test_evaluate_preview_rejects_invalid_registered_deployment_inputs(tmp_path: Path) -> None:
+    client, _ = _client(tmp_path)
+
+    response = client.post(
+        "/api/v1/evaluate/runs:preview",
+        json={
+            "guides": [{"guide_ref": "guide-a", "model_id": "unregistered-model"}],
+            "workloads": [{"workload_id": "interactive"}],
+        },
+    )
+
+    assert response.status_code == 422
+    assert response.json()["code"] == "constraint_violation"
+    assert "unsupported_model_mapping" in response.json()["detail"]
 
 
 def test_evaluate_results_keeps_failed_cells_distinct_from_metrics(tmp_path: Path) -> None:
@@ -247,3 +269,22 @@ def test_lifespan_executes_queued_run_after_restart(tmp_path: Path) -> None:
     assert persisted.status == RunStatus.SUCCEEDED
     assert persisted.cases[0].status == RunStatus.SUCCEEDED
     assert persisted.results[0].metrics == {"throughput_rps": 1.0}
+
+
+def test_lifespan_reclaims_interrupted_case_namespaces(tmp_path: Path) -> None:
+    store = JsonRunStore(base_dir=str(tmp_path / "run_store"))
+    interrupted_run = _queued_run(store)
+    store.transition_run(interrupted_run.id, RunStatus.RUNNING, reason="test setup")
+    store.update_case_status(interrupted_run.id, interrupted_run.cases[0].id, RunStatus.RUNNING)
+    reclaimed: list[set[str]] = []
+
+    async def reclaimer(guide_ids: set[str]) -> None:
+        reclaimed.append(guide_ids)
+
+    with TestClient(create_app(store, evaluate_executor=_NeverExecutedExecutor(), namespace_reclaimer=reclaimer)):
+        pass
+
+    assert reclaimed == [{interrupted_run.cases[0].guide_id}]
+    persisted = store.get_run(interrupted_run.id)
+    assert persisted is not None
+    assert persisted.status == RunStatus.FAILED

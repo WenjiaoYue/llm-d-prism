@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import os
 from typing import Any, Literal
 
 from fastapi import APIRouter, BackgroundTasks, Header, Request
@@ -133,11 +135,25 @@ def _validate_registered_guides(request: Request, guides: list[dict[str, Any]]) 
         )
 
 
+def _validate_deployment_inputs(request: Request, guides: list[dict[str, Any]]) -> None:
+    """Apply the same registered-adapter validation used before deployment."""
+    catalog = request.app.state.guide_catalog
+    for guide in guides:
+        if catalog.get_adapter(guide["guide_ref"]) is None:
+            continue
+        overrides = {**guide.get("deployment_config", {}), "model_id": guide.get("model_id")}
+        result = catalog.validate(guide["guide_ref"], {}, overrides)
+        if not result.accepted:
+            reasons = ", ".join(result.reasons)
+            raise EvaluateValidationError(f"guide '{guide['guide_ref']}' deployment is invalid: {reasons}")
+
+
 @router.post("/runs:preview")
 async def preview_evaluate_run(payload: EvaluateRunRequest, request: Request) -> dict[str, Any]:
     guides, workloads = _payload(payload, request.app.state.workload_catalog)
     _validate_registered_guides(request, guides)
     try:
+        _validate_deployment_inputs(request, guides)
         return service.preview(guides=guides, workloads=workloads).as_dict()
     except EvaluateValidationError as exc:
         raise ProblemDetailsException(
@@ -159,6 +175,42 @@ async def get_evaluate_results(run_id: str, request: Request) -> dict[str, Any]:
             code="run_not_found",
         )
     return service.results_view(run)
+
+
+async def _kubectl_output(*arguments: str) -> str:
+    process = await asyncio.create_subprocess_exec(
+        os.environ.get("LLM_D_BENCH_KUBECTL_PATH", "kubectl"),
+        *arguments,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    stdout, stderr = await process.communicate()
+    if process.returncode != 0:
+        return stderr.decode(errors="replace").strip()
+    return stdout.decode(errors="replace").strip()
+
+
+@router.get("/runs/{run_id}/cases/{case_id}/diagnostics")
+async def get_evaluate_case_diagnostics(run_id: str, case_id: str, request: Request) -> dict[str, Any]:
+    run = request.app.state.run_store.get_run(run_id)
+    case = next((item for item in run.cases if item.id == case_id), None) if run else None
+    if case is None:
+        raise ProblemDetailsException(
+            status=404,
+            title="evaluate run case not found",
+            detail="the requested case does not belong to this Evaluate run",
+            code="run_case_not_found",
+        )
+    namespace_prefix = os.environ.get("LLM_D_BENCH_NAMESPACE_PREFIX", "")
+    if not namespace_prefix:
+        return {"available": False, "reason": "Kubernetes runtime diagnostics are not configured"}
+    namespace = f"{namespace_prefix}{case.guide_id}"
+    pods = await _kubectl_output("--namespace", namespace, "get", "pods", "-o", "wide")
+    events = await _kubectl_output("--namespace", namespace, "get", "events", "--sort-by=.lastTimestamp")
+    logs = await _kubectl_output(
+        "--namespace", namespace, "logs", "-l", "llm-d.ai/role=decode", "-c", "modelserver", "--tail=120"
+    )
+    return {"available": True, "namespace": namespace, "pods": pods, "events": events, "modelserver_logs": logs}
 
 
 @router.get("/runs")
@@ -333,6 +385,7 @@ async def create_evaluate_run(
     guides, workloads = _payload(payload, request.app.state.workload_catalog)
     try:
         _validate_registered_guides(request, guides)
+        _validate_deployment_inputs(request, guides)
         request_hash = stable_hash(payload.model_dump(mode="json"))
         if idempotency_key:
             existing = request.app.state.run_store.get_idempotent_run("evaluate-run", idempotency_key, request_hash)

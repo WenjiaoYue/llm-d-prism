@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { isAllowedControlPlanePath } from './control-plane.ts';
+import { controlPlaneRequestPath, isAllowedControlPlanePath } from './control-plane.ts';
 
 test('control plane allows regular Evaluate paths regardless of publication flag', () => {
     for (const publicationEnabled of [false, true]) {
+        assert.equal(isAllowedControlPlanePath('workloads', publicationEnabled), true);
         assert.equal(isAllowedControlPlanePath('evaluate/runs', publicationEnabled), true);
         assert.equal(isAllowedControlPlanePath('evaluate/runs/run-1', publicationEnabled), true);
         assert.equal(isAllowedControlPlanePath('evaluate/runs/run-1/results', publicationEnabled), true);
@@ -28,4 +29,10 @@ test('control plane gates all publication paths behind the feature flag', () => 
 test('control plane rejects unallowlisted paths', () => {
     assert.equal(isAllowedControlPlanePath('evaluate/runs/run-1/unknown', true), false);
     assert.equal(isAllowedControlPlanePath('evaluate/runs/run-1/publications', true), false);
+});
+
+test('encoded preview path normalizes to a literal-colon upstream request target', () => {
+    assert.equal(decodeURIComponent('evaluate/runs%3Apreview'), 'evaluate/runs:preview');
+    assert.equal(isAllowedControlPlanePath(decodeURIComponent('evaluate/runs%3Apreview'), false), true);
+    assert.equal(controlPlaneRequestPath(decodeURIComponent('evaluate/runs%3Apreview'), ''), '/api/v1/evaluate/runs:preview');
 });

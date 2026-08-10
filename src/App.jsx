@@ -98,6 +98,9 @@ function App() {
   });
 
   const [isMobileNavOpen, setIsMobileNavOpen] = useState(false);
+  const [isSidebarExpanded, setIsSidebarExpanded] = useState(() => {
+    return localStorage.getItem('prism_sidebar_expanded') === 'true';
+  });
   const [bypassLoading, setBypassLoading] = useState(false);
 
   const { fetchConfig, loadAllData, enableLLMDResults, loading, isRestoringConnections, gcsProfiles, loadingTasks } = dashboardData;
@@ -202,8 +205,8 @@ function App() {
   return (
     <ErrorBoundary>
       <div className="min-h-screen bg-slate-950 w-full overflow-hidden font-sans relative flex flex-col">
-        <LeftNavigation currentView={currentView} onNavigate={handleNavigate} isMobileOpen={isMobileNavOpen} optimizationEnabled={optimizationEnabled} />
-        <main ref={mainRef} className="flex-1 overflow-y-auto flex flex-col relative w-full h-screen">
+        <LeftNavigation currentView={currentView} onNavigate={handleNavigate} isMobileOpen={isMobileNavOpen} optimizationEnabled={optimizationEnabled} isExpanded={isSidebarExpanded} onExpandedChange={setIsSidebarExpanded} />
+        <main ref={mainRef} className={`relative flex h-screen min-w-0 flex-1 flex-col overflow-y-auto transition-[margin] duration-300 ${isSidebarExpanded ? 'md:ml-[22rem]' : 'md:ml-24'}`}>
           {/* Top Spark Progress Bar */}
           {showOverlays && (
             <div className="fixed top-0 left-0 right-0 h-1 bg-slate-900 z-[9999] pointer-events-none">

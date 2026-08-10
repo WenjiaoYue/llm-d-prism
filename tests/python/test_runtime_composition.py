@@ -47,6 +47,13 @@ def test_runtime_is_not_composed_without_explicit_enablement() -> None:
     assert build_runtime_from_environment({}) is None
 
 
+def test_runtime_disables_namespace_retention_on_failure(tmp_path: Path) -> None:
+    environment = _environment(tmp_path)
+    environment["LLM_D_BENCH_E2E_RETAIN_NAMESPACE_ON_FAILURE"] = "true"
+
+    assert RuntimeEnvironment.from_environment(environment).retain_namespace_on_failure is False
+
+
 def test_runtime_environment_composes_only_complete_registered_ports(tmp_path: Path) -> None:
     runtime, catalog = build_runtime_from_environment(_environment(tmp_path))
 
@@ -347,6 +354,9 @@ def test_local_llmdbenchmark_client_uses_a_fixed_run_only_command(
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", create_process)
     client = LocalLlmdBenchmarkScenarioClient(root, "0.7.0", 30)
+    profile = root / "workload" / "profiles" / "inference-perf" / "sanity_random.yaml.in"
+    profile.parent.mkdir(parents=True)
+    profile.write_text("load: {}\n", encoding="ascii")
     summary = (
         root
         / ".sandbox-evaluate-results"
@@ -387,6 +397,7 @@ def test_local_llmdbenchmark_client_uses_a_fixed_run_only_command(
             endpoint_url="http://direct-model.llm-d-bench-run-1.svc:8000",
             model_name="Qwen/Qwen3-0.6B",
             benchmark_namespace="llm-d-bench-run-1",
+            scenario={"profile_file": "sanity_random.yaml"},
         )
     )
 

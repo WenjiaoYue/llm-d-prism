@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+import shutil
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -34,6 +36,9 @@ class OptimizedBaselineGuidePolicy:
     model_deployment_name: str
     direct_service_name: str
     model_id: str
+    supported_model_ids: tuple[str, ...] = ()
+    model_token_file: Path | None = None
+    rendered_overlay_root: Path = Path()
     proxy_environment: dict[str, str] = field(default_factory=dict)
     readiness_timeout_seconds: int = 900
 
@@ -63,7 +68,23 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
     ) -> ValidationResult:
         if definition.guide_id != self._definition.guide_id:
             return ValidationResult(accepted=False, reasons=["unsupported_guide_mapping"])
-        required = int(overrides.get("required_accelerators", 2) or 2)
+        model_id = str(overrides.get("model_id") or self._policy.model_id)
+        if model_id not in self._supported_model_ids():
+            return ValidationResult(accepted=False, reasons=["unsupported_model_mapping"])
+        try:
+            deployment = {name: int(overrides.get(name, 1)) for name in _DEPLOYMENT_FIELDS}
+        except (TypeError, ValueError) as error:
+            return ValidationResult(accepted=False, reasons=[f"invalid deployment override: {error}"])
+        if any(value <= 0 for value in deployment.values()):
+            return ValidationResult(accepted=False, reasons=["deployment overrides must be positive integers"])
+        if deployment["accelerator_count"] != deployment["tensor_parallel_size"]:
+            return ValidationResult(
+                accepted=False,
+                reasons=[
+                    "accelerator_count must equal tensor_parallel_size for the registered single-node XPU overlay"
+                ],
+            )
+        required = deployment["replicas"] * deployment["accelerator_count"]
         available = int(cluster_snapshot.get("accelerators", 0) or 0)
         if available and required > available:
             return ValidationResult(accepted=False, reasons=["insufficient_accelerators"])
@@ -82,6 +103,9 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
     async def render(self, definition: GuideDefinition, overrides: dict[str, Any]) -> GuideDeploymentArtifact:
         if definition.guide_id != self._definition.guide_id:
             raise ValueError("adapter cannot render a different guide")
+        deployment = {name: int(overrides.get(name, 1)) for name in _DEPLOYMENT_FIELDS}
+        model_id = str(overrides.get("model_id") or self._policy.model_id)
+        rendered_overlay = self._render_overlay(deployment, model_id)
         contents = {
             "overlay": _tree_checksum(self._policy.overlay_path),
             "router_values": self._policy.router_values_path.read_text(encoding="utf-8"),
@@ -97,9 +121,10 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
                     "source_ref": definition.source_ref,
                     "manifest_checksum": manifest_checksum,
                     "overrides": overrides,
+                    "rendered_overlay": str(rendered_overlay),
                 }
             ),
-            manifest_ref=str(self._policy.overlay_path),
+            manifest_ref=str(rendered_overlay),
             values_checksum=stable_hash({"overrides": overrides}),
             source_ref=definition.source_ref,
             guide_content_hash=definition.content_hash,
@@ -109,8 +134,16 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
     async def deploy(self, artifact: GuideDeploymentArtifact, execution_context: dict[str, Any]) -> dict[str, Any]:
         self._validate_artifact(artifact)
         namespace = self._namespace(execution_context)
+        rendered_overlay = Path(artifact.manifest_ref or "").resolve()
+        status, stdout, stderr = await self._command_runner(["kubectl", "create", "namespace", namespace])
+        if status != 0 and "alreadyexists" not in (stdout + stderr).lower():
+            raise RuntimeError((stderr or stdout or "registered guide deployment failed").strip())
+        if self._policy.model_token_file:
+            create_secret = getattr(self._command_runner, "create_model_secret", None)
+            if not callable(create_secret):
+                raise RuntimeError("registered guide runner cannot provision the required model secret")
+            await create_secret(namespace, self._policy.model_token_file)
         plan = [
-            ["kubectl", "create", "namespace", namespace],
             [
                 "helm",
                 "upgrade",
@@ -124,9 +157,13 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
                 "--values",
                 str(self._policy.router_values_path),
             ],
-            ["kubectl", "apply", "--namespace", namespace, "--kustomize", str(self._policy.overlay_path)],
+            ["kubectl", "apply", "--namespace", namespace, "--kustomize", str(rendered_overlay)],
             ["kubectl", "apply", "--namespace", namespace, "--filename", str(self._policy.harness_model_pvc_path)],
         ]
+        for command in plan:
+            status, stdout, stderr = await self._command_runner(command)
+            if status != 0:
+                raise RuntimeError((stderr or stdout or "registered guide deployment failed").strip())
         if self._policy.proxy_environment:
             plan.append(
                 [
@@ -140,10 +177,8 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
                 ]
             )
         plan.append(["kubectl", "apply", "--namespace", namespace, "--filename", str(self._policy.direct_service_path)])
-        for index, command in enumerate(plan):
+        for command in plan[len(plan) - (2 if self._policy.proxy_environment else 1) :]:
             status, stdout, stderr = await self._command_runner(command)
-            if index == 0 and status != 0 and "alreadyexists" in (stdout + stderr).lower():
-                continue
             if status != 0:
                 raise RuntimeError((stderr or stdout or "registered guide deployment failed").strip())
         execution = {"namespace": namespace, "artifact_hash": artifact.artifact_hash}
@@ -193,8 +228,11 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
         content_matches = artifact.guide_content_hash == self._definition.content_hash
         if not source_matches or not content_matches:
             raise ValueError("guide source drift detected before deployment")
-        if artifact.manifest_ref != str(self._policy.overlay_path):
-            raise ValueError("artifact manifest reference drift detected before deployment")
+        rendered_overlay = Path(artifact.manifest_ref or "").resolve()
+        if not rendered_overlay.is_dir() or not rendered_overlay.is_relative_to(
+            self._policy.rendered_overlay_root.resolve()
+        ):
+            raise ValueError("artifact manifest reference is outside the rendered overlay allowlist")
         current_checksum = stable_hash(
             {
                 "overlay": _tree_checksum(self._policy.overlay_path),
@@ -205,6 +243,45 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
         )
         if artifact.manifest_checksum != current_checksum:
             raise ValueError("artifact manifest content drift detected before deployment")
+
+    def _render_overlay(self, deployment: dict[str, int], model_id: str) -> Path:
+        rendered_overlay = (
+            self._policy.rendered_overlay_root
+            / stable_hash({"guide": self._definition.content_hash})
+            / stable_hash({"deployment": deployment, "model_id": model_id})
+            / "vllm"
+        )
+        if rendered_overlay.exists():
+            shutil.rmtree(rendered_overlay)
+        rendered_overlay.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(self._policy.overlay_path, rendered_overlay)
+        patch_path = rendered_overlay / "patch-vllm.yaml"
+        claim_path = rendered_overlay / "resource-claim-template.yaml"
+        patch = patch_path.read_text(encoding="utf-8")
+        patch = re.sub(r"(?m)^(\s*replicas:)\s*\d+", rf"\g<1> {deployment['replicas']}", patch, count=1)
+        patch = re.sub(r"(?m)^(\s*--model=)\S+", rf"\g<1>{model_id}", patch, count=1)
+        replacement = f"--tensor-parallel-size={deployment['tensor_parallel_size']}"
+        patch = re.sub(r"--tensor-parallel-size=\d+", replacement, patch, count=1)
+        tp_line = re.search(r"(?m)^(?P<indent>\s*)--tensor-parallel-size=\d+ \\$", patch)
+        if tp_line is None:
+            raise ValueError("registered vLLM patch is missing tensor parallelism arguments")
+        indent = tp_line.group("indent")
+        continuation = chr(92)
+        inserted_arguments = "\n".join(
+            (
+                f"{indent}--max-num-seqs={deployment['max_num_seqs']} {continuation}",
+                f"{indent}--max-model-len={deployment['max_model_len']} {continuation}",
+            )
+        )
+        patch = patch[:tp_line.end()] + f"\n{inserted_arguments}" + patch[tp_line.end():]
+        patch_path.write_text(patch, encoding="utf-8")
+        claim = claim_path.read_text(encoding="utf-8")
+        claim = re.sub(r"(?m)^(\s*count:)\s*\d+", rf"\g<1> {deployment['accelerator_count']}", claim, count=1)
+        claim_path.write_text(claim, encoding="utf-8")
+        return rendered_overlay.resolve()
+
+    def _supported_model_ids(self) -> tuple[str, ...]:
+        return self._policy.supported_model_ids or (self._policy.model_id,)
 
     def _namespace(self, execution_context: dict[str, Any]) -> str:
         namespace = str(execution_context.get("namespace") or "")
@@ -219,3 +296,12 @@ def _tree_checksum(path: Path) -> dict[str, str]:
         for item in sorted(path.rglob("*"))
         if item.is_file()
     }
+
+
+_DEPLOYMENT_FIELDS = (
+    "replicas",
+    "tensor_parallel_size",
+    "accelerator_count",
+    "max_num_seqs",
+    "max_model_len",
+)

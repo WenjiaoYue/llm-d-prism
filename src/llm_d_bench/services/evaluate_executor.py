@@ -67,6 +67,7 @@ class OptimalBenchSuiteCoreExecutor:
     def _build_config(guide: RunGuide) -> dict[str, Any]:
         return {
             **guide.deployment_config,
+            "model_id": guide.model_id,
             "guide": guide.guide_ref,
             "guide_variant": guide.guide_variant,
             "config_id": guide.id,

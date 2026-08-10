@@ -141,15 +141,16 @@ const ITEM_THEMES = {
     }
 };
 
-export default function LeftNavigation({ currentView, onNavigate, isMobileOpen, optimizationEnabled = false }) {
-    const [isExpanded, setIsExpanded] = useState(() => {
+export default function LeftNavigation({ currentView, onNavigate, isMobileOpen, optimizationEnabled = false, isExpanded, onExpandedChange }) {
+    const [savedExpansion, setSavedExpansion] = useState(() => {
         const saved = localStorage.getItem('prism_sidebar_expanded');
         return saved !== null ? saved === 'true' : false;
     });
+    const expanded = isExpanded ?? savedExpansion;
 
     useEffect(() => {
-        localStorage.setItem('prism_sidebar_expanded', isExpanded);
-    }, [isExpanded]);
+        localStorage.setItem('prism_sidebar_expanded', expanded);
+    }, [expanded]);
 
     const handleItemClick = (view, disabled) => {
         if (!disabled) {
@@ -167,7 +168,7 @@ export default function LeftNavigation({ currentView, onNavigate, isMobileOpen, 
             'fixed top-20 left-4 h-[calc(100vh-6rem)]',
             isMobileOpen ? 'flex' : 'hidden md:flex',
             'flex-col border border-slate-900/65 bg-slate-950/50 backdrop-blur-xl rounded-3xl transition-all duration-300 z-50 shadow-[0_20px_50px_rgba(0,0,0,0.5)]',
-            isExpanded ? 'w-80' : 'w-20'
+            expanded ? 'w-80' : 'w-20'
         )}>
 
 
@@ -179,7 +180,7 @@ export default function LeftNavigation({ currentView, onNavigate, isMobileOpen, 
                         {/* Group Header with Stable Vertical Footprint */}
                         {group.title && (
                             <span className="relative text-[10px] text-slate-500 uppercase tracking-widest px-3 mb-2.5 font-bold h-4 flex items-center">
-                                {isExpanded ? group.title : (gIdx > 0 ? <div className="absolute left-[10px] w-[36px] h-[1px] bg-slate-800/80 shrink-0" /> : null)}
+                                {expanded ? group.title : (gIdx > 0 ? <div className="absolute left-[10px] w-[36px] h-[1px] bg-slate-800/80 shrink-0" /> : null)}
                             </span>
                         )}
 
@@ -195,7 +196,7 @@ export default function LeftNavigation({ currentView, onNavigate, isMobileOpen, 
                                     <button
                                         onClick={() => handleItemClick(item.view, item.disabled)}
                                         aria-disabled={item.disabled}
-                                        title={!isExpanded ? item.label : undefined}
+                                        title={!expanded ? item.label : undefined}
                                         className={cn(
                                             'group relative flex items-center gap-4 px-3 py-2.5 rounded-2xl transition-all duration-300 w-full text-left font-normal border',
                                             isActive
@@ -217,7 +218,7 @@ export default function LeftNavigation({ currentView, onNavigate, isMobileOpen, 
                                             <Icon className="w-5 h-5 shrink-0" />
                                         </div>
 
-                                        {isExpanded && (
+                                        {expanded && (
                                             <div className="flex flex-1 items-center justify-between truncate">
                                                 <span className={cn('text-sm tracking-wide truncate', isActive ? 'text-white font-medium' : 'font-normal')}>
                                                     {item.label}
@@ -232,7 +233,7 @@ export default function LeftNavigation({ currentView, onNavigate, isMobileOpen, 
                                         )}
 
                                         {/* Tooltip when Collapsed */}
-                                        {!isExpanded && (
+                                        {!expanded && (
                                             <div className="absolute left-16 top-1/2 -translate-y-1/2 px-3 py-1.5 bg-slate-900 border border-slate-800/60 text-white text-xs font-medium rounded-lg invisible group-hover:visible shadow-xl z-[99999] whitespace-nowrap flex items-center gap-2">
                                                 {item.label}
                                                 {item.disabled && <span className="text-[10px] text-slate-500 font-mono">(Coming soon)</span>}
@@ -249,11 +250,15 @@ export default function LeftNavigation({ currentView, onNavigate, isMobileOpen, 
             {/* Fixed Bottom-Left Toggle */}
             <div className="mt-auto border-t border-slate-900/65 px-4 py-4 flex items-center justify-start bg-slate-950/20 shrink-0 rounded-b-3xl">
                 <button
-                    onClick={() => setIsExpanded(!isExpanded)}
+                    onClick={() => {
+                        const nextExpanded = !expanded;
+                        setSavedExpansion(nextExpanded);
+                        onExpandedChange?.(nextExpanded);
+                    }}
                     className="h-8 w-8 rounded-xl font-mono text-slate-500 hover:text-white hover:bg-slate-900/50 transition-all flex items-center justify-center cursor-pointer text-xs font-bold border border-slate-900/60 hover:border-slate-800/65"
-                    title={isExpanded ? "Collapse Sidebar" : "Expand Sidebar"}
+                    title={expanded ? "Collapse Sidebar" : "Expand Sidebar"}
                 >
-                    {isExpanded ? "<|" : "|>"}
+                    {expanded ? "<|" : "|>"}
                 </button>
             </div>
         </aside>

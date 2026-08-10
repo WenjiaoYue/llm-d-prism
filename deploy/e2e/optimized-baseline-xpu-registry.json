@@ -14,6 +14,9 @@
     "router_chart_version": "v0.9.0",
     "router_release_name": "optimized-baseline-router",
     "model_id": "Qwen/Qwen3-0.6B",
+    "supported_model_ids": [
+      "Qwen/Qwen3-0.6B"
+    ],
     "proxy_environment": {
       "HTTP_PROXY": "http://proxy.ims.intel.com:911",
       "HTTPS_PROXY": "http://proxy.ims.intel.com:911",

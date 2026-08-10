@@ -108,3 +108,38 @@ def test_catalog_reference_rejects_registered_profile_overrides(tmp_path: Path) 
     assert response.status_code == 422
     assert response.json()["code"] == "constraint_violation"
     assert response.json()["detail"] == "catalog-backed workloads cannot override registered fields: qps"
+
+
+def test_catalog_loads_immutable_inference_perf_profiles(tmp_path: Path) -> None:
+    profile_root = tmp_path / "inference-perf"
+    profile_root.mkdir()
+    profile = profile_root / "sanity_random.yaml.in"
+    profile.write_text(
+        "\n".join(
+            (
+                "load:",
+                "  type: constant",
+                "  stages:",
+                "    - rate: 1",
+                "      duration: 30",
+                "api:",
+                "  type: completion",
+                "  streaming: true",
+                "data:",
+                "  type: random",
+                "  input_distribution: {mean: 384}",
+                "  output_distribution: {mean: 50}",
+                "",
+            )
+        ),
+        encoding="utf-8",
+    )
+
+    definition = WorkloadCatalog.from_inference_perf_profiles(profile_root).list_definitions()[0]
+
+    assert definition.workload_id == "sanity_random"
+    assert definition.snapshot["profile_file"] == "sanity_random.yaml"
+    assert definition.snapshot["qps"] == 1.0
+    assert definition.snapshot["duration_seconds"] == 30.0
+    assert definition.snapshot["avg_input_tokens"] == 384
+    assert definition.snapshot["avg_output_tokens"] == 50

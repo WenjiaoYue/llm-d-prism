@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -35,7 +36,17 @@ from llm_d_bench.services.workload_catalog import WorkloadCatalog
 @asynccontextmanager
 async def _evaluate_run_lifespan(app: FastAPI):
     store = app.state.run_store
+    interrupted_guide_ids = {
+        case.guide_id
+        for run in store.list_runs(limit=10_000)
+        if run.status in {RunStatus.RUNNING, RunStatus.CANCELLING}
+        for case in run.cases
+        if case.status == RunStatus.RUNNING
+    }
     store.recover_incomplete_runs()
+    reclaimer = app.state.namespace_reclaimer
+    if reclaimer is not None and interrupted_guide_ids:
+        await reclaimer(interrupted_guide_ids)
     worker = app.state.evaluate_worker
     if worker is not None:
         for run in store.list_runs(limit=10_000, status=RunStatus.QUEUED):
@@ -52,6 +63,7 @@ def create_app(
     guide_catalog: GuideCatalog | None = None,
     workload_catalog: WorkloadCatalog | None = None,
     prism_result_client: PrismResultClient | None = None,
+    namespace_reclaimer: Callable[[set[str]], Awaitable[None]] | None = None,
 ) -> FastAPI:
     app = FastAPI(
         title=API_TITLE,
@@ -65,6 +77,7 @@ def create_app(
 
     store = run_store or JsonRunStore()
     app.state.run_store = store
+    app.state.namespace_reclaimer = namespace_reclaimer
     app.state.pd_search_service = pd_search_service or PDSearchService()
     app.state.guide_catalog = guide_catalog or GuideCatalog()
     app.state.workload_catalog = workload_catalog or WorkloadCatalog()

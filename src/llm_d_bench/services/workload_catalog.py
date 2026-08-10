@@ -4,7 +4,11 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import dataclass
+from hashlib import sha256
+from pathlib import Path
 from typing import Any
+
+import yaml
 
 
 class WorkloadCatalogError(ValueError):
@@ -56,6 +60,87 @@ class WorkloadCatalog:
                 )
             raise WorkloadCatalogError(f"workload '{workload_id}' is not registered")
         return deepcopy(definition.snapshot)
+
+    @classmethod
+    def from_inference_perf_profiles(cls, profile_root: Path) -> WorkloadCatalog:
+        """Build a read-only Catalog from the approved upstream profile directory."""
+        root = profile_root.resolve()
+        if not root.is_dir():
+            raise WorkloadCatalogError(f"inference-perf profile directory is unavailable: {root}")
+        definitions = [_profile_definition(profile, root) for profile in sorted(root.glob("*.yaml*"))]
+        if not definitions:
+            raise WorkloadCatalogError(f"inference-perf profile directory has no YAML profiles: {root}")
+        return cls(definitions)
+
+
+def _profile_definition(profile_path: Path, profile_root: Path) -> WorkloadDefinition:
+    raw = profile_path.read_bytes()
+    try:
+        profile = yaml.safe_load(raw) or {}
+    except yaml.YAMLError as error:
+        raise WorkloadCatalogError(f"invalid inference-perf profile: {profile_path.name}") from error
+    if not isinstance(profile, dict):
+        raise WorkloadCatalogError(f"inference-perf profile must be an object: {profile_path.name}")
+
+    workload_id = profile_path.name.removesuffix(".in").removesuffix(".yaml")
+    stages = _profile_stages(profile.get("load"))
+    input_tokens, output_tokens = _profile_token_means(profile.get("data"))
+    profile_file = profile_path.relative_to(profile_root).name.removesuffix(".in")
+    content_hash = sha256(raw).hexdigest()
+    return WorkloadDefinition(
+        workload_id=workload_id,
+        version=f"upstream-{content_hash[:12]}",
+        name=workload_id.replace("_", " ").replace("-", " ").title(),
+        description=f"Upstream inference-perf profile: {profile_file}",
+        snapshot={
+            "workload_id": workload_id,
+            "profile_file": profile_file,
+            "profile_content_hash": content_hash,
+            "load_type": profile.get("load", {}).get("type", "unknown"),
+            "api_type": profile.get("api", {}).get("type", "completion"),
+            "streaming": bool(profile.get("api", {}).get("streaming", False)),
+            "stages": stages,
+            "qps": stages[0]["rate"] if stages else 0,
+            "peak_qps": max((stage["rate"] for stage in stages), default=0),
+            "duration_seconds": sum(stage["duration_seconds"] for stage in stages),
+            "avg_input_tokens": input_tokens,
+            "avg_output_tokens": output_tokens,
+        },
+    )
+
+
+def _profile_stages(load: Any) -> list[dict[str, float]]:
+    if not isinstance(load, dict) or not isinstance(load.get("stages"), list):
+        return []
+    stages = []
+    for stage in load["stages"]:
+        if not isinstance(stage, dict) or not isinstance(stage.get("rate"), (int, float)):
+            continue
+        duration = stage.get("duration", 0)
+        if not isinstance(duration, (int, float)):
+            continue
+        stages.append({"rate": float(stage["rate"]), "duration_seconds": float(duration)})
+    return stages
+
+
+def _profile_token_means(data: Any) -> tuple[int, int]:
+    if not isinstance(data, dict):
+        return 0, 0
+    if data.get("type") == "random":
+        return _distribution_mean(data.get("input_distribution")), _distribution_mean(data.get("output_distribution"))
+    shared_prefix = data.get("shared_prefix")
+    if isinstance(shared_prefix, dict):
+        input_tokens = _integer(shared_prefix.get("system_prompt_len")) + _integer(shared_prefix.get("question_len"))
+        return input_tokens, _integer(shared_prefix.get("output_len"))
+    return 0, 0
+
+
+def _distribution_mean(distribution: Any) -> int:
+    return _integer(distribution.get("mean")) if isinstance(distribution, dict) else 0
+
+
+def _integer(value: Any) -> int:
+    return int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else 0
 
 
 def standard_workloads() -> list[WorkloadDefinition]:
