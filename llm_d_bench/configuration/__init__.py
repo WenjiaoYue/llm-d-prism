@@ -1,0 +1,1 @@
+"""Configuration module boundary; workload and candidate contracts will be defined here."""
