@@ -1001,7 +1001,7 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
             || !Number.isInteger(endIndex)
         ) return;
         const effectiveStartIndex = usesDurationRange ? 0 : startIndex;
-        const start = timelinePoints[effectiveStartIndex].start_seconds;
+        const start = usesDurationRange ? 0 : timelinePoints[effectiveStartIndex].start_seconds;
         const end = timelinePoints[endIndex].end_seconds;
         const scale = Number(form.scaleFactor);
         setTimelineSelection({ startIndex: effectiveStartIndex, endIndex });
@@ -2715,7 +2715,7 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                                                                         fill="url(#simulationRequestDensity)"
                                                                         isAnimationActive={false}
                                                                     />
-                                                                    {supportsTraceRange && <Brush
+                                                                    {supportsTraceRange && !usesDurationRange && <Brush
                                                                         dataKey="time_seconds"
                                                                         height={34}
                                                                         stroke="#22d3ee"
@@ -2729,6 +2729,27 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                                                                 </AreaChart>
                                                             </ResponsiveContainer>
                                                         </div>
+                                                        {supportsTraceRange && usesDurationRange && (
+                                                            <div className="mt-3 rounded-lg border border-slate-700/70 bg-slate-950/70 px-3 py-3">
+                                                                <div className="mb-2 flex items-center justify-between text-[11px] text-slate-400">
+                                                                    <span>Fixed start: 0s</span>
+                                                                    <span>End: {String(Number(form.traceEndSeconds))}s</span>
+                                                                </div>
+                                                                <input
+                                                                    aria-label="Replay end time"
+                                                                    type="range"
+                                                                    min="0"
+                                                                    max={timelinePoints.length - 1}
+                                                                    step="1"
+                                                                    value={timelineSelection.endIndex}
+                                                                    onChange={(event) => updateTimelineSelection({
+                                                                        startIndex: 0,
+                                                                        endIndex: Number(event.target.value),
+                                                                    })}
+                                                                    className="h-2 w-full cursor-pointer accent-cyan-400"
+                                                                />
+                                                            </div>
+                                                        )}
                                                         <div className="mt-4 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
                                                             {supportsTraceRange && <div>
                                                                 <div className="text-xs font-medium text-slate-400">Replay start (seconds)</div>
