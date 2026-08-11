@@ -70,6 +70,7 @@ const FALLBACK_SCENARIOS = [
     { value: 'api-calling', label: 'Tool & API Use' },
     { value: 'coding', label: 'Code Generation' },
 ];
+const RESPONSE_CODE_ISSUE_PAGE_SIZE = 50;
 const SCENARIO_LABELS = Object.fromEntries(
     FALLBACK_SCENARIOS.map((scenario) => [scenario.value, scenario.label]),
 );
@@ -145,6 +146,11 @@ function formatNumber(value, suffix = '') {
     return `${formatted}${suffix}`;
 }
 
+function formatCount(value) {
+    if (value === null || value === undefined) return '—';
+    return new Intl.NumberFormat(undefined, { maximumFractionDigits: 0 }).format(value);
+}
+
 function formatBytes(value) {
     if (!Number.isFinite(Number(value))) return null;
     const bytes = Number(value);
@@ -174,18 +180,37 @@ function taskDataset(task) {
 function taskStatusChip(status) {
     const normalized = String(status || '').toLowerCase();
     if (normalized === 'completed') return 'verified';
-    if (normalized === 'running') return 'active';
+    if (normalized === 'running') return 'running';
     if (['queued', 'pending', 'stopping', 'cancelling'].includes(normalized)) return 'pending';
     return normalized || 'inactive';
 }
 
 function taskMetrics(task) {
     const summary = task?.result?.summary || task?.live_summary || task?.summary || {};
+    const backendOptions = task?.simulation?.backend_options || task?.backend_options || {};
+    let totalRequests = numberAt(summary, ['total_requests', 'requests_total', 'request_count']);
+    let failedRequests = numberAt(summary, ['failed_requests', 'requests_failed', 'error_count']);
+    if ((totalRequests === null || failedRequests === null) && Array.isArray(summary.completion_timeline)) {
+        const totals = summary.completion_timeline.reduce((current, point) => ({
+            total: current.total + Number(point.completed_requests || 0),
+            failed: current.failed + Number(point.failed_requests || 0),
+        }), { total: 0, failed: 0 });
+        totalRequests = totals.total;
+        failedRequests = totals.failed;
+    }
+    const ttftSloSeconds = numberAt(backendOptions, ['ttft_slo']);
+    const tpotSloSeconds = numberAt(backendOptions, ['tpot_slo']);
+    const errorRateSlo = numberAt(backendOptions, ['error_rate_slo']);
     return {
         requestRate: numberAt(summary, ['request_throughput.avg', 'throughput_rps', 'requests_per_second']),
-        tokenRate: numberAt(summary, ['output_token_throughput.avg', 'throughput_tps', 'tokens_per_second']),
+        errorRate: totalRequests > 0 && failedRequests !== null
+            ? failedRequests / totalRequests * 100
+            : null,
         ttft: numberAt(summary, ['ttft.mean_ms', 'time_to_first_token.avg', 'ttft_ms']),
         tpot: numberAt(summary, ['tpot.mean_ms', 'inter_token_latency.avg', 'tpot_ms']),
+        ttftSloMs: ttftSloSeconds === null ? null : ttftSloSeconds * 1000,
+        tpotSloMs: tpotSloSeconds === null ? null : tpotSloSeconds * 1000,
+        errorRateSlo,
     };
 }
 
@@ -212,14 +237,38 @@ function formatTimestamp(value) {
     return Number.isNaN(date.getTime()) ? String(value) : date.toLocaleString();
 }
 
+function formatDurationSeconds(value) {
+    const seconds = Number(value);
+    if (!Number.isFinite(seconds) || seconds < 0) return '—';
+    const totalSeconds = Math.round(seconds);
+    if (totalSeconds < 60) return `${totalSeconds} s`;
+    if (totalSeconds < 3600) {
+        const minutes = Math.floor(totalSeconds / 60);
+        const remainingSeconds = totalSeconds % 60;
+        return remainingSeconds ? `${minutes} min ${remainingSeconds} s` : `${minutes} min`;
+    }
+    const hours = Math.floor(totalSeconds / 3600);
+    const remainingMinutes = Math.floor((totalSeconds % 3600) / 60);
+    return remainingMinutes ? `${hours} h ${remainingMinutes} min` : `${hours} h`;
+}
+
 function formatDuration(task, summary) {
+    if (String(task?.status || '').toLowerCase() === 'running') {
+        const elapsed = String(task?.progress_message || '').match(
+            /Simulation running\s*·\s*([\d.]+)s/
+        );
+        if (elapsed) return formatDurationSeconds(Number(elapsed[1]));
+    }
+    if (task?.started_at) {
+        const start = new Date(task.started_at);
+        const end = task.completed_at ? new Date(task.completed_at) : new Date();
+        const elapsedSeconds = (end.getTime() - start.getTime()) / 1000;
+        if (Number.isFinite(elapsedSeconds) && elapsedSeconds >= 0) {
+            return formatDurationSeconds(elapsedSeconds);
+        }
+    }
     const reported = numberAt(summary, ['duration_seconds', 'benchmark_duration.avg', 'duration']);
-    if (reported !== null) return formatNumber(reported, ' s');
-    if (!task?.started_at) return '—';
-    const end = task.completed_at ? new Date(task.completed_at) : new Date();
-    const start = new Date(task.started_at);
-    const seconds = (end.getTime() - start.getTime()) / 1000;
-    return Number.isFinite(seconds) && seconds >= 0 ? formatNumber(seconds, ' s') : '—';
+    return reported === null ? '—' : formatDurationSeconds(reported);
 }
 
 function metricDistribution(source) {
@@ -283,6 +332,24 @@ function DetailCard({ label, value, accent = 'text-slate-100', detail }) {
     );
 }
 
+function ConfigurationGroup({ title, items }) {
+    const visibleItems = items.filter(([, value]) => value !== null && value !== undefined && value !== '');
+    if (!visibleItems.length) return null;
+    return (
+        <section className="rounded-lg border border-slate-800 bg-slate-950/35 p-4">
+            <h4 className="mb-3 text-[10px] font-bold uppercase tracking-wider text-slate-500">{title}</h4>
+            <dl className="grid gap-x-5 gap-y-3 text-xs sm:grid-cols-2">
+                {visibleItems.map(([label, value]) => (
+                    <div key={label} className={label === 'Trace path' || label === 'Endpoint' ? 'sm:col-span-2' : ''}>
+                        <dt className="text-slate-600">{label}</dt>
+                        <dd className="mt-0.5 break-all text-slate-200">{value}</dd>
+                    </div>
+                ))}
+            </dl>
+        </section>
+    );
+}
+
 const EMPTY_ADVANCED_FILTERS = {
     backend: '',
     model: '',
@@ -294,11 +361,20 @@ const EMPTY_ADVANCED_FILTERS = {
 };
 
 const TASK_WIZARD_STEPS = [
-    'Endpoint',
+    'Benchmark & Endpoint',
     'Scenario & Prompt',
     'Load & Backend',
     'Task Details',
 ];
+
+const AIPERF_OPTION_FORM_KEYS = {
+    random_seed: 'randomSeed',
+    num_profile_runs: 'numProfileRuns',
+    profile_run_cooldown_seconds: 'profileRunCooldownSeconds',
+    concurrency: 'aiperfConcurrency',
+    max_context_length: 'maxContextLength',
+    trace_idle_gap_cap_seconds: 'traceIdleGapCapSeconds',
+};
 
 function LatencyMetricTimeline({ title, metric, data, color }) {
     return (
@@ -346,6 +422,7 @@ function scenarioDisplayName(value) {
 function backendOptionLabel(key) {
     if (key === 'ttft_slo') return 'TTFT SLO';
     if (key === 'tpot_slo') return 'TPOT SLO';
+    if (key === 'error_rate_slo') return 'Error Rate SLO';
     return displayName(key);
 }
 
@@ -353,7 +430,19 @@ function backendOptionValue(key, value) {
     if (key === 'ttft_slo' || key === 'tpot_slo') {
         return `${formatNumber(Number(value) * 1000)} ms`;
     }
+    if (key === 'error_rate_slo') return `${formatNumber(Number(value))}%`;
     return typeof value === 'object' ? JSON.stringify(value) : String(value);
+}
+
+function responseStatusGuidance(statusCode) {
+    if (statusCode === null || statusCode === undefined) return 'The request failed before an HTTP response code was available.';
+    if (statusCode === 401 || statusCode === 403) return 'Check authentication, authorization, or tenant policy.';
+    if (statusCode === 429) return 'The endpoint rate-limited requests; reduce or control offered load.';
+    if (statusCode === 500) return 'The serving application encountered an internal error.';
+    if (statusCode === 502 || statusCode === 503) return 'Check the upstream provider, gateway, availability, or failover path.';
+    if (statusCode >= 400 && statusCode < 500) return 'The endpoint rejected the request; inspect request and policy details.';
+    if (statusCode >= 500) return 'The server or an upstream dependency failed to serve the request.';
+    return 'Inspect the response and task log for this status code.';
 }
 
 export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav }) {
@@ -408,6 +497,12 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
     const [isTaskDetailOpen, setIsTaskDetailOpen] = useState(false);
     const [detailTab, setDetailTab] = useState('summary');
     const [task, setTask] = useState(null);
+    const [selectedResponseCode, setSelectedResponseCode] = useState(undefined);
+    const [responseCodeIssues, setResponseCodeIssues] = useState([]);
+    const [responseCodeIssueTotal, setResponseCodeIssueTotal] = useState(0);
+    const [responseCodeIssuePage, setResponseCodeIssuePage] = useState(0);
+    const [responseCodeIssuesLoading, setResponseCodeIssuesLoading] = useState(false);
+    const [responseCodeIssuesError, setResponseCodeIssuesError] = useState('');
     const selectedTaskIdRef = useRef(null);
     const modelDiscoveryRequestRef = useRef(0);
     const [form, setForm] = useState({
@@ -434,8 +529,14 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
         threads: '55',
         ttftSlo: '',
         tpotSlo: '',
+        errorRateSlo: '',
         earlyStopErrorThreshold: '',
         randomSeed: '',
+        numProfileRuns: '1',
+        profileRunCooldownSeconds: '',
+        aiperfConcurrency: '1',
+        maxContextLength: '',
+        traceIdleGapCapSeconds: '',
     });
 
     const update = (key, value) => setForm((current) => ({ ...current, [key]: value }));
@@ -665,6 +766,7 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
 
     const closeTaskDetails = () => {
         selectedTaskIdRef.current = null;
+        closeResponseCodeIssues();
         setTask(null);
         setIsTaskDetailOpen(false);
     };
@@ -683,7 +785,15 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
             setBackends(items);
             setForm((current) => ({
                 ...current,
-                backend: 'trace-replayer',
+                backend: items.some((item) => (
+                    (item.name || item.id || item.value) === current.backend
+                ))
+                    ? current.backend
+                    : items.some((item) => (
+                        (item.name || item.id || item.value) === 'trace-replayer'
+                    ))
+                        ? 'trace-replayer'
+                        : (items[0]?.name || items[0]?.id || items[0]?.value || ''),
                 scenario: current.scenario || 'chat',
             }));
         } else {
@@ -724,6 +834,44 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
     const taskStatus = String(task?.status || '').toLowerCase();
     const hasActiveTasks = counts.queued > 0 || counts.running > 0
         || tasks.some((item) => RUNNING_STATUSES.has(String(item.status || '').toLowerCase()));
+
+    const openResponseCodeIssues = async (statusCode, page = 0) => {
+        if (!taskId) return;
+        setSelectedResponseCode(statusCode);
+        setResponseCodeIssuePage(page);
+        setResponseCodeIssues([]);
+        if (page === 0) setResponseCodeIssueTotal(0);
+        setResponseCodeIssuesError('');
+        setResponseCodeIssuesLoading(true);
+        try {
+            const encodedCode = statusCode === null ? 'unknown' : String(statusCode);
+            const offset = page * RESPONSE_CODE_ISSUE_PAGE_SIZE;
+            const payload = await requestJson(
+                `/api/simulation/tasks/${encodeURIComponent(taskId)}/response-code-issues?status_code=${encodeURIComponent(encodedCode)}&offset=${offset}&limit=${RESPONSE_CODE_ISSUE_PAGE_SIZE}`
+            );
+            setResponseCodeIssues(Array.isArray(payload?.issues) ? payload.issues : []);
+            setResponseCodeIssueTotal(Number(payload?.total ?? 0));
+        } catch (error) {
+            setResponseCodeIssuesError(`Unable to load request issues: ${error.message}`);
+        } finally {
+            setResponseCodeIssuesLoading(false);
+        }
+    };
+
+    const closeResponseCodeIssues = () => {
+        setSelectedResponseCode(undefined);
+        setResponseCodeIssues([]);
+        setResponseCodeIssueTotal(0);
+        setResponseCodeIssuePage(0);
+        setResponseCodeIssuesError('');
+    };
+
+    useEffect(() => {
+        if (taskStatus === 'running' && ['latency', 'throughput'].includes(detailTab)) {
+            setDetailTab('summary');
+        }
+    }, [detailTab, taskStatus]);
+
     useEffect(() => {
         if (!hasActiveTasks && !RUNNING_STATUSES.has(taskStatus)) return undefined;
         let active = true;
@@ -749,6 +897,23 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
         () => backends.find((item) => (item.name || item.id || item.value) === form.backend),
         [backends, form.backend]
     );
+    const traceFormatCapabilities = (
+        selectedBackend?.capabilities?.trace_format_capabilities?.[form.traceFormat] || {}
+    );
+    const supportsTraceRange = traceFormatCapabilities.supports_trace_range
+        ?? selectedBackend?.capabilities?.supports_trace_range === true;
+    const traceRangeMode = traceFormatCapabilities.trace_range_mode
+        ?? (supportsTraceRange ? 'start_end' : 'none');
+    const usesDurationRange = traceRangeMode === 'duration';
+    const scaleFactorTraceFormats = selectedBackend?.capabilities?.scale_factor_trace_formats || [];
+    const supportsScaleFactor = traceFormatCapabilities.supports_scale_factor
+        ?? scaleFactorTraceFormats.includes(form.traceFormat);
+    const isPublicDataset = selectedDataset?.source_type === 'aiperf_public_dataset';
+    const aiperfAdvancedOptions = (
+        selectedBackend?.capabilities?.advanced_options || []
+    ).filter((option) => (
+        !Array.isArray(option.trace_formats) || option.trace_formats.includes(form.traceFormat)
+    ));
     const availableScenarios = useMemo(() => {
         const supported = new Set((selectedBackend?.scenarios || []).map((scenario) => (
             scenario.name || scenario.value || scenario.id
@@ -772,7 +937,7 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
 
     useEffect(() => {
         let active = true;
-        if (!form.dataset || selectedDataset?.downloaded !== true) {
+        if (!form.dataset || selectedDataset?.downloaded !== true || isPublicDataset) {
             setTimeline(null);
             setTimelineError('');
             setTimelineLoading(false);
@@ -797,12 +962,16 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                 setForm((current) => {
                     if (current.dataset !== datasetName) return current;
                     const scale = Number(current.scaleFactor);
-                    const effectiveScale = Number.isFinite(scale) && scale > 0 ? scale : 1;
+                    const effectiveScale = supportsScaleFactor && Number.isFinite(scale) && scale > 0
+                        ? scale : 1;
                     return {
                         ...current,
+                        scaleFactor: supportsScaleFactor ? current.scaleFactor : '1',
                         traceStartSeconds: '0',
-                        traceEndSeconds: String(duration),
-                        durationSeconds: String(Math.max(1, Math.ceil(duration / effectiveScale))),
+                        traceEndSeconds: supportsTraceRange ? String(duration) : '',
+                        durationSeconds: supportsTraceRange
+                            ? String(Math.max(1, Math.ceil(duration / effectiveScale)))
+                            : current.durationSeconds,
                     };
                 });
             })
@@ -815,18 +984,27 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
         return () => {
             active = false;
         };
-    }, [form.dataset, selectedDataset?.downloaded]);
+    }, [
+        form.dataset,
+        isPublicDataset,
+        selectedDataset?.downloaded,
+        supportsScaleFactor,
+        supportsTraceRange,
+    ]);
 
     const updateTimelineSelection = ({ startIndex, endIndex }) => {
         if (
+            !supportsTraceRange
+            ||
             !timelinePoints.length
             || !Number.isInteger(startIndex)
             || !Number.isInteger(endIndex)
         ) return;
-        const start = timelinePoints[startIndex].start_seconds;
+        const effectiveStartIndex = usesDurationRange ? 0 : startIndex;
+        const start = timelinePoints[effectiveStartIndex].start_seconds;
         const end = timelinePoints[endIndex].end_seconds;
         const scale = Number(form.scaleFactor);
-        setTimelineSelection({ startIndex, endIndex });
+        setTimelineSelection({ startIndex: effectiveStartIndex, endIndex });
         setForm((current) => ({
             ...current,
             traceStartSeconds: String(start),
@@ -836,6 +1014,7 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
     };
 
     const updateScaleFactor = (value) => {
+        if (!supportsScaleFactor) return;
         const scale = Number(value);
         setForm((current) => {
             const start = Number(current.traceStartSeconds);
@@ -851,6 +1030,10 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
     };
 
     const updateDuration = (value) => {
+        if (!supportsTraceRange) {
+            update('durationSeconds', value);
+            return;
+        }
         const requestedDuration = Number(value);
         const scale = Number(form.scaleFactor);
         const start = Number(form.traceStartSeconds);
@@ -890,6 +1073,9 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
             dataset: value,
             tracePath: dataset?.downloaded ? (dataset.path || dataset.file_path || '') : '',
             traceFormat: dataset?.trace_format || dataset?.format || current.traceFormat,
+            scaleFactor: (
+                selectedBackend?.capabilities?.scale_factor_trace_formats || []
+            ).includes(dataset?.trace_format || dataset?.format) ? current.scaleFactor : '1',
             traceStartSeconds: '0',
             traceEndSeconds: '',
         }));
@@ -903,6 +1089,32 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
             dataset: '',
             tracePath: '',
             traceFormat: '',
+            scaleFactor: '1',
+            traceStartSeconds: '0',
+            traceEndSeconds: '',
+        }));
+    };
+
+    const chooseBackend = (value) => {
+        setDatasetDownloadError('');
+        setTimeline(null);
+        setTimelineError('');
+        const backend = backends.find((item) => (
+            (item.name || item.id || item.value) === value
+        ));
+        const supportedScenarios = (backend?.scenarios || []).map((scenario) => (
+            scenario.name || scenario.value || scenario.id
+        ));
+        setForm((current) => ({
+            ...current,
+            backend: value,
+            scenario: supportedScenarios.includes(current.scenario)
+                ? current.scenario
+                : supportedScenarios[0] || current.scenario,
+            dataset: '',
+            tracePath: '',
+            traceFormat: '',
+            scaleFactor: '1',
             traceStartSeconds: '0',
             traceEndSeconds: '',
         }));
@@ -954,6 +1166,20 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                 }
             }
             if (!form.modelName.trim()) next.push('Model name is required.');
+            if (form.backend === 'aiperf') {
+                aiperfAdvancedOptions.forEach((option) => {
+                    const value = form[AIPERF_OPTION_FORM_KEYS[option.name]];
+                    if (value === '') return;
+                    const numericValue = Number(value);
+                    if (!Number.isFinite(numericValue)) {
+                        next.push(`${option.label} must be a number.`);
+                    } else if (option.minimum !== undefined && numericValue < option.minimum) {
+                        next.push(`${option.label} must be at least ${option.minimum}.`);
+                    } else if (option.maximum !== undefined && numericValue > option.maximum) {
+                        next.push(`${option.label} must be at most ${option.maximum}.`);
+                    }
+                });
+            }
         }
         if (step === 1) {
             if (!form.scenario) next.push('Choose a Chat, Tool & API Use, or Code Generation scenario.');
@@ -963,20 +1189,36 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
             } else if (!form.tracePath) {
                 next.push('The downloaded dataset path is unavailable.');
             }
-            if (timelineLoading) next.push('Wait for the dataset timeline to finish loading.');
-            else if (timelineError) next.push(timelineError);
-            else if (!timeline) next.push('The dataset timeline is unavailable.');
-            if (!(Number(form.traceEndSeconds) > Number(form.traceStartSeconds))) {
-                next.push('Select a non-empty replay interval on the workload timeline.');
+            if (!isPublicDataset) {
+                if (timelineLoading) next.push('Wait for the dataset timeline to finish loading.');
+                else if (timelineError) next.push(timelineError);
+                else if (!timeline) next.push('The dataset timeline is unavailable.');
+                if (supportsTraceRange && !(Number(form.traceEndSeconds) > Number(form.traceStartSeconds))) {
+                    next.push('Select a non-empty replay interval on the workload timeline.');
+                }
             }
             if (!(Number(form.scaleFactor) > 0)) next.push('Scale factor must be greater than zero.');
             if (!(Number(form.durationSeconds) >= 1)) next.push('Duration must be at least one second.');
-            if (form.backend === 'aiperf' && ['bailian_trace', 'baseten_trace'].includes(form.traceFormat) && Number(form.scaleFactor) !== 1) {
-                next.push('AIPerf requires a scale factor of 1 for Bailian and Baseten traces.');
+            if (!supportsScaleFactor && Number(form.scaleFactor) !== 1) {
+                next.push(`${selectedBackend?.display_name || displayName(form.backend)} does not support a scale factor for this trace format.`);
             }
         }
         if (step === 2) {
             if (!(Number(form.traceTimeoutSeconds) >= 1)) next.push('Trace timeout must be at least one second.');
+            [
+                ['TTFT SLO', form.ttftSlo],
+                ['TPOT SLO', form.tpotSlo],
+            ].forEach(([label, value]) => {
+                if (value !== '' && (!Number.isFinite(Number(value)) || Number(value) < 0)) {
+                    next.push(`${label} must be a non-negative number.`);
+                }
+            });
+            if (form.errorRateSlo !== '') {
+                const errorRateSlo = Number(form.errorRateSlo);
+                if (!Number.isFinite(errorRateSlo) || errorRateSlo < 0 || errorRateSlo > 100) {
+                    next.push('Error Rate SLO must be a percentage from 0 to 100.');
+                }
+            }
         }
         if (step === 3 && !form.runName.trim()) next.push('Task name is required.');
         return next;
@@ -1002,6 +1244,7 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
         const sla = [
             form.ttftSlo !== '' ? `TTFT SLO ${form.ttftSlo} ms` : '',
             form.tpotSlo !== '' ? `TPOT SLO ${form.tpotSlo} ms` : '',
+            form.errorRateSlo !== '' ? `Error Rate SLO ${form.errorRateSlo}%` : '',
         ].filter(Boolean);
         return {
             runName: `${model} · ${scenario} · ${dataset} · ${taskNameSuffix}`,
@@ -1010,7 +1253,9 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                 form.endpointMode === 'in-cluster'
                     ? `The endpoint is ${form.endpointService} in namespace ${form.endpointNamespace}.`
                     : 'The endpoint is external.',
-                `Replay source seconds ${Number(form.traceStartSeconds).toFixed(1)}–${Number(form.traceEndSeconds).toFixed(1)} with ${displayName(form.backend)} for ${form.durationSeconds}s at ${form.scaleFactor}x scale.`,
+                supportsTraceRange
+                    ? `Replay source seconds ${Number(form.traceStartSeconds).toFixed(1)}–${Number(form.traceEndSeconds).toFixed(1)} with ${displayName(form.backend)} for ${form.durationSeconds}s at ${form.scaleFactor}x scale.`
+                    : `Replay with ${displayName(form.backend)} for ${form.durationSeconds}s at ${form.scaleFactor}x scale.`,
                 sla.length ? `${sla.join(' and ')}.` : '',
             ].filter(Boolean).join(' '),
         };
@@ -1039,11 +1284,15 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
             ].forEach(([key, value]) => {
                 if (value !== '') backendOptions[key] = Number(value);
             });
-            if (form.ttftSlo !== '') backendOptions.ttft_slo = Number(form.ttftSlo) / 1000;
-            if (form.tpotSlo !== '') backendOptions.tpot_slo = Number(form.tpotSlo) / 1000;
-        } else if (form.randomSeed !== '') {
-            backendOptions.random_seed = Number(form.randomSeed);
+        } else {
+            aiperfAdvancedOptions.forEach((option) => {
+                const value = form[AIPERF_OPTION_FORM_KEYS[option.name]];
+                if (value !== '') backendOptions[option.name] = Number(value);
+            });
         }
+        if (form.ttftSlo !== '') backendOptions.ttft_slo = Number(form.ttftSlo) / 1000;
+        if (form.tpotSlo !== '') backendOptions.tpot_slo = Number(form.tpotSlo) / 1000;
+        if (form.errorRateSlo !== '') backendOptions.error_rate_slo = Number(form.errorRateSlo);
         const body = {
             name: form.runName.trim() || `${scenarioDisplayName(form.scenario)} simulation`,
             description: form.description.trim()
@@ -1058,9 +1307,9 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
             trace_dataset: form.dataset,
             trace_path: form.tracePath,
             duration_seconds: Number(form.durationSeconds),
-            scale_factor: Number(form.scaleFactor),
-            trace_start_seconds: Number(form.traceStartSeconds),
-            trace_end_seconds: Number(form.traceEndSeconds),
+            scale_factor: supportsScaleFactor ? Number(form.scaleFactor) : 1,
+            trace_start_seconds: supportsTraceRange ? Number(form.traceStartSeconds) : 0,
+            trace_end_seconds: supportsTraceRange ? Number(form.traceEndSeconds) : null,
             trace_timeout_seconds: Number(form.traceTimeoutSeconds),
             fixed_schedule: true,
             stream: form.stream,
@@ -1206,13 +1455,41 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
     const failedRequests = numberAt(summary, ['failed_requests', 'requests_failed', 'error_count']);
     const requestRate = numberAt(summary, ['request_throughput.avg', 'throughput_rps', 'requests_per_second']);
     const tokenRate = numberAt(summary, ['output_token_throughput.avg', 'throughput_tps', 'tokens_per_second']);
+    const inputTokenRate = numberAt(summary, ['input_throughput_tps', 'input_token_throughput.avg']);
+    const totalTokenRate = numberAt(summary, ['total_throughput_tps', 'total_token_throughput.avg']);
+    const effectiveConcurrency = numberAt(summary, ['effective_concurrency']);
     const totalInputTokens = numberAt(summary, ['total_input_tokens', 'input_tokens_total']);
     const totalOutputTokens = numberAt(summary, ['total_output_tokens', 'output_tokens_total']);
+    const nonStreamingAiperf = taskBackend(task) === 'aiperf'
+        && task?.simulation?.stream === false;
+    const resultWarnings = Array.isArray(result?.warnings) ? [...result.warnings] : [];
+    if (nonStreamingAiperf && !resultWarnings.some((warning) => warning.includes('non-streaming'))) {
+        resultWarnings.push('TTFT and TPOT metrics are unavailable because this task used non-streaming responses. Enable Stream responses to collect them.');
+    }
+    const liveCompletionTotals = Array.isArray(summary?.completion_timeline)
+        ? summary.completion_timeline.reduce((totals, point) => ({
+            successful: totals.successful + Number(point.successful_requests || 0),
+            failed: totals.failed + Number(point.failed_requests || 0),
+        }), { successful: 0, failed: 0 })
+        : null;
+    const liveCompletedRequests = liveCompletionTotals
+        ? liveCompletionTotals.successful + liveCompletionTotals.failed
+        : 0;
+    const displayedTotalRequests = totalRequests
+        ?? (liveCompletedRequests > 0 ? liveCompletedRequests : null);
+    const displayedFailedRequests = failedRequests
+        ?? (liveCompletionTotals && liveCompletedRequests > 0 ? liveCompletionTotals.failed : null);
     const successRate = numberAt(summary, ['success_rate'])
         ?? (totalRequests !== null && totalRequests > 0 && successfulRequests !== null
-            ? successfulRequests / totalRequests * 100 : null);
-    const ttft = summary?.ttft || summary?.time_to_first_token || {};
-    const tpot = summary?.tpot || summary?.inter_token_latency || {};
+            ? successfulRequests / totalRequests * 100
+            : liveCompletedRequests > 0
+                ? liveCompletionTotals.successful / liveCompletedRequests * 100
+                : null);
+    const errorRate = displayedTotalRequests > 0 && displayedFailedRequests !== null
+        ? displayedFailedRequests / displayedTotalRequests * 100
+        : successRate === null ? null : Math.max(0, 100 - successRate);
+    const ttft = nonStreamingAiperf ? {} : summary?.ttft || summary?.time_to_first_token || {};
+    const tpot = nonStreamingAiperf ? {} : summary?.tpot || summary?.inter_token_latency || {};
     const latencyDistribution = summary?.latency || summary?.request_latency || {};
     const driftDistribution = summary?.drift || summary?.schedule_drift
         || (drift && Object.values(drift)[0] && typeof Object.values(drift)[0] === 'object' ? Object.values(drift)[0] : drift)
@@ -1226,7 +1503,39 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
     const backendVersion = result?.backend_version || task?.backend_version
         || backends.find((item) => (item.name || item.id || item.value) === taskBackend(task))?.version;
     const backendOptions = task?.simulation?.backend_options || task?.backend_options || {};
+    const backendOptionEntries = Object.entries(backendOptions).filter(
+        ([key]) => !['ttft_slo', 'tpot_slo', 'error_rate_slo'].includes(key)
+    );
+    const ttftSloSeconds = numberAt(backendOptions, ['ttft_slo']);
+    const tpotSloSeconds = numberAt(backendOptions, ['tpot_slo']);
+    const errorRateSlo = numberAt(backendOptions, ['error_rate_slo']);
+    const ttftSloMs = ttftSloSeconds === null ? null : ttftSloSeconds * 1000;
+    const tpotSloMs = tpotSloSeconds === null ? null : tpotSloSeconds * 1000;
+    const ttftAccent = ttftMean === null || ttftSloMs === null
+        ? 'text-slate-100'
+        : ttftMean > ttftSloMs ? 'text-rose-300' : 'text-emerald-300';
+    const tpotAccent = tpotMean === null || tpotSloMs === null
+        ? 'text-slate-100'
+        : tpotMean > tpotSloMs ? 'text-rose-300' : 'text-emerald-300';
+    const errorRateAccent = errorRate === null
+        ? 'text-slate-100'
+        : errorRateSlo === null
+            ? errorRate > 0 ? 'text-rose-300' : 'text-emerald-300'
+            : errorRate > errorRateSlo ? 'text-rose-300' : 'text-emerald-300';
+    const totalErrorsAccent = displayedFailedRequests === null
+        ? 'text-slate-100'
+        : displayedFailedRequests > 0 ? 'text-rose-300' : 'text-emerald-300';
     const trace = task?.prompt?.trace || {};
+    const replayStartSeconds = numberAt(trace, ['start_seconds']) ?? 0;
+    const configuredReplayEndSeconds = numberAt(trace, ['end_seconds']);
+    const replayDurationSeconds = numberAt(task?.simulation || {}, ['duration_seconds']);
+    const replayScaleFactor = numberAt(trace, ['synthesis_speedup_ratio'])
+        ?? numberAt(task || {}, ['scale_factor'])
+        ?? 1;
+    const replayEndSeconds = configuredReplayEndSeconds
+        ?? (replayDurationSeconds !== null
+            ? replayStartSeconds + replayDurationSeconds * replayScaleFactor
+            : null);
     const tokenizer = task?.prompt?.dataset?.tokenizer ?? task?.tokenizer;
     const statusForChip = taskStatusChip(taskStatus);
     const completionTimeline = useMemo(() => (
@@ -1271,6 +1580,9 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
             }))
             : []
     ), [summary?.error_timeline]);
+    const statusCodeBreakdown = Array.isArray(summary?.status_code_breakdown)
+        ? summary.status_code_breakdown
+        : [];
 
     const refreshAll = async () => {
         setActionError('');
@@ -1642,9 +1954,30 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                                             </div>
                                             <div className="grid grid-cols-2 gap-x-5 gap-y-2 text-xs sm:grid-cols-4">
                                                 <div><div className="text-slate-600">Req/s</div><div className="font-semibold text-slate-300">{formatNumber(metrics.requestRate)}</div></div>
-                                                <div><div className="text-slate-600">Tok/s</div><div className="font-semibold text-slate-300">{formatNumber(metrics.tokenRate)}</div></div>
-                                                <div><div className="text-slate-600">TTFT</div><div className="font-semibold text-slate-300">{formatNumber(metrics.ttft, ' ms')}</div></div>
-                                                <div><div className="text-slate-600">TPOT</div><div className="font-semibold text-slate-300">{formatNumber(metrics.tpot, ' ms')}</div></div>
+                                                <div>
+                                                    <div className="text-slate-600">TTFT</div>
+                                                    <div className={`font-semibold ${metrics.ttft === null || metrics.ttftSloMs === null ? 'text-slate-300' : metrics.ttft > metrics.ttftSloMs ? 'text-rose-300' : 'text-emerald-300'}`}>
+                                                        {formatNumber(metrics.ttft, ' ms')}
+                                                    </div>
+                                                </div>
+                                                <div>
+                                                    <div className="text-slate-600">TPOT</div>
+                                                    <div className={`font-semibold ${metrics.tpot === null || metrics.tpotSloMs === null ? 'text-slate-300' : metrics.tpot > metrics.tpotSloMs ? 'text-rose-300' : 'text-emerald-300'}`}>
+                                                        {formatNumber(metrics.tpot, ' ms')}
+                                                    </div>
+                                                </div>
+                                                <div>
+                                                    <div className="text-slate-600">Error Rate</div>
+                                                    <div className={`font-semibold ${
+                                                        metrics.errorRate === null
+                                                            ? 'text-slate-300'
+                                                            : metrics.errorRateSlo === null
+                                                                ? metrics.errorRate > 0 ? 'text-rose-300' : 'text-emerald-300'
+                                                                : metrics.errorRate > metrics.errorRateSlo ? 'text-rose-300' : 'text-emerald-300'
+                                                    }`}>
+                                                        {formatNumber(metrics.errorRate, '%')}
+                                                    </div>
+                                                </div>
                                             </div>
                                             <div className="flex items-center gap-2">
                                                 {RUNNING_STATUSES.has(status) ? (
@@ -2002,11 +2335,89 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                             </div>
                         </section>}
 
-                        {wizardStep === 0 && <section aria-labelledby="endpoint-configuration-heading">
-                            <h2 id="endpoint-configuration-heading" className="mb-4 flex items-center gap-2 text-lg font-semibold text-slate-100">
-                                <Server className="h-5 w-5 text-emerald-400" /> Endpoint Configuration
+                        {wizardStep === 0 && <section aria-labelledby="benchmark-endpoint-heading">
+                            <h2 id="benchmark-endpoint-heading" className="mb-4 flex items-center gap-2 text-lg font-semibold text-slate-100">
+                                <Gauge className="h-5 w-5 text-cyan-400" /> Benchmark &amp; Endpoint
                             </h2>
-                            <div className="rounded-lg border border-cyan-500/20 bg-cyan-500/5 p-4">
+                            <div className="space-y-5">
+                                <div className="rounded-lg border border-violet-500/25 bg-violet-500/5 p-4">
+                                    <div className="mb-3">
+                                        <h3 className="text-sm font-semibold text-violet-200">Benchmark Backend</h3>
+                                        <p className="mt-1 text-[11px] text-slate-500">Select the tool that will generate and replay benchmark traffic.</p>
+                                    </div>
+                                    <Label htmlFor="simulation-backend">Benchmark tool</Label>
+                                    <Select
+                                        id="simulation-backend"
+                                        value={form.backend}
+                                        onChange={(event) => chooseBackend(event.target.value)}
+                                    >
+                                        {backends.map((backend) => {
+                                            const value = backend.name || backend.id || backend.value;
+                                            return (
+                                                <option
+                                                    key={value}
+                                                    value={value}
+                                                    disabled={backend.available === false}
+                                                >
+                                                    {backend.display_name || backend.label || displayName(value)}
+                                                    {backend.available === false ? ' (Unavailable)' : ''}
+                                                </option>
+                                            );
+                                        })}
+                                    </Select>
+                                    {selectedBackend && (
+                                        <p className="mt-1 text-[10px] text-slate-500">
+                                            {selectedBackend.version && `Version ${selectedBackend.version} · `}
+                                            {selectedBackend.available === false
+                                                ? selectedBackend.unavailable_reason || 'Unavailable'
+                                                : `${selectedBackend.display_name || displayName(form.backend)} is ready`}
+                                        </p>
+                                    )}
+                                    <details className="mt-4 rounded-lg border border-violet-500/20 bg-slate-950/30">
+                                        <summary className="flex cursor-pointer list-none items-center gap-2 rounded-lg px-4 py-3 text-xs font-bold uppercase tracking-wider text-slate-400 hover:text-slate-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500/50">
+                                            <SlidersHorizontal className="h-4 w-4" /> Advanced backend settings
+                                        </summary>
+                                        <div className="grid gap-4 border-t border-violet-500/15 p-4 sm:grid-cols-2 lg:grid-cols-3">
+                                            {form.backend === 'trace-replayer' ? [
+                                                ['numProducer', 'Producers', '1'],
+                                                ['channelCapacity', 'Channel capacity', '1'],
+                                                ['threads', 'Threads', '1'],
+                                                ['earlyStopErrorThreshold', 'Error stop threshold', '0'],
+                                            ].map(([key, label, min]) => (
+                                                <div key={key}>
+                                                    <Label htmlFor={`simulation-${key}`}>{label}</Label>
+                                                    <Input id={`simulation-${key}`} type="number" min={min} value={form[key]} onChange={(event) => update(key, event.target.value)} />
+                                                </div>
+                                            )) : aiperfAdvancedOptions.map((option) => {
+                                                const formKey = AIPERF_OPTION_FORM_KEYS[option.name];
+                                                return (
+                                                    <div key={option.name}>
+                                                        <Label htmlFor={`simulation-${formKey}`}>{option.label}</Label>
+                                                        <Input
+                                                            id={`simulation-${formKey}`}
+                                                            type="number"
+                                                            min={option.minimum}
+                                                            max={option.maximum}
+                                                            step="1"
+                                                            placeholder={option.default === undefined ? 'Optional' : undefined}
+                                                            value={form[formKey]}
+                                                            onChange={(event) => update(formKey, event.target.value)}
+                                                        />
+                                                    </div>
+                                                );
+                                            })}
+                                        </div>
+                                    </details>
+                                </div>
+
+                                <div className="rounded-lg border border-cyan-500/20 bg-cyan-500/5 p-4">
+                                <div className="mb-4 flex items-center gap-2">
+                                    <Server className="h-4 w-4 text-emerald-400" />
+                                    <div>
+                                        <h3 className="text-sm font-semibold text-emerald-200">Inference Endpoint</h3>
+                                        <p className="mt-0.5 text-[11px] text-slate-500">Configure the model-serving endpoint that receives benchmark requests.</p>
+                                    </div>
+                                </div>
                                 <label className="mb-4 flex items-center gap-2 text-sm font-medium text-slate-200">
                                     <input type="radio" checked readOnly className="accent-emerald-500" />
                                     Use Existing Endpoint
@@ -2111,22 +2522,7 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                                     </div>
                                 )}
 
-                                <div className="grid gap-4 sm:grid-cols-2">
-                                    <div>
-                                        <Label htmlFor="simulation-backend">Backend</Label>
-                                        <Select id="simulation-backend" value="trace-replayer" disabled>
-                                            <option value="trace-replayer">Trace-Replayer</option>
-                                        </Select>
-                                        {selectedBackend && (
-                                            <p className="mt-1 text-[10px] text-slate-500">
-                                                {selectedBackend.version && `Version ${selectedBackend.version} · `}
-                                                {selectedBackend.available === false
-                                                    ? selectedBackend.unavailable_reason || 'Unavailable'
-                                                    : 'Selected by default; backend switching is temporarily disabled'}
-                                            </p>
-                                        )}
-                                    </div>
-                                    <div>
+                                <div>
                                         <Label htmlFor="simulation-model">Model</Label>
                                         {modelsLoading ? (
                                             <div className="flex min-h-10 items-center gap-2 rounded-lg border border-slate-700 bg-slate-900 px-3 text-xs text-slate-400">
@@ -2148,8 +2544,8 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                                         {modelDiscoveryError && (
                                             <p className="mt-1 text-[10px] text-amber-300">{modelDiscoveryError}</p>
                                         )}
-                                    </div>
                                 </div>
+                            </div>
                             </div>
                         </section>}
 
@@ -2217,7 +2613,9 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                                                         <div className="flex flex-wrap items-center gap-2">
                                                             <span className="text-sm font-semibold text-slate-200">{selectedDataset.display_name || displayName(form.dataset)}</span>
                                                             <Badge tone={selectedDataset.downloaded ? 'success' : 'neutral'}>
-                                                                {selectedDataset.downloaded ? 'Downloaded' : 'Not downloaded'}
+                                                                {isPublicDataset
+                                                                    ? 'Managed by AIPerf'
+                                                                    : selectedDataset.downloaded ? 'Downloaded' : 'Not downloaded'}
                                                             </Badge>
                                                             {selectedDataset.license && <Badge>{selectedDataset.license}</Badge>}
                                                         </div>
@@ -2227,20 +2625,40 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                                                             {formatBytes(selectedDataset.size_bytes) && ` · ${formatBytes(selectedDataset.size_bytes)}`}
                                                         </p>
                                                     </div>
-                                                    <Button className="w-full sm:w-auto" onClick={downloadDataset} isLoading={downloading} variant={selectedDataset.downloaded ? 'secondary' : 'primary'}>
+                                                    {!isPublicDataset && <Button className="w-full sm:w-auto" onClick={downloadDataset} isLoading={downloading} variant={selectedDataset.downloaded ? 'secondary' : 'primary'}>
                                                         <Download className="h-3.5 w-3.5" />
                                                         {selectedDataset.downloaded ? 'Download again' : 'Download preset'}
-                                                    </Button>
+                                                    </Button>}
                                                 </div>
                                             </div>
                                         )}
-                                        {selectedDataset?.downloaded && (
+                                        {isPublicDataset && (
+                                            <div className="rounded-xl border border-violet-500/20 bg-slate-950/60 p-4">
+                                                <h3 className="text-sm font-semibold text-slate-200">AIPerf public dataset</h3>
+                                                <p className="mt-1 text-[11px] text-slate-500">
+                                                    AIPerf downloads and caches this corpus when the task starts. Weka replay supports duration, but not source start/end or scale factor.
+                                                </p>
+                                                <div className="mt-4 grid gap-4 sm:grid-cols-2">
+                                                    <div>
+                                                        <Label htmlFor="simulation-public-duration">Duration (seconds)</Label>
+                                                        <Input id="simulation-public-duration" type="number" min="1" step="1" value={form.durationSeconds} onChange={(event) => updateDuration(event.target.value)} />
+                                                    </div>
+                                                    <div>
+                                                        <Label htmlFor="simulation-public-scale">Scale factor</Label>
+                                                        <Input id="simulation-public-scale" type="number" value="1" disabled />
+                                                    </div>
+                                                </div>
+                                            </div>
+                                        )}
+                                        {selectedDataset?.downloaded && !isPublicDataset && (
                                             <div className="rounded-xl border border-violet-500/20 bg-slate-950/60 p-4">
                                                 <div className="mb-4 flex flex-wrap items-start justify-between gap-3">
                                                     <div>
                                                         <h3 className="text-sm font-semibold text-slate-200">Request Timeline</h3>
                                                         <p className="mt-1 text-[11px] text-slate-500">
-                                                            Drag either handle below the chart to choose the source replay interval.
+                                                            {usesDurationRange
+                                                                ? 'Drag the end handle below the chart; replay always starts at 0 seconds.'
+                                                                : 'Drag either handle below the chart to choose the source replay interval.'}
                                                         </p>
                                                     </div>
                                                     {timeline && (
@@ -2297,7 +2715,7 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                                                                         fill="url(#simulationRequestDensity)"
                                                                         isAnimationActive={false}
                                                                     />
-                                                                    <Brush
+                                                                    {supportsTraceRange && <Brush
                                                                         dataKey="time_seconds"
                                                                         height={34}
                                                                         stroke="#22d3ee"
@@ -2307,22 +2725,39 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                                                                         endIndex={timelineSelection.endIndex}
                                                                         onChange={updateTimelineSelection}
                                                                         tickFormatter={(value) => `${formatNumber(value)}s`}
-                                                                    />
+                                                                    />}
                                                                 </AreaChart>
                                                             </ResponsiveContainer>
                                                         </div>
                                                         <div className="mt-4 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-                                                            <div>
-                                                                <Label htmlFor="simulation-trace-start">Replay start (seconds)</Label>
-                                                                <Input id="simulation-trace-start" value={formatNumber(Number(form.traceStartSeconds))} readOnly />
-                                                            </div>
-                                                            <div>
-                                                                <Label htmlFor="simulation-trace-end">Replay end (seconds)</Label>
-                                                                <Input id="simulation-trace-end" value={formatNumber(Number(form.traceEndSeconds))} readOnly />
-                                                            </div>
+                                                            {supportsTraceRange && <div>
+                                                                <div className="text-xs font-medium text-slate-400">Replay start (seconds)</div>
+                                                                <div className="mt-2 font-mono text-lg font-semibold text-cyan-300">
+                                                                    {String(Number(form.traceStartSeconds))}
+                                                                </div>
+                                                            </div>}
+                                                            {supportsTraceRange && <div>
+                                                                <div className="text-xs font-medium text-slate-400">Replay end (seconds)</div>
+                                                                <div className="mt-2 font-mono text-lg font-semibold text-cyan-300">
+                                                                    {String(Number(form.traceEndSeconds))}
+                                                                </div>
+                                                            </div>}
                                                             <div>
                                                                 <Label htmlFor="simulation-scale">Scale factor</Label>
-                                                                <Input id="simulation-scale" type="number" min="0.01" step="0.01" value={form.scaleFactor} onChange={(event) => updateScaleFactor(event.target.value)} />
+                                                                <Input
+                                                                    id="simulation-scale"
+                                                                    type="number"
+                                                                    min="0.01"
+                                                                    step="0.01"
+                                                                    value={form.scaleFactor}
+                                                                    disabled={!supportsScaleFactor}
+                                                                    onChange={(event) => updateScaleFactor(event.target.value)}
+                                                                />
+                                                                {!supportsScaleFactor && (
+                                                                    <p className="mt-1 text-[11px] text-slate-500">
+                                                                        This backend only supports 1x replay for this trace format.
+                                                                    </p>
+                                                                )}
                                                             </div>
                                                             <div>
                                                                 <Label htmlFor="simulation-duration">Duration (seconds)</Label>
@@ -2357,15 +2792,6 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                                     <h3 className="mb-3 text-sm font-semibold text-amber-300">Replay Parameters</h3>
                                     <div className="grid gap-4 sm:grid-cols-2">
                                         <div>
-                                            <Label htmlFor="simulation-format">Trace format <span className="font-normal text-slate-500">(from dataset)</span></Label>
-                                            <Select id="simulation-format" value={form.traceFormat} disabled>
-                                                <option value="">Select a dataset first</option>
-                                                <option value="mooncake_trace">Mooncake trace</option>
-                                                <option value="bailian_trace">Bailian trace</option>
-                                                <option value="baseten_trace">Baseten trace</option>
-                                            </Select>
-                                        </div>
-                                        <div>
                                             <Label htmlFor="simulation-timeout">Trace timeout (seconds)</Label>
                                             <Input id="simulation-timeout" type="number" min="1" value={form.traceTimeoutSeconds} onChange={(event) => update('traceTimeoutSeconds', event.target.value)} />
                                         </div>
@@ -2387,32 +2813,14 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                                             <Label htmlFor="simulation-tpotSlo">TPOT SLO (milliseconds)</Label>
                                             <Input id="simulation-tpotSlo" type="number" min="0" step="1" value={form.tpotSlo} onChange={(event) => update('tpotSlo', event.target.value)} placeholder="Optional" />
                                         </div>
+                                        <div>
+                                            <Label htmlFor="simulation-errorRateSlo">Error Rate SLO (%)</Label>
+                                            <Input id="simulation-errorRateSlo" type="number" min="0" max="100" step="0.1" value={form.errorRateSlo} onChange={(event) => update('errorRateSlo', event.target.value)} placeholder="Optional" />
+                                        </div>
                                     </div>
                                 </div>
                             </div>
 
-                            <details className="mt-5 rounded-lg border border-slate-800 bg-slate-950/30">
-                                <summary className="flex cursor-pointer list-none items-center gap-2 rounded-lg px-4 py-3 text-xs font-bold uppercase tracking-wider text-slate-400 hover:text-slate-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/50">
-                                    <SlidersHorizontal className="h-4 w-4" /> Advanced backend settings
-                                </summary>
-                                <div className="grid gap-4 border-t border-slate-800 p-4 sm:grid-cols-2 lg:grid-cols-3">
-                                    {[
-                                        ['numProducer', 'Producers', '1'],
-                                        ['channelCapacity', 'Channel capacity', '1'],
-                                        ['threads', 'Threads', '1'],
-                                        ['earlyStopErrorThreshold', 'Error stop threshold', '0'],
-                                    ].map(([key, label, min]) => (
-                                        <div key={key}>
-                                            <Label htmlFor={`simulation-${key}`}>{label}</Label>
-                                            <Input id={`simulation-${key}`} type="number" min={min} value={form[key]} onChange={(event) => update(key, event.target.value)} disabled={form.backend !== 'trace-replayer'} />
-                                        </div>
-                                    ))}
-                                    <div>
-                                        <Label htmlFor="simulation-random-seed">Random seed</Label>
-                                        <Input id="simulation-random-seed" type="number" placeholder="Optional" value={form.randomSeed} onChange={(event) => update('randomSeed', event.target.value)} disabled={form.backend === 'trace-replayer'} />
-                                    </div>
-                                </div>
-                            </details>
                         </section>}
 
                         {errors.length > 0 && (
@@ -2477,6 +2885,8 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                                     ['Endpoint', task.endpoint_url || '—'],
                                     ['Backend', `${displayName(taskBackend(task))}${backendVersion ? ` ${backendVersion}` : ''}`],
                                     ['Dataset', taskDataset(task)],
+                                    ['Scenario', scenarioDisplayName(task.scenario) || '—'],
+                                    ['Created', formatTimestamp(task.created_at)],
                                 ].map(([label, value]) => (
                                     <div key={label} className="min-w-0">
                                         <span className="mr-2 text-slate-500">{label}:</span>
@@ -2485,7 +2895,11 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                                 ))}
                                 <div className="ml-auto flex items-center gap-2">
                                     {RUNNING_STATUSES.has(taskStatus) && <Spinner />}
-                                    <StatusChip status={statusForChip} label={displayName(taskStatus)} />
+                                    <StatusChip
+                                        status={statusForChip}
+                                        label={displayName(taskStatus)}
+                                        pulse={taskStatus === 'running'}
+                                    />
                                 </div>
                             </div>
                             <div className="mt-4">
@@ -2505,7 +2919,12 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                                 ['latency', 'Latency', Clock3],
                                 ['throughput', 'Throughput', Gauge],
                                 ['errors', 'Errors & Logs', AlertTriangle],
-                            ].map(([key, label, Icon]) => (
+                            ]
+                                .filter(([key]) => (
+                                    taskStatus !== 'running'
+                                    || !['latency', 'throughput'].includes(key)
+                                ))
+                                .map(([key, label, Icon]) => (
                                 <button
                                     key={key}
                                     type="button"
@@ -2527,6 +2946,17 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                                 </button>
                             ))}
                         </nav>
+
+                        {resultWarnings.length > 0 && (
+                            <section className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-4" aria-label="Result warnings">
+                                {resultWarnings.map((warning) => (
+                                    <p key={warning} className="flex items-start gap-2 text-xs text-amber-100">
+                                        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+                                        {warning}
+                                    </p>
+                                ))}
+                            </section>
+                        )}
 
                         {detailTab === 'errors' && (taskStatus === 'failed' || task.error_message) && (
                             <section className="rounded-xl border-2 border-rose-500/40 bg-rose-500/10 p-5" aria-labelledby="simulation-failure-heading">
@@ -2551,17 +2981,22 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                         )}
 
                         {detailTab === 'summary' && <section className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4" aria-label="Task overview">
-                            <DetailCard label="Task Type / Scenario" value={scenarioDisplayName(task.scenario) || '—'} />
-                            <DetailCard label="Created" value={formatTimestamp(task.created_at)} />
-                            <DetailCard label="Duration" value={formatDuration(task, summary)} accent="text-cyan-300" />
-                            <DetailCard label="Success Rate" value={formatNumber(successRate, '%')} accent="text-emerald-300" />
+                            <DetailCard label="Duration" value={formatDuration(task, summary)} />
+                            <DetailCard
+                                label="Error Rate"
+                                value={formatNumber(errorRate, '%')}
+                                accent={errorRateAccent}
+                                detail={errorRateSlo === null ? undefined : `SLA ≤ ${formatNumber(errorRateSlo, '%')}`}
+                            />
+                            <DetailCard label="Total Requests" value={formatCount(displayedTotalRequests)} />
+                            <DetailCard label="Total Errors" value={formatCount(displayedFailedRequests)} accent={totalErrorsAccent} />
                         </section>}
 
                         {detailTab === 'summary' && <section className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4" aria-label="Key performance metrics">
-                            <DetailCard label="Average TTFT" value={formatNumber(ttftMean, ' ms')} accent="text-violet-300" />
-                            <DetailCard label="Average TPOT" value={formatNumber(tpotMean, ' ms')} accent="text-emerald-300" />
-                            <DetailCard label="Request Throughput" value={formatNumber(requestRate, ' req/s')} accent="text-blue-300" />
-                            <DetailCard label="Token Throughput" value={formatNumber(tokenRate, ' tok/s')} accent="text-amber-300" />
+                            <DetailCard label="Average TTFT" value={formatNumber(ttftMean, ' ms')} accent={ttftAccent} />
+                            <DetailCard label="Average TPOT" value={formatNumber(tpotMean, ' ms')} accent={tpotAccent} />
+                            <DetailCard label="Request Throughput" value={formatNumber(requestRate, ' req/s')} />
+                            <DetailCard label="Output Token Throughput" value={formatNumber(tokenRate, ' tok/s')} />
                         </section>}
 
                         {detailTab === 'summary' && <Panel title="Request Processing Timeline">
@@ -2664,14 +3099,22 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                             )}
                         </Panel>}
 
-                        {detailTab === 'throughput' && <section className="grid gap-3 md:grid-cols-2" aria-label="Throughput highlights">
+                        {detailTab === 'throughput' && <section className="grid gap-3 md:grid-cols-2 xl:grid-cols-4" aria-label="Throughput highlights">
                             <div className="rounded-xl border border-blue-400/20 bg-gradient-to-br from-blue-500/80 to-blue-700/80 p-5 text-white shadow-lg">
                                 <div className="flex items-center justify-between text-xs text-blue-100"><span>Request Throughput</span><Gauge className="h-5 w-5" /></div>
                                 <div className="mt-2 text-3xl font-bold">{formatNumber(requestRate)}</div><div className="text-xs text-blue-100/80">requests/second</div>
                             </div>
                             <div className="rounded-xl border border-amber-400/20 bg-gradient-to-br from-amber-500/80 to-amber-700/80 p-5 text-white shadow-lg">
-                                <div className="flex items-center justify-between text-xs text-amber-100"><span>Token Throughput</span><Activity className="h-5 w-5" /></div>
+                                <div className="flex items-center justify-between text-xs text-amber-100"><span>Output Token Throughput</span><Activity className="h-5 w-5" /></div>
                                 <div className="mt-2 text-3xl font-bold">{formatNumber(tokenRate)}</div><div className="text-xs text-amber-100/80">tokens/second</div>
+                            </div>
+                            <div className="rounded-xl border border-cyan-400/20 bg-gradient-to-br from-cyan-500/80 to-cyan-700/80 p-5 text-white shadow-lg">
+                                <div className="flex items-center justify-between text-xs text-cyan-100"><span>Input Token Throughput</span><Activity className="h-5 w-5" /></div>
+                                <div className="mt-2 text-3xl font-bold">{formatNumber(inputTokenRate)}</div><div className="text-xs text-cyan-100/80">tokens/second</div>
+                            </div>
+                            <div className="rounded-xl border border-violet-400/20 bg-gradient-to-br from-violet-500/80 to-violet-700/80 p-5 text-white shadow-lg">
+                                <div className="flex items-center justify-between text-xs text-violet-100"><span>Total Token Throughput</span><Activity className="h-5 w-5" /></div>
+                                <div className="mt-2 text-3xl font-bold">{formatNumber(totalTokenRate)}</div><div className="text-xs text-violet-100/80">tokens/second</div>
                             </div>
                         </section>}
 
@@ -2833,15 +3276,18 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                                 <div className="space-y-3">
                                     {[
                                         ['Request throughput', requestRate, 'req/s', 'bg-blue-400'],
-                                        ['Token throughput', tokenRate, 'tok/s', 'bg-amber-400'],
-                                        ['Success rate', successRate, '%', 'bg-emerald-400'],
+                                        ['Output token throughput', tokenRate, 'tok/s', 'bg-amber-400'],
+                                        ['Input token throughput', inputTokenRate, 'tok/s', 'bg-cyan-400'],
+                                        ['Total token throughput', totalTokenRate, 'tok/s', 'bg-violet-400'],
+                                        ['Effective concurrency', effectiveConcurrency, 'requests', 'bg-fuchsia-400'],
+                                        ['Error rate', errorRate, '%', errorRateAccent === 'text-rose-300' ? 'bg-rose-400' : 'bg-emerald-400'],
                                     ].map(([label, value, unit, tone]) => (
                                         <div key={label} className="grid grid-cols-[8rem_1fr_auto] items-center gap-3 text-[11px]">
                                             <span className="text-slate-400">{label}</span>
                                             <div className="h-2 overflow-hidden rounded-full bg-slate-800">
                                                 <div className={`h-full rounded-full ${tone}`} style={{ width: value === null ? '0%' : `${Math.max(3, Math.min(100, unit === '%' ? value : 65))}%` }} />
                                             </div>
-                                            <span className="min-w-20 text-right font-mono text-slate-300">{formatNumber(value, ` ${unit}`)}</span>
+                                            <span className={`min-w-20 text-right font-mono ${label === 'Error rate' ? errorRateAccent : 'text-slate-300'}`}>{formatNumber(value, ` ${unit}`)}</span>
                                         </div>
                                     ))}
                                 </div>
@@ -2852,13 +3298,13 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                             <div className="overflow-x-auto">
                                 <table className="w-full min-w-[950px] text-left text-xs">
                                     <thead><tr className="border-b border-slate-700 text-slate-500">
-                                        {['Configuration / Backend', 'Requests', 'Req/s', 'Tokens/s', 'Success Rate', 'Input Tokens', 'Output Tokens', 'Total Tokens'].map((heading) => <th key={heading} className="pb-3 pr-5 font-semibold">{heading}</th>)}
+                                        {['Configuration / Backend', 'Requests', 'Req/s', 'Tokens/s', 'Error Rate', 'Input Tokens', 'Output Tokens', 'Total Tokens'].map((heading) => <th key={heading} className="pb-3 pr-5 font-semibold">{heading}</th>)}
                                     </tr></thead>
                                     <tbody><tr className="text-slate-300">
                                         <td className="py-3 pr-5 font-semibold">{scenarioDisplayName(task.scenario)} · {displayName(taskBackend(task))}{backendVersion ? ` ${backendVersion}` : ''}</td>
                                         <td className="py-3 pr-5 font-mono">{formatNumber(totalRequests)}</td>
                                         {[requestRate, tokenRate].map((value, index) => <td key={index} className="py-3 pr-5 font-mono">{formatNumber(value)}</td>)}
-                                        <td className="py-3 pr-5 font-mono">{formatNumber(successRate, '%')}</td>
+                                        <td className={`py-3 pr-5 font-mono ${errorRateAccent}`}>{formatNumber(errorRate, '%')}</td>
                                         <td className="py-3 pr-5 font-mono">{formatNumber(totalInputTokens)}</td>
                                         <td className="py-3 pr-5 font-mono">{formatNumber(totalOutputTokens)}</td>
                                         <td className="py-3 pr-5 font-mono">{formatNumber(totalTokens)}</td>
@@ -2873,45 +3319,43 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                         </section>}
 
                         {detailTab === 'summary' && <Panel title="Task Configuration">
-                            <dl className="grid gap-x-8 gap-y-3 text-xs sm:grid-cols-2 lg:grid-cols-3">
-                                {[
-                                    ['Scenario', scenarioDisplayName(task.scenario)],
-                                    ['Backend', displayName(taskBackend(task))],
-                                    ['Backend version', backendVersion],
+                            <div className="grid gap-4 xl:grid-cols-2">
+                                <ConfigurationGroup title="Endpoint" items={[
                                     ['Endpoint mode', task.endpoint_mode ? displayName(task.endpoint_mode) : 'External'],
                                     ['Endpoint namespace', task.endpoint_namespace],
                                     ['Endpoint service', task.endpoint_service],
                                     ['Endpoint', task.endpoint_url],
                                     ['Model', task.model_name],
+                                    ['Streaming', task.simulation?.stream === undefined ? null : task.simulation.stream ? 'Enabled' : 'Disabled'],
+                                ]} />
+                                <ConfigurationGroup title="Replay Workload" items={[
+                                    ['Scenario', scenarioDisplayName(task.scenario)],
+                                    ['Dataset', taskDataset(task)],
                                     ['Trace path', trace.path || task.trace_path],
                                     ['Trace format', trace.format || task.trace_format],
-                                    ['Replay range', trace.end_seconds !== undefined && trace.end_seconds !== null
-                                        ? `${formatNumber(trace.start_seconds || 0)}–${formatNumber(trace.end_seconds)} source seconds`
+                                    ['Replay range', replayEndSeconds !== null
+                                        ? `${formatNumber(replayStartSeconds)}–${formatNumber(replayEndSeconds)} source seconds`
                                         : null],
                                     ['Duration', task.simulation?.duration_seconds !== undefined ? `${task.simulation.duration_seconds} seconds` : null],
                                     ['Scale factor', trace.synthesis_speedup_ratio ?? task.scale_factor],
+                                ]} />
+                                <ConfigurationGroup title="Backend Runtime" items={[
+                                    ['Backend', displayName(taskBackend(task))],
+                                    ['Backend version', backendVersion],
                                     ['Timeout', trace.timeout_seconds !== undefined ? `${trace.timeout_seconds} seconds` : null],
-                                    ['Fixed schedule', trace.fixed_schedule === undefined ? null : trace.fixed_schedule ? 'Enabled' : 'Disabled'],
-                                    ['Streaming', task.simulation?.stream === undefined ? null : task.simulation.stream ? 'Enabled' : 'Disabled'],
-                                    ['Managed tokenizer', tokenizer || 'Resolved automatically at task creation'],
-                                    ['Warmup', task.simulation?.warmup_enabled === undefined ? null : task.simulation.warmup_enabled ? 'Enabled' : 'Disabled'],
                                     ['Grace period', task.simulation?.grace_period_seconds !== undefined ? `${task.simulation.grace_period_seconds} seconds` : null],
-                                ].map(([label, value]) => (
-                                    <div key={label}>
-                                        <dt className="text-slate-500">{label}</dt>
-                                        <dd className="mt-0.5 break-all text-slate-200">{value ?? '—'}</dd>
-                                    </div>
-                                ))}
-                            </dl>
-                            <div className="mt-5 border-t border-slate-800 pt-4">
-                                <h4 className="mb-3 text-xs font-bold uppercase tracking-wider text-slate-500">Backend Options</h4>
-                                {Object.keys(backendOptions).length ? (
-                                    <dl className="grid gap-x-8 gap-y-3 text-xs sm:grid-cols-2 lg:grid-cols-3">
-                                        {Object.entries(backendOptions).map(([key, value]) => (
-                                            <div key={key}><dt className="text-slate-500">{backendOptionLabel(key)}</dt><dd className="mt-0.5 break-all font-mono text-slate-200">{backendOptionValue(key, value)}</dd></div>
-                                        ))}
-                                    </dl>
-                                ) : <p className="text-xs text-slate-500">No backend-specific options were supplied.</p>}
+                                    ['Tokenizer', tokenizer],
+                                ]} />
+                                <ConfigurationGroup title="SLA Targets" items={[
+                                    ['TTFT', ttftSloMs === null ? 'Not set' : `${formatNumber(ttftSloMs)} ms`],
+                                    ['TPOT', tpotSloMs === null ? 'Not set' : `${formatNumber(tpotSloMs)} ms`],
+                                    ['Error rate', errorRateSlo === null ? 'Not set' : `${formatNumber(errorRateSlo)}%`],
+                                ]} />
+                                {backendOptionEntries.length > 0 && (
+                                    <ConfigurationGroup title="Advanced Backend Options" items={backendOptionEntries.map(
+                                        ([key, value]) => [backendOptionLabel(key), backendOptionValue(key, value)]
+                                    )} />
+                                )}
                             </div>
                         </Panel>}
 
@@ -2958,9 +3402,59 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                                     </div>
                                     <div>
                                         <dt className="text-slate-500">Final state</dt>
-                                        <dd className="mt-1"><StatusChip status={statusForChip} label={displayName(taskStatus)} /></dd>
+                                        <dd className="mt-1">
+                                            <StatusChip
+                                                status={statusForChip}
+                                                label={displayName(taskStatus)}
+                                                pulse={taskStatus === 'running'}
+                                            />
+                                        </dd>
                                     </div>
                                 </dl>
+                            </Panel>
+                        )}
+
+                        {detailTab === 'errors' && (
+                            <Panel title="Errors by Response Code">
+                                {statusCodeBreakdown.length > 0 ? (
+                                    <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+                                        {statusCodeBreakdown.map((item) => {
+                                            const statusCode = item.status_code ?? null;
+                                            return (
+                                                <button
+                                                    type="button"
+                                                    key={statusCode ?? 'unknown'}
+                                                    onClick={() => void openResponseCodeIssues(statusCode)}
+                                                    className="rounded-lg border border-slate-800 bg-slate-950/40 p-4 text-left transition-colors hover:border-rose-500/50 hover:bg-rose-500/5 focus:outline-none focus:ring-2 focus:ring-rose-500/40"
+                                                >
+                                                    <div className="flex items-start justify-between gap-4">
+                                                        <div>
+                                                            <div className="font-mono text-sm font-bold text-rose-300">
+                                                                {statusCode === null ? 'Unknown' : `HTTP ${statusCode}`}
+                                                            </div>
+                                                            <div className="mt-1 text-[10px] text-slate-500">
+                                                                {formatCount(item.count)} requests · {formatNumber(item.percentage, '%')} of errors
+                                                            </div>
+                                                        </div>
+                                                        <div className="rounded-md bg-rose-500/10 px-2 py-1 font-mono text-xs font-semibold text-rose-300">
+                                                            {formatCount(item.count)}
+                                                        </div>
+                                                    </div>
+                                                    <p className="mt-3 text-xs leading-relaxed text-slate-400">
+                                                        {responseStatusGuidance(statusCode)}
+                                                    </p>
+                                                    <p className="mt-3 text-[10px] font-semibold text-rose-300">
+                                                        View request issues
+                                                    </p>
+                                                </button>
+                                            );
+                                        })}
+                                    </div>
+                                ) : (
+                                    <p className="text-xs text-slate-500">
+                                        No failed response status codes are available.
+                                    </p>
+                                )}
                             </Panel>
                         )}
 
@@ -2991,6 +3485,104 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                         </Panel>}
                     </div>
                     )}
+                    </Modal>
+
+                    <Modal
+                        isOpen={selectedResponseCode !== undefined}
+                        onClose={closeResponseCodeIssues}
+                        title={selectedResponseCode === null
+                            ? 'Unknown response issues'
+                            : `HTTP ${selectedResponseCode} request issues`}
+                        subtitle={`${formatCount(responseCodeIssueTotal)} matching failed requests`}
+                        size="xl"
+                    >
+                        {responseCodeIssuesLoading ? (
+                            <div className="flex justify-center py-12"><Spinner /></div>
+                        ) : responseCodeIssuesError ? (
+                            <div role="alert" className="rounded-lg border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-200">
+                                {responseCodeIssuesError}
+                            </div>
+                        ) : responseCodeIssues.length > 0 ? (
+                            <>
+                                <div className="overflow-x-auto rounded-lg border border-slate-800">
+                                    <table className="w-full min-w-[760px] text-left text-xs">
+                                    <thead className="bg-slate-950/80 text-[10px] uppercase tracking-wide text-slate-500">
+                                        <tr>
+                                            <th className="px-3 py-2">Request</th>
+                                            <th className="px-3 py-2">Start</th>
+                                            <th className="px-3 py-2">Latency</th>
+                                            <th className="px-3 py-2">Input / Output</th>
+                                            <th className="px-3 py-2">Issue</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody className="divide-y divide-slate-800">
+                                        {responseCodeIssues.map((issue) => (
+                                            <tr key={`${issue.request_number}-${issue.request_id || ''}`} className="bg-slate-950/30 align-top">
+                                                <td className="px-3 py-3 font-mono text-slate-300">
+                                                    {issue.request_id || `#${issue.request_number}`}
+                                                </td>
+                                                <td className="px-3 py-3 font-mono text-slate-400">
+                                                    {issue.started_at_seconds == null ? '—' : `${formatNumber(issue.started_at_seconds)}s`}
+                                                </td>
+                                                <td className="px-3 py-3 font-mono text-slate-400">
+                                                    {issue.latency_ms == null ? '—' : `${formatNumber(issue.latency_ms)} ms`}
+                                                </td>
+                                                <td className="px-3 py-3 font-mono text-slate-400">
+                                                    {issue.input_tokens == null ? '—' : formatCount(issue.input_tokens)}
+                                                    {' / '}
+                                                    {issue.output_tokens == null ? '—' : formatCount(issue.output_tokens)}
+                                                </td>
+                                                <td className="max-w-md whitespace-pre-wrap break-words px-3 py-3 text-rose-200">
+                                                    {issue.error || responseStatusGuidance(issue.status_code)}
+                                                </td>
+                                            </tr>
+                                        ))}
+                                    </tbody>
+                                    </table>
+                                </div>
+                                <div className="mt-4 flex items-center justify-between gap-3">
+                                    <p className="text-[10px] text-slate-500">
+                                        {formatCount(responseCodeIssuePage * RESPONSE_CODE_ISSUE_PAGE_SIZE + 1)}
+                                        {'–'}
+                                        {formatCount(Math.min(
+                                            responseCodeIssueTotal,
+                                            responseCodeIssuePage * RESPONSE_CODE_ISSUE_PAGE_SIZE
+                                                + responseCodeIssues.length
+                                        ))}
+                                        {' of '}
+                                        {formatCount(responseCodeIssueTotal)}
+                                    </p>
+                                    <div className="flex gap-2">
+                                        <button
+                                            type="button"
+                                            disabled={responseCodeIssuePage === 0}
+                                            onClick={() => void openResponseCodeIssues(
+                                                selectedResponseCode,
+                                                responseCodeIssuePage - 1
+                                            )}
+                                            className="inline-flex items-center gap-1 rounded-md border border-slate-700 px-3 py-1.5 text-xs text-slate-300 hover:border-slate-500 disabled:cursor-not-allowed disabled:opacity-40"
+                                        >
+                                            <ChevronLeft className="h-3.5 w-3.5" /> Previous
+                                        </button>
+                                        <button
+                                            type="button"
+                                            disabled={(responseCodeIssuePage + 1) * RESPONSE_CODE_ISSUE_PAGE_SIZE >= responseCodeIssueTotal}
+                                            onClick={() => void openResponseCodeIssues(
+                                                selectedResponseCode,
+                                                responseCodeIssuePage + 1
+                                            )}
+                                            className="inline-flex items-center gap-1 rounded-md border border-slate-700 px-3 py-1.5 text-xs text-slate-300 hover:border-slate-500 disabled:cursor-not-allowed disabled:opacity-40"
+                                        >
+                                            Next <ChevronRight className="h-3.5 w-3.5" />
+                                        </button>
+                                    </div>
+                                </div>
+                            </>
+                        ) : (
+                            <p className="py-12 text-center text-xs text-slate-500">
+                                No matching per-request issue records are available.
+                            </p>
+                        )}
                     </Modal>
                 </div>
             </div>

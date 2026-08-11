@@ -60,6 +60,7 @@ const STATUS_MAP = {
     staged: { tone: 'neutral', label: 'Staged' },
     draft: { tone: 'neutral', label: 'Draft' },
     processing: { tone: 'info', label: 'Processing' },
+    running: { tone: 'info', label: 'Running' },
     in_review: { tone: 'warning', label: 'In Review' },
     'in-review': { tone: 'warning', label: 'In Review' },
     pending: { tone: 'warning', label: 'Pending' },
