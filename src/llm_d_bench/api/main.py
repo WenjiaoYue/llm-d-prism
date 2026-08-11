@@ -6,6 +6,7 @@ from pathlib import Path
 from llm_d_bench.api import create_app
 from llm_d_bench.core.run_store import JsonRunStore
 from llm_d_bench.services.runtime_composition import (
+    build_deployment_executor_from_environment,
     build_namespace_reclaimer_from_environment,
     build_runtime_from_environment,
 )
@@ -27,10 +28,12 @@ def _create_default_app():
     if composed is None:
         return create_app(run_store=run_store, workload_catalog=workload_catalog)
     suite_runtime, guide_catalog = composed
+    deploy_executor = build_deployment_executor_from_environment(guide_catalog)
     namespace_reclaimer = build_namespace_reclaimer_from_environment()
     return create_app(
         run_store=run_store,
-        suite_runtime=suite_runtime,
+        evaluate_executor=deploy_executor,
+        suite_runtime=None if deploy_executor is not None else suite_runtime,
         guide_catalog=guide_catalog,
         workload_catalog=workload_catalog,
         namespace_reclaimer=namespace_reclaimer,

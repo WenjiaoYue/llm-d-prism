@@ -15,6 +15,8 @@ from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
 from llm_d_bench.core.run_models import stable_hash
+from llm_d_bench.deploy.service import GuideAdapterDeploymentService
+from llm_d_bench.services.evaluate_executor import DeploymentServiceRunCaseExecutor, RunCaseExecutor
 from llm_d_bench.services.guide_adapter import GuideDefinition
 from llm_d_bench.services.guide_catalog import GuideCatalog
 from llm_d_bench.services.kubernetes_guide_adapter import KubernetesExecutionPolicy, KubernetesGuideAdapter
@@ -659,6 +661,39 @@ def build_runtime_from_environment(
         retain_namespace_on_failure=settings.retain_namespace_on_failure,
     ).build()
     return runtime, catalog
+
+
+def build_deployment_executor_from_environment(
+    catalog: GuideCatalog,
+    environ: Mapping[str, str] | None = None,
+) -> RunCaseExecutor | None:
+    """Build the optional deploy-module Evaluate executor from approved runtime ports."""
+    values = os.environ if environ is None else environ
+    if not _enabled(values, "LLM_D_BENCH_DEPLOY_MODULE_RUNTIME"):
+        return None
+    settings = RuntimeEnvironment.from_environment(values)
+    if settings is None:
+        raise RuntimeConfigurationError("deploy module runtime requires the Evaluate runtime")
+    if settings.llmdbenchmark_root is not None:
+        scenario_client: BenchmarkScenarioClient = LocalLlmdBenchmarkScenarioClient(
+            settings.llmdbenchmark_root,
+            settings.llmdbenchmark_version or "",
+            settings.benchmark_timeout_seconds,
+        )
+    else:
+        scenario_client = HttpBenchmarkScenarioClient(
+            settings.benchmark_endpoint_url or "",
+            settings.benchmark_timeout_seconds,
+            settings.benchmark_authorization_file,
+        )
+    return DeploymentServiceRunCaseExecutor(
+        GuideAdapterDeploymentService(
+            catalog,
+            lambda request: f"{settings.namespace_prefix}{request.provenance['guide_id']}",
+        ),
+        scenario_client,
+        str(settings.llmdbenchmark_root) if settings.llmdbenchmark_root else None,
+    )
 
 
 def build_namespace_reclaimer_from_environment(

@@ -17,6 +17,7 @@ from llm_d_bench.services.runtime_composition import (
     _load_llmdbenchmark_metrics,
     _redact_output,
     _validate_benchmark_response,
+    build_deployment_executor_from_environment,
     build_runtime_from_environment,
 )
 
@@ -59,6 +60,18 @@ def test_runtime_environment_composes_only_complete_registered_ports(tmp_path: P
 
     assert runtime is not None
     assert [definition.guide_id for definition in catalog.list_definitions()] == ["optimized-baseline"]
+
+
+def test_deploy_module_runtime_flag_selects_only_the_new_evaluate_executor(tmp_path: Path) -> None:
+    environment = _environment(tmp_path)
+    _runtime, catalog = build_runtime_from_environment(environment)
+
+    assert build_deployment_executor_from_environment(catalog, environment) is None
+
+    environment["LLM_D_BENCH_DEPLOY_MODULE_RUNTIME"] = "true"
+    executor = build_deployment_executor_from_environment(catalog, environment)
+
+    assert executor is not None
 
 
 def test_xpu_guide_runner_timeout_covers_its_readiness_window(tmp_path: Path) -> None:
