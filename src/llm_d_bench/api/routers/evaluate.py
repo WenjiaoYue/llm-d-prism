@@ -259,13 +259,14 @@ async def cancel_evaluate_run(run_id: str, request: Request) -> Run:
         )
     if run.status in {RunStatus.DRAFT, RunStatus.QUEUED}:
         return store.transition_run(run_id, RunStatus.CANCELLED, reason="evaluate run cancelled before execution")
-    if run.status in {RunStatus.RUNNING, RunStatus.CANCELLING}:
-        raise ProblemDetailsException(
-            status=409,
-            title="in-flight cancellation is not supported",
-            detail="this runtime does not expose an interruption contract for active benchmark cases",
-            code="cancellation_not_supported",
-        )
+    if run.status == RunStatus.RUNNING:
+        cancelling = store.transition_run(run_id, RunStatus.CANCELLING, reason="evaluate run cancellation requested")
+        worker = request.app.state.evaluate_worker
+        if worker is not None:
+            worker.request_cancel(run_id)
+        return cancelling
+    if run.status == RunStatus.CANCELLING:
+        return run
     raise ProblemDetailsException(
         status=409,
         title="evaluate run cannot be cancelled",

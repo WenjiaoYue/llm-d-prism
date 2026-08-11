@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 from llm_d_bench.core.run_models import Run, RunCase, RunGuide, RunResult, stable_hash
-from llm_d_bench.services.optimalbench_suite_core import OptimalBenchSuiteCore
+from llm_d_bench.services.optimalbench_suite_core import OptimalBenchSuiteCore, SuiteExecutionCancelledError
 
 
 class RunCaseExecutor(Protocol):
@@ -25,6 +25,14 @@ class RunCaseExecutionError(RuntimeError):
 
     def __init__(self, detail: str, diagnostics_snapshot: dict[str, Any] | None = None) -> None:
         super().__init__(detail)
+        self.diagnostics_snapshot = diagnostics_snapshot
+
+
+class RunCaseExecutionCancelled(RuntimeError):
+    """Cancellation outcome that preserves diagnostics captured during teardown."""
+
+    def __init__(self, diagnostics_snapshot: dict[str, Any] | None = None) -> None:
+        super().__init__("benchmark case cancelled")
         self.diagnostics_snapshot = diagnostics_snapshot
 
 
@@ -52,7 +60,10 @@ class OptimalBenchSuiteCoreExecutor:
         config = self._build_config(guide)
         deployment_config_signature = stable_hash(config)
         task_context = self._build_task_context(run, guide, case)
-        execution = await self.suite_core(config, [case.workload_snapshot], task_context)
+        try:
+            execution = await self.suite_core(config, [case.workload_snapshot], task_context)
+        except SuiteExecutionCancelledError as error:
+            raise RunCaseExecutionCancelled(error.diagnostics_snapshot) from error
         scenario_result = (execution.get("scenario_results") or [{}])[0]
         if execution.get("status") not in {"completed", "partial"} or scenario_result.get("status") == "failed":
             snapshot = execution.get("diagnostics_snapshot")

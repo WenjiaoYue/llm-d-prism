@@ -4,9 +4,11 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from llm_d_bench.api import create_app
-from llm_d_bench.core.run_models import Run, RunCase, RunResult
+from llm_d_bench.core.run_models import Run, RunCase, RunResult, RunStatus
 from llm_d_bench.core.run_store import JsonRunStore
 from llm_d_bench.services.evaluate_executor import OptimalBenchSuiteCoreExecutor
+from llm_d_bench.services.evaluate_service import EvaluateService
+from llm_d_bench.services.evaluate_worker import EvaluateRunWorker
 from llm_d_bench.services.optimalbench_suite_core import OptimalBenchSuiteCore
 from llm_d_bench.services.suite_runtime import SuiteRuntime
 
@@ -55,6 +57,41 @@ class MatrixExecutor:
         )
 
 
+class BlockingExecutor:
+    def __init__(self) -> None:
+        self.started = asyncio.Event()
+        self.cancelled = asyncio.Event()
+
+    async def execute(self, run: Run, case: RunCase) -> RunResult:
+        del run, case
+        self.started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            self.cancelled.set()
+            raise
+
+
+class DiagnosticsExecutor:
+    async def execute(self, run: Run, case: RunCase) -> RunResult:
+        return RunResult(
+            run_id=run.id,
+            run_case_id=case.id,
+            guide_id=case.guide_id,
+            workload_id=case.workload_id,
+            metrics={"throughput_rps": 3.0},
+            units={"throughput_rps": "requests/s"},
+            quality={
+                "kubernetes_diagnostics": {
+                    "namespace": "llm-d-bench-test",
+                    "pods": "pod-a",
+                    "events": "event-a",
+                    "modelserver_logs": "logs-a",
+                }
+            },
+        )
+
+
 def test_evaluate_start_requires_explicit_runtime(tmp_path: Path) -> None:
     store = JsonRunStore(base_dir=str(tmp_path / "run_store"))
     client = TestClient(create_app(store))
@@ -96,6 +133,116 @@ def test_evaluate_worker_persists_results_and_partial_success(tmp_path: Path) ->
     assert persisted.results[0].metrics["throughput_rps"] == 7.5
     assert persisted.results[0].units == {"throughput_rps": "requests/s", "ttft_ms_p95": "ms"}
     assert persisted.cases[1].failure.code == "benchmark_execution_failed"
+
+
+def test_evaluate_worker_persists_successful_case_diagnostics(tmp_path: Path) -> None:
+    store = JsonRunStore(base_dir=str(tmp_path / "run_store"))
+    client = TestClient(create_app(store, evaluate_executor=DiagnosticsExecutor()))
+
+    response = client.post(
+        "/api/v1/evaluate/runs",
+        json={
+            "guides": [{"guide_ref": "optimized-baseline", "model_id": "qwen3"}],
+            "workloads": [{"workload_id": "interactive"}],
+        },
+    )
+
+    assert response.status_code == 200
+    persisted = store.get_run(response.json()["id"])
+    assert persisted is not None
+    assert persisted.cases[0].diagnostics_snapshot == {
+        "namespace": "llm-d-bench-test",
+        "pods": "pod-a",
+        "events": "event-a",
+        "modelserver_logs": "logs-a",
+    }
+
+
+def test_evaluate_worker_cancels_an_active_case_and_pending_cases(tmp_path: Path) -> None:
+    store = JsonRunStore(base_dir=str(tmp_path / "run_store"))
+    run = EvaluateService().create_run(
+        store=store,
+        name="cancel active run",
+        guides=[{"guide_ref": "guide"}],
+        workloads=[{"workload_id": "one"}, {"workload_id": "two"}],
+    )
+    store.transition_run(run.id, RunStatus.QUEUED, reason="test setup")
+    executor = BlockingExecutor()
+    worker = EvaluateRunWorker(store, executor)
+
+    async def cancel_active_run() -> None:
+        task = asyncio.create_task(worker.execute_run(run.id))
+        await executor.started.wait()
+        store.transition_run(run.id, RunStatus.CANCELLING, reason="test cancellation")
+        worker.request_cancel(run.id)
+        await task
+
+    asyncio.run(cancel_active_run())
+
+    persisted = store.get_run(run.id)
+    assert persisted is not None
+    assert executor.cancelled.is_set()
+    assert persisted.status.value == "cancelled"
+    assert [case.status.value for case in persisted.cases] == ["cancelled", "cancelled"]
+
+
+def test_evaluate_worker_serializes_queued_runs(tmp_path: Path) -> None:
+    store = JsonRunStore(base_dir=str(tmp_path / "run_store"))
+    first_run = EvaluateService().create_run(
+        store=store,
+        name="first run",
+        guides=[{"guide_ref": "guide"}],
+        workloads=[{"workload_id": "one"}],
+    )
+    second_run = EvaluateService().create_run(
+        store=store,
+        name="second run",
+        guides=[{"guide_ref": "guide"}],
+        workloads=[{"workload_id": "two"}],
+    )
+    store.transition_run(first_run.id, RunStatus.QUEUED, reason="test setup")
+    store.transition_run(second_run.id, RunStatus.QUEUED, reason="test setup")
+
+    class OrderedBlockingExecutor:
+        def __init__(self) -> None:
+            self.started: list[str] = []
+            self.first_started = asyncio.Event()
+            self.second_started = asyncio.Event()
+
+        async def execute(self, run: Run, case: RunCase) -> RunResult:
+            del case
+            self.started.append(run.id)
+            if run.id == first_run.id:
+                self.first_started.set()
+                await asyncio.Event().wait()
+            self.second_started.set()
+            return RunResult(
+                run_id=run.id,
+                run_case_id=run.cases[0].id,
+                guide_id=run.cases[0].guide_id,
+                workload_id=run.cases[0].workload_id,
+                metrics={"throughput_rps": 1.0},
+                units={"throughput_rps": "requests/s"},
+            )
+
+    async def execute_serially() -> None:
+        executor = OrderedBlockingExecutor()
+        worker = EvaluateRunWorker(store, executor)
+        first_task = asyncio.create_task(worker.execute_run(first_run.id))
+        await executor.first_started.wait()
+        second_task = asyncio.create_task(worker.execute_run(second_run.id))
+        await asyncio.sleep(0)
+        assert executor.started == [first_run.id]
+        assert store.get_run(second_run.id).status == RunStatus.QUEUED
+
+        store.transition_run(first_run.id, RunStatus.CANCELLING, reason="test cancellation")
+        worker.request_cancel(first_run.id)
+        await first_task
+        await second_task
+        assert executor.second_started.is_set()
+        assert executor.started == [first_run.id, second_run.id]
+
+    asyncio.run(execute_serially())
 
 
 def test_multi_guide_shared_workload_matrix_isolates_case_results(tmp_path: Path) -> None:

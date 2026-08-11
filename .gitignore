@@ -46,3 +46,5 @@ llm-d-prism.code-workspace
 private/
 var/
 .llm_d_bench/run_store/
+docs/
+tests/fixtures/

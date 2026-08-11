@@ -188,7 +188,7 @@ def test_evaluate_results_keeps_failed_cells_distinct_from_metrics(tmp_path: Pat
     ]
 
 
-def test_evaluate_cancel_only_stops_queued_runs(tmp_path: Path) -> None:
+def test_evaluate_cancel_marks_running_runs_as_cancelling(tmp_path: Path) -> None:
     client, store = _client(tmp_path)
     queued_run = _queued_run(store)
 
@@ -198,9 +198,13 @@ def test_evaluate_cancel_only_stops_queued_runs(tmp_path: Path) -> None:
 
     running_run = _queued_run(store)
     store.transition_run(running_run.id, RunStatus.RUNNING, reason="test setup")
-    unsupported = client.post(f"/api/v1/evaluate/runs/{running_run.id}:cancel")
-    assert unsupported.status_code == 409
-    assert unsupported.json()["code"] == "cancellation_not_supported"
+    cancelling = client.post(f"/api/v1/evaluate/runs/{running_run.id}:cancel")
+    assert cancelling.status_code == 200
+    assert cancelling.json()["status"] == "cancelling"
+
+    repeated = client.post(f"/api/v1/evaluate/runs/{running_run.id}:cancel")
+    assert repeated.status_code == 200
+    assert repeated.json()["status"] == "cancelling"
 
     terminal = client.post(f"/api/v1/evaluate/runs/{queued_run.id}:cancel")
     assert terminal.status_code == 409

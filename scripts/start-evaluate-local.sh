@@ -66,7 +66,7 @@ export LLM_D_BENCH_BENCHMARK_TIMEOUT_SECONDS=900
 cd "$repo_root"
 start_process control-plane "$python_bin" -m uvicorn llm_d_bench.api.main:app --host 127.0.0.1 --port "$control_plane_port"
 start_process bff env PORT="$bff_port" LLM_D_BENCH_URL="http://127.0.0.1:$control_plane_port" ./node_modules/.bin/tsx server/server.js
-start_process vite env VITE_API_PROXY_TARGET="http://127.0.0.1:$bff_port" ./node_modules/.bin/vite --host 0.0.0.0 --port "$vite_port"
+start_process vite env VITE_API_PROXY_TARGET="http://127.0.0.1:$bff_port" VITE_OPTIMIZATION_NAV=true ./node_modules/.bin/vite --host 0.0.0.0 --port "$vite_port"
 
 echo "Evaluate UI: http://localhost:$vite_port/?view=optimization-evaluate"
 echo "Logs and PID files: $runtime_dir"

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 from collections.abc import Awaitable, Callable
 from datetime import datetime
@@ -13,6 +14,14 @@ AsyncTeardown = Callable[[dict[str, Any], dict[str, Any]], Awaitable[None]]
 AsyncScenario = Callable[..., Awaitable[dict[str, Any]]]
 ValuesGenerator = Callable[[dict[str, Any], dict[str, Any]], str]
 LogCallback = Callable[[str], None]
+
+
+class SuiteExecutionCancelledError(RuntimeError):
+    """Cancellation outcome that retains diagnostics captured during teardown."""
+
+    def __init__(self, diagnostics_snapshot: dict[str, Any] | None = None) -> None:
+        super().__init__("benchmark execution cancelled")
+        self.diagnostics_snapshot = diagnostics_snapshot
 
 
 class OptimalBenchSuiteCore:
@@ -158,6 +167,16 @@ class OptimalBenchSuiteCore:
             )
             result["completed_at"] = self._now().isoformat()
             return result
+        except asyncio.CancelledError:
+            config["_runtime_failed"] = True
+            if not cleanup_attempted:
+                try:
+                    await cleanup()
+                    result["evidence_refs"].extend(config.get("_retained_evidence_refs") or [])
+                except Exception as cleanup_error:
+                    result["warnings"].append(f"cleanup failed: {cleanup_error}")
+            snapshot = result.get("diagnostics_snapshot")
+            raise SuiteExecutionCancelledError(snapshot if isinstance(snapshot, dict) else None) from None
         except Exception as error:
             config["_runtime_failed"] = True
             result.update(status="error", error=str(error), completed_at=self._now().isoformat())
