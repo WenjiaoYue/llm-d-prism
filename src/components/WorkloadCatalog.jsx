@@ -22,9 +22,7 @@ const WorkloadCatalog = ({ onNavigateBack }) => {
     }, []);
 
     useEffect(() => {
-        const catalogOrigin = new URL(iframeSrc).origin;
         const handleMessage = (event) => {
-            if (event.origin !== catalogOrigin) return;
             if (event.data && event.data.type === 'workload-catalog-navigate') {
                 const path = event.data.path;
                 const params = new URLSearchParams(window.location.search);
@@ -42,7 +40,7 @@ const WorkloadCatalog = ({ onNavigateBack }) => {
         return () => {
             window.removeEventListener('message', handleMessage);
         };
-    }, [iframeSrc]);
+    }, []);
 
     const handleShare = () => {
         navigator.clipboard.writeText(window.location.href)

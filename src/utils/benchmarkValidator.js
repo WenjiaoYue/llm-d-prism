@@ -319,10 +319,8 @@ export function validatePrismUploadStructure(uploadData, options = {}) {
 
             // 4. Verify no negative metrics
             const latencyVal = normalizedEntry.latency && typeof normalizedEntry.latency === 'object' ? normalizedEntry.latency.mean : normalizedEntry.latency;
-            const ttftVal = normalizedEntry.ttft && typeof normalizedEntry.ttft === 'object' ? normalizedEntry.ttft.mean ?? normalizedEntry.ttft.p99 : normalizedEntry.ttft;
-            const hasUsableLatency = (latencyVal !== null && latencyVal >= 0) || (ttftVal !== null && ttftVal >= 0);
-            if (normalizedEntry.throughput === null || normalizedEntry.throughput < 0 || !hasUsableLatency) {
-                errors.push(`Stage ${stageIndex} (${entry.filename}) has missing or negative performance metrics.`);
+            if (normalizedEntry.throughput === null || normalizedEntry.throughput < 0 || latencyVal === null || latencyVal < 0) {
+                errors.push(`Stage ${stageIndex} (${entry.filename}) has negative metrics.`);
             }
 
         } catch (e) {
