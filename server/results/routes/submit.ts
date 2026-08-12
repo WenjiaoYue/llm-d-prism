@@ -19,39 +19,12 @@ import { writeResult, deleteResult } from '../gcs.ts';
 import { processSubmission } from '../processing.ts';
 import { PrismSubmissionState, PrismResultPayload } from '../api.ts';
 
-export interface SubmitDependencies {
-    validateGitHubToken: typeof validateGitHubToken;
-    writeResult: typeof writeResult;
-    deleteResult: typeof deleteResult;
-    processSubmission: typeof processSubmission;
-    randomUUID: () => string;
-}
-
-const defaultDependencies: SubmitDependencies = {
-    validateGitHubToken,
-    writeResult,
-    deleteResult,
-    processSubmission,
-    randomUUID: crypto.randomUUID,
-};
-
 export interface ResultsSubmitResponse {
     success: boolean;
     runId: string;
     oldRunId?: string;
     state: PrismSubmissionState;
     message: string;
-}
-
-interface ResultsSubmitErrorResponse {
-    error: string;
-    details?: unknown;
-    warnings?: unknown;
-    state?: PrismSubmissionState;
-}
-
-function errorMessage(error: unknown): string {
-    return error instanceof Error ? error.message : String(error);
 }
 
 /**
@@ -64,37 +37,25 @@ function errorMessage(error: unknown): string {
  * - **Request Format:** A JSON object representing the benchmark run upload payload matching the `PrismResultPayload` interface (see api.ts).
  * - **Response Format:** A JSON object confirming the submission status. All internal IDs (including top-level `runId` and nested entry `run_id`s) are regenerated on the server to prevent ID collisions. The response includes the new server-generated `runId`, the client-supplied `oldRunId` (if one was sent), the final promoted state (`submitted_pending_review`), and a success message.
  */
-export function createSubmitResultsHandler(dependencies: SubmitDependencies = defaultDependencies) {
-    return async function submitResultsHandler(
-    req: Request<Record<string, never>, ResultsSubmitResponse | ResultsSubmitErrorResponse, PrismResultPayload>,
-    res: Response<ResultsSubmitResponse | ResultsSubmitErrorResponse>
+export async function submitResultsHandler(
+    req: Request<{}, ResultsSubmitResponse | { error: string; details?: any; warnings?: any; state?: PrismSubmissionState }, PrismResultPayload>,
+    res: Response<ResultsSubmitResponse | { error: string; details?: any; warnings?: any; state?: PrismSubmissionState }>
 ) {
     // 1. Authenticate user
     const token = req.headers['x-prism-github-token'] as string | undefined;
-    const serviceToken = req.headers['x-prism-service-token'] as string | undefined;
-    const configuredServiceToken = process.env.PRISM_RESULT_SERVICE_TOKEN;
-    const isTrustedService = Boolean(
-        configuredServiceToken && serviceToken
-        && crypto.timingSafeEqual(
-            crypto.createHash('sha256').update(serviceToken).digest(),
-            crypto.createHash('sha256').update(configuredServiceToken).digest(),
-        ),
-    );
-    if (!token && !isTrustedService) {
+    if (!token) {
         return res.status(401).json({ error: 'Authentication required. Missing session token.' });
     }
 
-    let username = 'control-plane';
-    let permission = isTrustedService ? 'admin' : 'none';
+    let username = '';
+    let permission = 'none';
 
-    if (!isTrustedService) {
-        try {
-            const authResult = await dependencies.validateGitHubToken(token!);
-            username = authResult.username;
-            permission = authResult.permission;
-        } catch (error: unknown) {
-            return res.status(401).json({ error: 'Invalid or expired session token.', details: errorMessage(error) });
-        }
+    try {
+        const authResult = await validateGitHubToken(token);
+        username = authResult.username;
+        permission = authResult.permission;
+    } catch (e: any) {
+        return res.status(401).json({ error: 'Invalid or expired session token.', details: e.message });
     }
 
     // 2. Authorization check
@@ -111,7 +72,7 @@ export function createSubmitResultsHandler(dependencies: SubmitDependencies = de
     const clientRunId = uploadData.runId || '';
 
     // Now generate Prism server-side internal IDs (replacing client-supplied IDs)
-    const serverRunId = dependencies.randomUUID();
+    const serverRunId = crypto.randomUUID();
     uploadData.runId = serverRunId;
 
     if (uploadData.entries && Array.isArray(uploadData.entries)) {
@@ -122,7 +83,7 @@ export function createSubmitResultsHandler(dependencies: SubmitDependencies = de
 
     // 4. Enrich payload with author & time metadata
     // Determine target visibility state ('unlisted' vs default 'submitted_pending_review')
-    const rawTargetState = req.query.targetState as string | undefined;
+    const rawTargetState = (req.query.targetState as string) || (uploadData as any).targetState;
     const targetState: PrismSubmissionState = rawTargetState === 'unlisted' ? 'unlisted' : 'submitted_pending_review';
 
     uploadData.github_author = { username };
@@ -131,10 +92,10 @@ export function createSubmitResultsHandler(dependencies: SubmitDependencies = de
     try {
         // Use GCS storage service layer to stage the initial submission
         const initialState: PrismSubmissionState = 'submitted_pending_processing';
-        await dependencies.writeResult(serverRunId, uploadData, initialState, username);
+        await writeResult(serverRunId, uploadData, initialState, username);
 
         // 5. Run automated validation and promotion processing synchronously for now
-        const processingResult = await dependencies.processSubmission(serverRunId, targetState);
+        const processingResult = await processSubmission(serverRunId, targetState);
 
         if (!processingResult.success) {
             return res.status(400).json({
@@ -156,16 +117,13 @@ export function createSubmitResultsHandler(dependencies: SubmitDependencies = de
             message: successMessage
         });
 
-    } catch (error: unknown) {
+    } catch (error: any) {
         console.error('[Results Submit API Error]', error);
         if (serverRunId) {
-            await dependencies.deleteResult(serverRunId).catch((cleanupErr) => {
+            await deleteResult(serverRunId).catch((cleanupErr) => {
                 console.error('[Results Submit API Cleanup Error]', cleanupErr);
             });
         }
-        res.status(502).json({ error: 'Failed to submit or process result in storage backend', details: errorMessage(error) });
-    };
-    };
+        res.status(502).json({ error: 'Failed to submit or process result in storage backend', details: error.message });
+    }
 }
-
-export const submitResultsHandler = createSubmitResultsHandler();
