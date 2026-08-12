@@ -25,6 +25,7 @@ import RegressionsAnalysisDashboard from './components/RegressionsAnalysisDashbo
 import AgenticWorkloadsDashboard from './components/AgenticWorkloadsDashboard';
 import PrefixCacheOffloadingDashboard from './components/PrefixCacheOffloadingDashboard';
 import PdDisaggregationDashboard from './components/PdDisaggregationDashboard';
+import SimulationDashboard from './components/SimulationDashboard';
 import SubmitValidationPage from './components/DataConnections/SubmitValidationPage';
 
 import LeftNavigation from './components/LeftNavigation';
@@ -238,6 +239,7 @@ function App() {
             {currentView === 'prefix-cache-offloading' && <PrefixCacheOffloadingDashboard onNavigateBack={() => handleNavigate('home')} onNavigate={handleNavigate} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} />}
             {currentView === 'pd-disaggregation' && <PdDisaggregationDashboard onNavigateBack={() => handleNavigate('home')} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} />}
             {currentView === 'regressions-analysis' && <RegressionsAnalysisDashboard onNavigateBack={() => handleNavigate('home')} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} />}
+            {currentView === 'simulation' && <SimulationDashboard onNavigateBack={() => handleNavigate('home')} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} />}
             {currentView === 'guided-analysis' && <div className="p-8 text-center text-slate-400 mt-20">Guided Analysis Coming Soon... <button onClick={() => handleNavigate('home')} className="underline ml-2 text-indigo-400">Back</button></div>}
           </>
 
@@ -290,4 +292,3 @@ function App() {
 }
 
 export default App;
-

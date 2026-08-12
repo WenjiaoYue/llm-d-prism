@@ -31,6 +31,7 @@ export const MultiSelectDropdown = ({ label, options, selected = new Set(), onCh
 
     const safeSelected = selected || new Set();
     const selectedCount = safeSelected.size;
+    const hasCounts = counts !== undefined && counts !== null;
     
     return (
         <div className="relative" ref={containerRef}>
@@ -70,7 +71,7 @@ export const MultiSelectDropdown = ({ label, options, selected = new Set(), onCh
                         return (
                             <div 
                                 key={opt} 
-                                className={`flex items-center gap-2 px-2.5 py-2 rounded-lg cursor-pointer transition-all ${count === 0 ? 'opacity-45 hover:bg-slate-800/30' : 'hover:bg-slate-800/80'} ${isSelected ? 'bg-cyan-500/10 text-cyan-400 font-semibold' : 'text-slate-300 hover:text-slate-200'}`}
+                                className={`flex items-center gap-2 px-2.5 py-2 rounded-lg cursor-pointer transition-all ${hasCounts && count === 0 ? 'opacity-45 hover:bg-slate-800/30' : 'hover:bg-slate-800/80'} ${isSelected ? 'bg-cyan-500/10 text-cyan-400 font-semibold' : 'text-slate-300 hover:text-slate-200'}`}
                                 onClick={() => onChange(opt)}
                                 title={formatLabel ? formatLabel(opt) : opt}
                             >
@@ -80,7 +81,7 @@ export const MultiSelectDropdown = ({ label, options, selected = new Set(), onCh
                                  <span className={`text-xs truncate flex-1 ${isSelected ? 'text-cyan-400 font-semibold' : 'text-slate-300'}`}>
                                      {formatLabel ? formatLabel(opt) : opt}
                                  </span>
-                                 <span className="text-[10px] text-slate-500 dark:text-slate-400 font-mono ml-auto">{count}</span>
+                                 {hasCounts && <span className="text-[10px] text-slate-500 dark:text-slate-400 font-mono ml-auto">{count}</span>}
                             </div>
                         );
                     })}
