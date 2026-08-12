@@ -1,0 +1,125 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+
+from unittest.mock import AsyncMock
+
+import pytest
+import yaml
+
+from llm_d_bench.configuration.models import RenderRequest, ResolveRequest, SaveRequest
+from llm_d_bench.configuration.service import render_configuration, resolve_configurations, save_configuration
+
+
+@pytest.mark.asyncio
+async def test_resolve_normalizes_pd_aliases_and_validates_resources(monkeypatch):
+    monkeypatch.setattr(
+        "llm_d_bench.configuration.service.check_capability",
+        AsyncMock(return_value=(True, None, [])),
+    )
+    request = ResolveRequest.model_validate(
+        {
+            "candidate_source": {"name": "pd_search", "run_id": "run-1"},
+            "configurations": [
+                {
+                    "configuration_id": "result-1",
+                    "input_mode": "source_result",
+                    "payload": {
+                        "model": "example/model",
+                        "hardware": {"accelerator_model": "b60", "accelerator_count": "8"},
+                        "prefill": {"tp": "4", "replicas": "1"},
+                        "decode": {"tensor_parallel": 2, "workers": 2},
+                        "max_model_len": "32768",
+                    },
+                }
+            ],
+            "target": {"cluster_id": "cluster-1"},
+        }
+    )
+
+    response = await resolve_configurations(request)
+
+    result = response.results[0]
+    assert result.validation.status == "valid"
+    assert result.candidate_config.type == "pd"
+    assert result.candidate_config.prefill == {"tensor_parallel_size": 4, "replicas": 1}
+    assert result.candidate_config.decode == {"tensor_parallel_size": 2, "replicas": 2}
+    assert result.candidate_config.serving == {"max_model_len": 32768}
+    assert result.candidate_config.candidate_source.result_id == "result-1"
+    assert result.candidate_config.network["inference_pool"]["target_port_number"] == 8000
+
+
+@pytest.mark.asyncio
+async def test_resolve_returns_invalid_result_for_unsupported_hardware(monkeypatch):
+    monkeypatch.setattr(
+        "llm_d_bench.configuration.service.check_capability",
+        AsyncMock(return_value=(False, "unsupported model and hardware", [])),
+    )
+    request = ResolveRequest.model_validate(
+        {
+            "candidate_source": {"name": "baseline_search"},
+            "configurations": [
+                {
+                    "configuration_id": "baseline-1",
+                    "payload": {
+                        "model": "example/model",
+                        "hardware": {"accelerator_model": "B200", "accelerator_count": 8},
+                        "serving": {"tp": 2, "replicas": 2},
+                    },
+                }
+            ],
+        }
+    )
+
+    result = (await resolve_configurations(request)).results[0]
+
+    assert result.validation.status == "invalid"
+    assert result.validation.errors == ["unsupported model and hardware"]
+
+
+def test_render_and_save_preserve_deployment_type(monkeypatch, tmp_path):
+    monkeypatch.setattr("llm_d_bench.configuration.service.CONFIGURATION_OUTPUT_DIR", tmp_path)
+    render_request = RenderRequest.model_validate(
+        {
+            "candidate_config": {
+                "type": "pd",
+                "candidate_source": {"name": "pd_search"},
+                "target": {"model": "example/model"},
+                "serving": {"max_model_len": 32768},
+                "prefill": {"tensor_parallel_size": 4, "replicas": 1},
+                "decode": {"tensor_parallel_size": 2, "replicas": 2},
+                "network": {
+                    "protocol": "HTTP",
+                    "inference_pool": {
+                        "target_port_number": 8080,
+                        "selector": {"llm-d.ai/inferenceServing": "true"},
+                        "extension_ref": {"port_number": 9002, "failure_mode": "FailClose"},
+                    },
+                    "http_route": {"path_prefix": "/v1"},
+                },
+            },
+            "render": {"format": "helm", "guide_ref": "pd-disaggregation", "template_ref": "templates/pd"},
+        }
+    )
+
+    rendered = render_configuration(render_request)
+    saved = save_configuration(
+        SaveRequest(
+            deployable_configuration=rendered.deployable_configuration,
+            file={"name": "../pd-example.yaml"},
+        )
+    )
+
+    assert rendered.deployable_configuration.type == "pd"
+    assert rendered.deployable_configuration.content["prefill"]["tensorParallelSize"] == 4
+    assert rendered.deployable_configuration.content["network"]["inference_pool"]["target_port_number"] == 8080
+    assert rendered.deployable_configuration.content["network"]["http_route"]["path_prefix"] == "/v1"
+    assert "serving" not in rendered.deployable_configuration.content
+    assert saved.configuration_file.file_name == "pd-example.yaml"
+    stored = yaml.safe_load((tmp_path / "pd-example.yaml").read_text())
+    assert stored["deployable_configuration"]["type"] == "pd"
+    assert len(saved.configuration_file.sha256) == 64

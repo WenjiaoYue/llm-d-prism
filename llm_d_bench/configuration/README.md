@@ -1,0 +1,25 @@
+# Prism Configuration API
+
+FastAPI implementation of the configuration contract in [aiconfiguration.md](../../aiconfiguration.md).
+
+## Run locally
+
+From the repository root, in an environment containing the packages in `requirements.txt`:
+
+```sh
+python -m uvicorn llm_d_bench.api.main:app --host 127.0.0.1 --port 8090
+```
+
+The backend follows the same module boundary as Prism's Simulation workflow:
+
+- `llm_d_bench.api.main` owns the minimal FastAPI application and health endpoint.
+- `configuration.router` owns HTTP request handling and error translation.
+- `configuration.models` defines API contracts.
+- `configuration.service` owns resolve, render, and persistence orchestration.
+- `configuration.normalizers`, `validators`, and `capability` implement domain operations.
+
+`llm_d_bench.configuration.app:app` remains available as a compatibility import.
+
+Prism's Express server proxies `/api/configurations/{resolve,render,save}` to this service. Override the upstream with `CONFIGURATION_API_URL`; override the save directory with `CONFIGURATION_OUTPUT_DIR` (the default is `/tmp/prism-configurations`). The logical file path returned to Deploy is `/configs/<file>`.
+
+The resolve operation calls the OptimalBench capability endpoint configured by `OPTIMALBENCH_API_URL` (default `http://127.0.0.1:8080`) before normalization and validation.
