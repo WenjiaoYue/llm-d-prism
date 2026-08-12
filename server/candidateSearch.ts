@@ -1,0 +1,381 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+import express from 'express';
+
+export const candidateSearchRouter = express.Router();
+
+const OPTIMALBENCH_API_URL = (process.env.OPTIMALBENCH_API_URL || 'http://127.0.0.1:8080').replace(/\/$/, '');
+const REQUEST_TIMEOUT_MS = Number(process.env.OPTIMALBENCH_REQUEST_TIMEOUT_MS || 240_000);
+const SEARCH_SOURCES = new Set(['baseline', 'pd', 'epd', 'tiered-cache']);
+const SOURCE_LABELS: Record<string, string> = {
+    aic: 'AIC Prediction',
+    baseline: 'Optimized Baseline',
+    pd: 'P/D Disaggregation',
+    epd: 'E/P/D Disaggregation',
+    'tiered-cache': 'Tiered Prefix Cache',
+    manual: 'Manual Configuration',
+};
+
+type JsonRecord = Record<string, unknown>;
+
+function positiveInteger(value: unknown, fallback: number, maximum = 128): number {
+    const parsed = Number(value);
+    return Number.isInteger(parsed) && parsed > 0 ? Math.min(parsed, maximum) : fallback;
+}
+
+function finiteNumber(value: unknown): number | null {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? parsed : null;
+}
+
+function acceleratorForSystem(systemName: string): 'xpu' | 'cuda' {
+    return /bmg|max_|xpu|b60|pvc/i.test(systemName) ? 'xpu' : 'cuda';
+}
+
+function predictPayload(workload: JsonRecord, searchConfig: JsonRecord): JsonRecord {
+    const aicSystemName = String(searchConfig.aicSystemName || '').trim();
+    return {
+        model_name: String(workload.model || ''),
+        gpu_count: positiveInteger(searchConfig.totalGpus, 8, 64),
+        mean_input_tokens: positiveInteger(workload.isl, 1024, 1_000_000),
+        mean_output_tokens: positiveInteger(workload.osl, 256, 1_000_000),
+        ttft_target_ms: finiteNumber(workload.ttftMs),
+        tpot_target_ms: finiteNumber(workload.tpotMs),
+        aic_system_name: aicSystemName,
+        aic_backend_name: String(searchConfig.aicBackendName || 'vllm').trim().toLowerCase(),
+        aic_database_mode: String(searchConfig.aicDatabaseMode || 'SILICON').trim().toUpperCase(),
+        accelerator: acceleratorForSystem(aicSystemName),
+    };
+}
+
+async function optimalBenchFetch(path: string, init?: RequestInit): Promise<JsonRecord> {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+    try {
+        const response = await fetch(`${OPTIMALBENCH_API_URL}${path}`, { ...init, signal: controller.signal });
+        const text = await response.text();
+        let payload: JsonRecord = {};
+        try {
+            payload = text ? JSON.parse(text) : {};
+        } catch {
+            payload = { detail: text };
+        }
+        if (!response.ok) {
+            const detail = payload.detail;
+            throw Object.assign(new Error(typeof detail === 'string' ? detail : `OptimalBench returned HTTP ${response.status}`), { status: response.status });
+        }
+        return payload;
+    } catch (error) {
+        if (error instanceof Error && error.name === 'AbortError') {
+            throw Object.assign(new Error('OptimalBench candidate search timed out'), { status: 504 });
+        }
+        throw error;
+    } finally {
+        clearTimeout(timeout);
+    }
+}
+
+function candidateBase(source: string, configId: string, index: number): JsonRecord {
+    return {
+        id: `${source}-${configId}-${index}`,
+        source,
+        sourceLabel: SOURCE_LABELS[source] || source,
+        family: source === 'aic' ? 'Predictive' : 'Search-based',
+        confidence: null,
+        backend: 'OptimalBench',
+    };
+}
+
+function normalizeAicCandidate(raw: JsonRecord, index: number): JsonRecord {
+    const mode = String(raw.mode || 'disagg');
+    const source = 'aic';
+    const isAggregated = mode === 'agg';
+    const prefillTp = isAggregated ? 0 : positiveInteger(raw.prefill_tp, 1);
+    const prefillReplicas = isAggregated ? 0 : positiveInteger(raw.prefill_replicas, 1);
+    const decodeTp = isAggregated ? positiveInteger(raw.tp, 1) : positiveInteger(raw.decode_tp, 1);
+    const decodeReplicas = isAggregated ? positiveInteger(raw.replicas, 1) : positiveInteger(raw.decode_replicas, 1);
+    const computedGpus = prefillTp * prefillReplicas + decodeTp * decodeReplicas;
+    const totalGpus = positiveInteger(raw.num_total_gpus, computedGpus);
+    const configId = mode === 'agg'
+        ? `agg-tp${decodeTp}-rep${decodeReplicas}`
+        : `${mode}-p${prefillTp}x${prefillReplicas}-d${decodeTp}x${decodeReplicas}`;
+    return {
+        ...candidateBase(source, configId, index),
+        name: `AIC #${index + 1} · ${configId}`,
+        topologyMode: mode,
+        prefillTp,
+        prefillReplicas,
+        decodeTp,
+        decodeReplicas,
+        encodeTp: mode === 'epd' ? positiveInteger(raw.encode_tp, 1) : null,
+        encodeReplicas: mode === 'epd' ? positiveInteger(raw.encode_replicas, 1) : null,
+        totalGpus,
+        predicted: {
+            ttftMs: finiteNumber(raw.ttft_ms),
+            tpotMs: finiteNumber(raw.tpot_ms),
+            throughputTps: finiteNumber(raw.throughput_tokens_per_sec),
+        },
+        aicRank: index + 1,
+        deployable: mode !== 'epd',
+        deploymentNote: mode === 'epd' ? 'The current OptimalBench deploy CLI does not support E/P/D topology.' : null,
+    };
+}
+
+function normalizeManualCandidate(raw: JsonRecord, index: number, label: string): JsonRecord {
+    const mode = String(raw.mode || raw.serving_mode || 'disagg');
+    const isAggregated = mode === 'agg';
+    const prefillTp = isAggregated ? 0 : positiveInteger(raw.prefill_tp, 1);
+    const prefillReplicas = isAggregated ? 0 : positiveInteger(raw.prefill_replicas, 1);
+    const decodeTp = isAggregated ? positiveInteger(raw.tp, 1) : positiveInteger(raw.decode_tp, 1);
+    const pipelineParallel = isAggregated ? positiveInteger(raw.pp, 1) : 1;
+    const reportedGpus = finiteNumber(raw.num_total_gpus);
+    const inferredReplicas = reportedGpus && isAggregated
+        ? Math.max(1, Math.floor(reportedGpus / (decodeTp * pipelineParallel)))
+        : 1;
+    const decodeReplicas = isAggregated ? positiveInteger(raw.replicas, inferredReplicas) : positiveInteger(raw.decode_replicas, 1);
+    const computedGpus = prefillTp * prefillReplicas + decodeTp * decodeReplicas;
+    const totalGpus = positiveInteger(raw.num_total_gpus, computedGpus);
+    const rawName = String(raw.name || raw.experiment_name || `manual-${index + 1}`);
+    return {
+        ...candidateBase('manual', rawName.replace(/[^a-z0-9_.-]+/gi, '-'), index),
+        name: rawName,
+        sourceLabel: label,
+        family: 'Existing / User',
+        topologyMode: mode,
+        prefillTp,
+        prefillReplicas,
+        decodeTp,
+        decodeReplicas,
+        pipelineParallel,
+        encodeTp: mode === 'epd' ? positiveInteger(raw.encode_tp, 1) : null,
+        encodeReplicas: mode === 'epd' ? positiveInteger(raw.encode_replicas, 1) : null,
+        totalGpus,
+        predicted: {
+            ttftMs: finiteNumber(raw.ttft_ms),
+            tpotMs: finiteNumber(raw.tpot_ms),
+            throughputTps: finiteNumber(raw.throughput_tokens_per_sec),
+        },
+        deployable: mode !== 'epd',
+        deploymentNote: mode === 'epd' ? 'The current OptimalBench deploy CLI does not support E/P/D topology.' : null,
+        isChosenExperiment: raw.is_chosen === true,
+    };
+}
+
+function normalizeGridCandidate(source: string, raw: JsonRecord, index: number): JsonRecord {
+    const isBaseline = source === 'baseline' || source === 'tiered-cache';
+    const prefillTp = isBaseline ? 0 : positiveInteger(raw.prefill_tp, 1);
+    const prefillReplicas = isBaseline ? 0 : positiveInteger(raw.prefill_replicas, 1);
+    const decodeTp = isBaseline ? positiveInteger(raw.tensor_parallel ?? raw.tp, 1) : positiveInteger(raw.decode_tp, 1);
+    const decodeReplicas = isBaseline ? positiveInteger(raw.replicas, 1) : positiveInteger(raw.decode_replicas, 1);
+    const encodeTp = source === 'epd' ? positiveInteger(raw.encode_tp, 1) : null;
+    const encodeReplicas = source === 'epd' ? positiveInteger(raw.encode_replicas, 1) : null;
+    const computedGpus = (encodeTp || 0) * (encodeReplicas || 0)
+        + prefillTp * prefillReplicas + decodeTp * decodeReplicas;
+    const totalGpus = positiveInteger(raw.total_gpus_used, computedGpus);
+    const rawConfigId = String(raw.config_id || `${source}-${index + 1}`);
+    const configId = source === 'tiered-cache' ? rawConfigId.replace(/^baseline-/, 'tpc-') : rawConfigId;
+    return {
+        ...candidateBase(source, configId, index),
+        name: configId,
+        topologyMode: source === 'baseline' || source === 'tiered-cache' ? 'agg' : source,
+        prefillTp,
+        prefillReplicas,
+        decodeTp,
+        decodeReplicas,
+        encodeTp,
+        encodeReplicas,
+        totalGpus,
+        predicted: null,
+        deployable: source !== 'epd',
+        deploymentNote: source === 'epd' ? 'The current OptimalBench deploy CLI does not support E/P/D topology.' : null,
+    };
+}
+
+function selectConfigs(configs: unknown, limit: number): JsonRecord[] {
+    if (!Array.isArray(configs)) return [];
+    return configs
+        .filter((item): item is JsonRecord => Boolean(item && typeof item === 'object'))
+        .sort((left, right) => Number(right.total_gpus_used || 0) - Number(left.total_gpus_used || 0)
+            || String(left.config_id || '').localeCompare(String(right.config_id || '')))
+        .slice(0, limit);
+}
+
+function generateEpdConfigs(totalGpus: number): JsonRecord[] {
+    const configs: JsonRecord[] = [];
+    for (const encodeTp of [1, 2]) {
+        for (const prefillTp of [1, 2]) {
+            for (const decodeTp of [1, 2]) {
+                for (let encodeReplicas = 1; encodeReplicas <= 2; encodeReplicas += 1) {
+                    for (let prefillReplicas = 1; prefillReplicas <= 2; prefillReplicas += 1) {
+                        for (let decodeReplicas = 1; decodeReplicas <= 3; decodeReplicas += 1) {
+                            const totalGpusUsed = encodeTp * encodeReplicas
+                                + prefillTp * prefillReplicas + decodeTp * decodeReplicas;
+                            if (totalGpusUsed <= totalGpus) {
+                                configs.push({
+                                    type: 'epd',
+                                    guide: 'epd-disaggregation',
+                                    encode_tp: encodeTp,
+                                    encode_replicas: encodeReplicas,
+                                    prefill_tp: prefillTp,
+                                    prefill_replicas: prefillReplicas,
+                                    decode_tp: decodeTp,
+                                    decode_replicas: decodeReplicas,
+                                    total_gpus_used: totalGpusUsed,
+                                    config_id: `epd-e${encodeTp}x${encodeReplicas}-p${prefillTp}x${prefillReplicas}-d${decodeTp}x${decodeReplicas}`,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return configs;
+}
+
+candidateSearchRouter.post('/api/candidate-support', async (req, res) => {
+    try {
+        const body = req.body && typeof req.body === 'object' ? req.body as JsonRecord : {};
+        const workload = body.workload && typeof body.workload === 'object' ? body.workload as JsonRecord : {};
+        const searchConfig = body.searchConfig && typeof body.searchConfig === 'object' ? body.searchConfig as JsonRecord : {};
+        const payload = predictPayload(workload, searchConfig);
+        if (!payload.model_name) return res.status(400).json({ error: 'Model is required for the AIC support check' });
+        if (!payload.aic_system_name) return res.status(400).json({ error: 'AIC system is required for the support check' });
+        const support = await optimalBenchFetch('/api/predict/support', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+        });
+        return res.json(support);
+    } catch (error) {
+        const status = typeof error === 'object' && error && 'status' in error ? Number(error.status) : 502;
+        const message = error instanceof Error ? error.message : 'OptimalBench support check failed';
+        console.error('[Candidate Support]', message);
+        return res.status(status >= 400 && status < 600 ? status : 502).json({ error: message });
+    }
+});
+
+candidateSearchRouter.post('/api/candidate-search', async (req, res) => {
+    try {
+        const body = req.body && typeof req.body === 'object' ? req.body as JsonRecord : {};
+        const workload = body.workload && typeof body.workload === 'object' ? body.workload as JsonRecord : {};
+        const searchConfig = body.searchConfig && typeof body.searchConfig === 'object' ? body.searchConfig as JsonRecord : {};
+        const manualConfig = body.manualConfig && typeof body.manualConfig === 'object' ? body.manualConfig as JsonRecord : {};
+        const requestedSources = Array.isArray(body.sourceIds) ? body.sourceIds.map(String) : [];
+        const sourceIds = [...new Set(requestedSources.filter((source) => source === 'aic' || source === 'manual' || SEARCH_SOURCES.has(source)))];
+        if (!sourceIds.length) return res.json({ candidates: [] });
+
+        const totalGpus = positiveInteger(searchConfig.totalGpus, 8, 64);
+        const maxCandidatesPerMode = positiveInteger(searchConfig.maxCandidatesPerMode, 10, 50);
+        const aicSystemName = String(searchConfig.aicSystemName || 'b60').trim();
+        const aicBackendName = String(searchConfig.aicBackendName || 'vllm').trim().toLowerCase();
+        const candidates: JsonRecord[] = [];
+
+        if (sourceIds.includes('aic')) {
+            if (!aicSystemName) throw Object.assign(new Error('AIC system is required for Predictive search'), { status: 400 });
+            const payload = predictPayload(workload, searchConfig);
+            const support = await optimalBenchFetch('/api/predict/support', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload),
+            });
+            if (support.supported === false) {
+                throw Object.assign(new Error(`${String(workload.model || 'Model')} is not supported on ${aicSystemName} with ${aicBackendName}`), { status: 400 });
+            }
+            const prediction = await optimalBenchFetch('/api/predict/search', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload),
+            });
+            const configs = Array.isArray(prediction.configs) ? prediction.configs : [];
+            candidates.push(...configs.slice(0, maxCandidatesPerMode).map((raw, index) => normalizeAicCandidate(raw as JsonRecord, index)));
+        }
+
+        if (sourceIds.includes('manual')) {
+            const inputMode = String(manualConfig.inputMode || 'form');
+            if (inputMode === 'yaml') {
+                const yamlText = String(manualConfig.yamlText || '').trim();
+                if (!yamlText) throw Object.assign(new Error('Upload an AIConfigurator experiment YAML file first'), { status: 400 });
+                const result = await optimalBenchFetch('/api/predict/exp', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ yaml_text: yamlText, top_n: maxCandidatesPerMode }),
+                });
+                const experiments = Array.isArray(result.experiments) ? result.experiments : [];
+                candidates.push(...experiments.map((raw, index) => normalizeManualCandidate(raw as JsonRecord, index, 'YAML Experiment')));
+            } else {
+                if (!aicSystemName) throw Object.assign(new Error('AIC system is required for Manual Estimate'), { status: 400 });
+                const mode = String(manualConfig.servingMode || 'disagg');
+                const payload = {
+                    ...predictPayload(workload, searchConfig),
+                    scenario: mode === 'agg' ? 'inference_scheduling' : 'pd_disaggregation',
+                    tp: positiveInteger(manualConfig.tp, 1),
+                    pp: positiveInteger(manualConfig.pp, 1),
+                    replicas: positiveInteger(manualConfig.replicas, 1),
+                    batch_size: positiveInteger(manualConfig.batchSize, 128, 1_000_000),
+                    prefill_tp: positiveInteger(manualConfig.prefillTp, 1),
+                    prefill_replicas: positiveInteger(manualConfig.prefillReplicas, 1),
+                    prefill_batch_size: positiveInteger(manualConfig.prefillBatchSize, 1, 1_000_000),
+                    decode_tp: positiveInteger(manualConfig.decodeTp, 1),
+                    decode_replicas: positiveInteger(manualConfig.decodeReplicas, 1),
+                    decode_batch_size: positiveInteger(manualConfig.decodeBatchSize, 64, 1_000_000),
+                };
+                const support = await optimalBenchFetch('/api/predict/support', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload),
+                });
+                const modeSupported = mode === 'agg' ? support.agg_supported : support.disagg_supported;
+                if (modeSupported === false) {
+                    throw Object.assign(new Error(`${mode === 'agg' ? 'Aggregated' : 'P/D disaggregated'} serving is not supported for this model and hardware`), { status: 400 });
+                }
+                const estimate = await optimalBenchFetch('/api/predict', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload),
+                });
+                candidates.push(normalizeManualCandidate({ ...estimate, name: String(manualConfig.name || 'manual-estimate') }, 0, 'Manual Estimate'));
+            }
+        }
+
+        const gridSources = sourceIds.filter((source) => SEARCH_SOURCES.has(source));
+        if (gridSources.length) {
+            const params = new URLSearchParams({
+                total_gpus: String(totalGpus),
+                include_baseline: String(gridSources.includes('baseline') || gridSources.includes('tiered-cache')),
+                include_pd_search: String(gridSources.includes('pd')),
+                include_epd_search: String(gridSources.includes('epd')),
+            });
+            const preview = await optimalBenchFetch(`/api/pd-search/preview-configs?${params}`);
+            const configsBySource: Record<string, unknown> = {
+                baseline: preview.baseline_configs,
+                pd: preview.pd_configs,
+                epd: Array.isArray(preview.epd_configs) ? preview.epd_configs : generateEpdConfigs(totalGpus),
+                'tiered-cache': preview.baseline_configs,
+            };
+            for (const source of gridSources) {
+                const selected = selectConfigs(configsBySource[source], maxCandidatesPerMode);
+                candidates.push(...selected.map((raw, index) => normalizeGridCandidate(source, raw, index)));
+            }
+        }
+
+        return res.json({ candidates, upstream: OPTIMALBENCH_API_URL });
+    } catch (error) {
+        const status = typeof error === 'object' && error && 'status' in error ? Number(error.status) : 502;
+        const message = error instanceof Error ? error.message : 'OptimalBench candidate search failed';
+        console.error('[Candidate Search]', message);
+        return res.status(status >= 400 && status < 600 ? status : 502).json({ error: message });
+    }
+});
