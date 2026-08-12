@@ -1,0 +1,1 @@
+"""Agentic module boundary for future recommendation and explanation providers."""
