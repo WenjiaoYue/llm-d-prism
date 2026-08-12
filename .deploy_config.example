@@ -20,16 +20,9 @@ VITE_OPTIMIZATION_NAV = "false"
 # process must not create cluster resources. Secret-bearing cluster access must
 # be mounted by the runtime and must not be placed in this file.
 LLM_D_BENCH_DEPLOY_RUNTIME_ENABLED = "true"
-LLM_D_BENCH_GUIDE_ID = "optimized-baseline"
-LLM_D_BENCH_GUIDE_SOURCE_REF = "llm-d@pinned-commit"
-LLM_D_BENCH_GUIDE_CONTENT_HASH = "replace-with-verified-content-hash"
-LLM_D_BENCH_GUIDE_MANIFEST_ROOT = "/opt/llm-d-bench/manifests"
-LLM_D_BENCH_GUIDE_MANIFEST_PATH = "/opt/llm-d-bench/manifests/optimized-baseline.yaml"
-LLM_D_BENCH_GUIDE_READINESS_DEPLOYMENT_NAME = "model"
-# Preferred production registration: a read-only JSON array of approved Guide
-# definitions. When set, it replaces the legacy single-Guide fields above.
-LLM_D_BENCH_GUIDE_REGISTRY_FILE = "/opt/llm-d-bench/deploy-guide-registry.json"
+LLM_D_BENCH_GUIDE_MANIFEST_ROOT = "/opt/llm-d"
 LLM_D_BENCH_KUBECTL_PATH = "/usr/local/bin/kubectl"
+LLM_D_BENCH_HELM_PATH = "/usr/local/bin/helm"
 LLM_D_BENCH_NAMESPACE_PREFIX = "llm-d-bench-"
 LLM_D_BENCH_READINESS_TIMEOUT_SECONDS = "300"
 LLM_D_BENCH_KUBECTL_TIMEOUT_SECONDS = "120"
