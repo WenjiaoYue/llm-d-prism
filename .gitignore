@@ -41,6 +41,8 @@ Thumbs.db
 .deploy_config
 vendor/
 node_modules
+.venv/
+data/traces/
 
 zipline-upload.zip
 llm-d-prism.code-workspace
@@ -49,3 +51,7 @@ var/
 .llm_d_bench/run_store/
 docs/
 tests/fixtures/
+
+# Python
+__pycache__
+*.egg-info/

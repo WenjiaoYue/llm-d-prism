@@ -25,43 +25,17 @@ import RegressionsAnalysisDashboard from './components/RegressionsAnalysisDashbo
 import AgenticWorkloadsDashboard from './components/AgenticWorkloadsDashboard';
 import PrefixCacheOffloadingDashboard from './components/PrefixCacheOffloadingDashboard';
 import PdDisaggregationDashboard from './components/PdDisaggregationDashboard';
+import SimulationDashboard from './components/SimulationDashboard';
 import SubmitValidationPage from './components/DataConnections/SubmitValidationPage';
-import EvaluateWorkspace from './components/EvaluateWorkspace';
 
 import LeftNavigation from './components/LeftNavigation';
 import { useDashboardState } from './hooks/useDashboardState';
 import { useDashboardData } from './hooks/useDashboardData';
-import { useGitHubAuth } from './hooks/useGitHubAuth';
-import { buildNavigationSearch, resolveNavigationView } from './utils/navigationContext';
-import { optimizationAccess } from './utils/optimizationAccess';
-
-function RouteBoundary({ view, children }) {
-  return <ErrorBoundary key={view}>{children}</ErrorBoundary>;
-}
-
-function OptimizationRoute({ children }) {
-  const auth = useGitHubAuth();
-  const access = optimizationAccess({
-    isConfigured: auth.isConfigured,
-    isLoading: auth.isLoading,
-    isAuthenticated: auth.isAuthenticated,
-    permission: auth.user?.permission,
-  });
-  if (access.state === 'allowed') return children;
-  if (access.state === 'loading') {
-    return <div className="flex min-h-[18rem] items-center justify-center gap-3 text-sm text-slate-400"><Loader className="h-4 w-4 animate-spin" />Checking access</div>;
-  }
-  if (access.state === 'sign-in-required') {
-    return <div className="mx-auto mt-20 max-w-md border border-slate-800 bg-slate-900/30 p-6 text-center text-slate-200"><h1 className="text-lg font-semibold">GitHub access required</h1><p className="mt-2 text-sm text-slate-400">Sign in with an approved GitHub account to use Optimization.</p><button onClick={() => auth.login()} className="mt-5 h-9 border border-emerald-700 px-3 text-sm text-emerald-300 hover:bg-emerald-950/50">Sign in with GitHub</button></div>;
-  }
-  return <div className="mx-auto mt-20 max-w-md border border-rose-900 bg-rose-950/20 p-6 text-center text-rose-100"><h1 className="text-lg font-semibold">Optimization access is not approved</h1><p className="mt-2 text-sm text-rose-200/70">Your GitHub account does not have permission to create or view Optimization runs.</p></div>;
-}
 
 function App() {
   const mainRef = useRef(null);
   const dashboardState = useDashboardState();
   const dashboardData = useDashboardData(dashboardState.initialState, dashboardState);
-  const optimizationEnabled = import.meta.env.VITE_OPTIMIZATION_NAV === 'true';
 
   const [stagedBundles, setStagedBundles] = useState(() => {
     try {
@@ -89,18 +63,21 @@ function App() {
   }, [stagedBundles]);
 
   const [currentView, setCurrentView] = useState(() => {
-    return resolveNavigationView(window.location.search);
+    const params = new URLSearchParams(window.location.search);
+    // Legacy 'benchmark-comparison' deep links land on the Benchmark Browser,
+    // where the comparison renders inline once brv02 runs are submitted.
+    const view = params.get('view') || 'home';
+    if (view === 'benchmark-comparison') return 'benchmark-browser';
+    if (view === 'manage-benchmarks') return 'results-store';
+    return view;
   });
 
   const [navigationParams, setNavigationParams] = useState(() => {
     const params = new URLSearchParams(window.location.search);
-    return { intent: params.get('intent') || null, workload: params.get('workload') || null };
+    return { intent: params.get('intent') || null };
   });
 
   const [isMobileNavOpen, setIsMobileNavOpen] = useState(false);
-  const [isSidebarExpanded, setIsSidebarExpanded] = useState(() => {
-    return localStorage.getItem('prism_sidebar_expanded') === 'true';
-  });
   const [bypassLoading, setBypassLoading] = useState(false);
 
   const { fetchConfig, loadAllData, enableLLMDResults, loading, isRestoringConnections, gcsProfiles, loadingTasks } = dashboardData;
@@ -128,9 +105,15 @@ function App() {
 
   useEffect(() => {
     const onPopState = () => {
-      setCurrentView(resolveNavigationView(window.location.search));
       const params = new URLSearchParams(window.location.search);
-      setNavigationParams({ intent: params.get('intent') || null, workload: params.get('workload') || null });
+      const view = params.get('view') || 'home';
+      if (view === 'benchmark-comparison') {
+        setCurrentView('benchmark-browser');
+      } else if (view === 'manage-benchmarks') {
+        setCurrentView('results-store');
+      } else {
+        setCurrentView(view);
+      }
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
@@ -145,26 +128,31 @@ function App() {
     setIsMobileNavOpen(false); // Close mobile nav on navigation
     
     // Update URL to reflect the current view
+    const params = new URLSearchParams(window.location.search);
+    params.set('view', view);
+    if (view !== 'workload-catalog') {
+      params.delete('workload');
+    }
+    
     const resolvedParams = {};
     if (view === 'submit-benchmarks') {
       if (extraParams && typeof extraParams === 'object' && extraParams.intent) {
+        params.set('intent', extraParams.intent);
         resolvedParams.intent = extraParams.intent;
       } else if (typeof extraParams === 'string') {
+        params.set('intent', extraParams);
         resolvedParams.intent = extraParams;
       } else {
+        params.delete('intent');
         resolvedParams.intent = null;
       }
     } else {
+      params.delete('intent');
       resolvedParams.intent = null;
     }
-    const hasWorkload = extraParams && typeof extraParams === 'object' && Object.hasOwn(extraParams, 'workload');
-    resolvedParams.workload = hasWorkload
-      ? extraParams.workload || null
-      : new URLSearchParams(window.location.search).get('workload') || null;
     setNavigationParams(resolvedParams);
 
-    const search = buildNavigationSearch(window.location.search, view, resolvedParams);
-    window.history.pushState({}, '', `${window.location.pathname}?${search}`);
+    window.history.pushState({}, '', `${window.location.pathname}?${params.toString()}`);
     
     // Reset scroll position on navigation
     window.scrollTo(0, 0);
@@ -205,8 +193,8 @@ function App() {
   return (
     <ErrorBoundary>
       <div className="min-h-screen bg-slate-950 w-full overflow-hidden font-sans relative flex flex-col">
-        <LeftNavigation currentView={currentView} onNavigate={handleNavigate} isMobileOpen={isMobileNavOpen} optimizationEnabled={optimizationEnabled} isExpanded={isSidebarExpanded} onExpandedChange={setIsSidebarExpanded} />
-        <main ref={mainRef} className={`relative flex h-screen min-w-0 flex-1 flex-col overflow-y-auto transition-[margin] duration-300 ${isSidebarExpanded ? 'md:ml-[22rem]' : 'md:ml-24'}`}>
+        <LeftNavigation currentView={currentView} onNavigate={handleNavigate} isMobileOpen={isMobileNavOpen} />
+        <main ref={mainRef} className="flex-1 overflow-y-auto flex flex-col relative w-full h-screen">
           {/* Top Spark Progress Bar */}
           {showOverlays && (
             <div className="fixed top-0 left-0 right-0 h-1 bg-slate-900 z-[9999] pointer-events-none">
@@ -217,7 +205,7 @@ function App() {
             </div>
           )}
 
-          <RouteBoundary view={currentView}>
+          <>
             {/* Global staged benchmarks banner removed in favor of localized Results Store dashboard alert banner */}
             {currentView === 'home' && <PrismHome onNavigate={handleNavigate} />}
             {currentView === 'inference-scheduling' && <Milestone1Dashboard onNavigateBack={() => handleNavigate('home')} onNavigate={handleNavigate} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} dashboardData={dashboardData} />}
@@ -251,14 +239,9 @@ function App() {
             {currentView === 'prefix-cache-offloading' && <PrefixCacheOffloadingDashboard onNavigateBack={() => handleNavigate('home')} onNavigate={handleNavigate} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} />}
             {currentView === 'pd-disaggregation' && <PdDisaggregationDashboard onNavigateBack={() => handleNavigate('home')} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} />}
             {currentView === 'regressions-analysis' && <RegressionsAnalysisDashboard onNavigateBack={() => handleNavigate('home')} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} />}
-            {currentView === 'optimization-evaluate' && <OptimizationRoute><EvaluateWorkspace onNavigate={handleNavigate} initialWorkloadId={navigationParams.workload} /></OptimizationRoute>}
-            {currentView === 'optimization-explore' && <OptimizationRoute><div className="p-8 text-center text-slate-400 mt-20">Optimization / Explore module is ready for implementation.</div></OptimizationRoute>}
-            {currentView === 'optimization-observe' && <OptimizationRoute><div className="p-8 text-center text-slate-400 mt-20">Optimization / Observe module is ready for implementation.</div></OptimizationRoute>}
-            {currentView === 'optimization-simulate' && <OptimizationRoute><div className="p-8 text-center text-slate-400 mt-20">Optimization / Simulate &amp; TCO module is ready for implementation.</div></OptimizationRoute>}
-            {currentView === 'optimization-cluster' && <OptimizationRoute><div className="p-8 text-center text-slate-400 mt-20">Optimization / Cluster overview is ready for implementation.</div></OptimizationRoute>}
-            {currentView === 'optimization-deploy' && <OptimizationRoute><div className="p-8 text-center text-slate-400 mt-20">Optimization / Plan &amp; Deploy module is ready for implementation.</div></OptimizationRoute>}
+            {currentView === 'simulation' && <SimulationDashboard onNavigateBack={() => handleNavigate('home')} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} />}
             {currentView === 'guided-analysis' && <div className="p-8 text-center text-slate-400 mt-20">Guided Analysis Coming Soon... <button onClick={() => handleNavigate('home')} className="underline ml-2 text-indigo-400">Back</button></div>}
-          </RouteBoundary>
+          </>
 
           {/* Bottom-Right Persistent Status Toast */}
           {showOverlays && (
@@ -309,4 +292,3 @@ function App() {
 }
 
 export default App;
-

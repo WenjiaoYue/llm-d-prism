@@ -31,22 +31,34 @@ Prism helps you choose, configure and optimize the right AI inference infrastruc
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for general development guidelines, coding standards, and how to submit changes.
 
+The Utility Suite also includes trace-driven **Simulation** for OpenAI-compatible
+endpoints. See the [Simulation Runner design and setup guide](docs/simulation-runner-design.md)
+for its API schemas, trace storage, and AIPerf/Trace-Replayer installation.
+
 ## Setup & Deployment
 
 ### Local Development
 
 1.  **Install Dependencies**:
+
     ```bash
     npm install
+    python3 -m venv .venv
+    source .venv/bin/activate
+    python3 -m pip install -e '.[dev]'
     ```
+
 2.  **Start Dev Environment**:
 
     ```bash
     npm run dev
     ```
 
-    - This starts BOTH the backend (port 3000) and frontend (port 5173) concurrently.
+    - This starts the Prism backend (port 3000), its internal Simulation service, and the frontend (port 5173) concurrently.
     - Dashboard: http://localhost:5173
+    - Backend API: http://localhost:3000
+    - Simulation API docs: http://localhost:3000/api/simulation/docs
+    - Keep `.venv` activated while running `npm run dev`.
     - _Note: Ensure you have Application Default Credentials (ADC) set up locally._
 
 3.  **Test Shared Configuration**:
@@ -69,6 +81,7 @@ The development environment can be managed using Docker Compose, which mounts th
 2. **Access the Dashboard**:
    - Dashboard: http://localhost:8081
    - Backend API: http://localhost:3000
+   - Simulation API docs: http://localhost:3000/api/simulation/docs
 
 3. **Logs**: To view server logs, use:
    ```bash

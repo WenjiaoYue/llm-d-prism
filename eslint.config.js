@@ -5,7 +5,7 @@ import reactRefresh from 'eslint-plugin-react-refresh'
 import tseslint from 'typescript-eslint'
 
 export default tseslint.config(
-  { ignores: ['dist'] },
+  { ignores: ['dist', '.venv/**'] },
   // Configuration for standard JavaScript/React files (ignores TS rules)
   {
     files: ['**/*.{js,jsx}'],

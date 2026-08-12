@@ -14,21 +14,27 @@ services:
       - GITHUB_CLIENT_ID=${GITHUB_CLIENT_ID}
       - GITHUB_CLIENT_SECRET=${GITHUB_CLIENT_SECRET}
       - PUBLIC_URL=http://localhost:8081
-      - LLM_D_BENCH_URL=http://control-plane:8000
-      - PRISM_RESULT_SERVICE_TOKEN=${PRISM_RESULT_SERVICE_TOKEN}
-      - VITE_OPTIMIZATION_NAV=${VITE_OPTIMIZATION_NAV:-false}
+      - SIMULATION_API_URL=http://simulation:8081
+      - SIMULATION_ALLOW_UNAUTHENTICATED=true
     ports:
       - "8081:5173"
       - "3000:3000"
-    command: sh -c "npm install && npm run dev"
-  control-plane:
-    image: python:3.12-slim
-    working_dir: /app
-    volumes:
-      - .:/app
+    command: sh -c "npm install && npm run dev:web"
+    depends_on:
+      - simulation
+
+  simulation:
+    build:
+      context: .
+      dockerfile: Dockerfile.simulation
     environment:
-      - LLM_D_BENCH_PRISM_URL=http://app:3000
-      - LLM_D_BENCH_PRISM_SERVICE_TOKEN=${PRISM_RESULT_SERVICE_TOKEN}
-    ports:
-      - "8000:8000"
-    command: sh -c "pip install --no-cache-dir fastapi uvicorn pydantic && PYTHONPATH=/app uvicorn llm_d_bench.api.main:app --host 0.0.0.0 --port 8000"
+      - SIMULATION_TASK_ROOT=/var/lib/llm-d-prism/tasks
+      - TRACE_REPLAY_DATA_DIR=/var/lib/llm-d-prism/traces
+      - SIMULATION_BACKEND_CACHE_DIR=/var/lib/llm-d-prism/backends
+    volumes:
+      - simulation-data:/var/lib/llm-d-prism
+    expose:
+      - "8081"
+
+volumes:
+  simulation-data:

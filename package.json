@@ -5,7 +5,9 @@
   "license": "Apache-2.0",
   "type": "module",
   "scripts": {
-    "dev": "concurrently \"tsx watch server/server.js\" \"vite --host\"",
+    "dev": "concurrently \"SIMULATION_ALLOW_UNAUTHENTICATED=true tsx watch server/server.js\" \"vite --host\" \"npm run simulation\"",
+    "dev:web": "concurrently \"SIMULATION_ALLOW_UNAUTHENTICATED=true tsx watch server/server.js\" \"vite --host\"",
+    "simulation": "python3 -m uvicorn llm_d_bench.api:app --host 127.0.0.1 --port 8081",
     "build": "vite build",
     "start": "tsx server/server.js",
     "type-check": "tsc --noEmit",

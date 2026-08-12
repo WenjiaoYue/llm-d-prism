@@ -18,12 +18,7 @@ import {
     Library,
     Blocks,
     Server,
-    Search,
-    Eye,
-    ActivitySquare,
-    FlaskConical,
-    Network,
-    ClipboardCheck
+    FlaskConical
 } from 'lucide-react';
 import { cn } from '../utils/cn';
 
@@ -44,18 +39,6 @@ const MENU_GROUPS = [
         ]
     },
     {
-        title: "Optimization",
-        optimization: true,
-        items: [
-            { id: 'optimization-cluster', label: 'Cluster overview', icon: Network, view: 'optimization-cluster' },
-            { id: 'optimization-observe', label: 'Observe', icon: Eye, view: 'optimization-observe' },
-            { id: 'optimization-evaluate', label: 'Evaluate', icon: Search, view: 'optimization-evaluate' },
-            { id: 'optimization-explore', label: 'Explore', icon: Compass, view: 'optimization-explore' },
-            { id: 'optimization-deploy', label: 'Plan & Deploy', icon: ClipboardCheck, view: 'optimization-deploy' },
-            { id: 'optimization-simulate', label: 'Simulate & TCO', icon: FlaskConical, view: 'optimization-simulate' }
-        ]
-    },
-    {
         title: "Utility suite",
         items: [
             { id: 'results-store', label: 'Results store', icon: Server, view: 'results-store' },
@@ -63,7 +46,8 @@ const MENU_GROUPS = [
             { id: 'regressions-analysis', label: 'Regressions & analysis', icon: Activity, view: 'regressions-analysis' },
             { id: 'benchmark-browser', label: 'Benchmark browser', icon: BarChart2, view: 'benchmark-browser' },
             { id: 'schema-browser', label: 'Schema explorer', icon: FileCode, view: 'schema-explorer', disabled: false },
-            { id: 'value-analysis', label: 'Value analysis', icon: TrendingUp, view: 'value-analysis', disabled: true }
+            { id: 'value-analysis', label: 'Value analysis', icon: TrendingUp, view: 'value-analysis', disabled: true },
+            { id: 'simulation', label: 'Simulation', icon: FlaskConical, view: 'simulation' }
         ]
     }
 ];
@@ -114,43 +98,22 @@ const ITEM_THEMES = {
         activeIcon: 'bg-gradient-to-br from-emerald-500 to-teal-500 text-white shadow-[0_0_15px_rgba(16,185,129,0.35)]',
         indicator: 'bg-gradient-to-b from-emerald-400 to-teal-500 shadow-[0_0_8px_rgba(16,185,129,0.6)]'
     },
-    'optimization-evaluate': {
-        activeBg: 'bg-gradient-to-r from-sky-950/20 via-blue-950/10 to-slate-950/20 border-sky-500/20 text-sky-300',
-        activeIcon: 'bg-gradient-to-br from-sky-500 to-blue-500 text-white shadow-[0_0_15px_rgba(14,165,233,0.35)]',
-        indicator: 'bg-gradient-to-b from-sky-400 to-blue-500 shadow-[0_0_8px_rgba(14,165,233,0.6)]'
-    },
-    'optimization-explore': {
-        activeBg: 'bg-gradient-to-r from-indigo-950/20 via-blue-950/10 to-slate-950/20 border-indigo-500/20 text-indigo-300',
-        activeIcon: 'bg-gradient-to-br from-indigo-500 to-blue-500 text-white shadow-[0_0_15px_rgba(99,102,241,0.35)]',
-        indicator: 'bg-gradient-to-b from-indigo-400 to-blue-500 shadow-[0_0_8px_rgba(99,102,241,0.6)]'
-    },
-    'optimization-observation': {
-        activeBg: 'bg-gradient-to-r from-teal-950/20 via-cyan-950/10 to-slate-950/20 border-teal-500/20 text-teal-300',
-        activeIcon: 'bg-gradient-to-br from-teal-500 to-cyan-500 text-white shadow-[0_0_15px_rgba(20,184,166,0.35)]',
-        indicator: 'bg-gradient-to-b from-teal-400 to-cyan-500 shadow-[0_0_8px_rgba(20,184,166,0.6)]'
-    },
-    'optimization-simulation': {
-        activeBg: 'bg-gradient-to-r from-fuchsia-950/20 via-pink-950/10 to-slate-950/20 border-fuchsia-500/20 text-fuchsia-300',
-        activeIcon: 'bg-gradient-to-br from-fuchsia-500 to-pink-500 text-white shadow-[0_0_15px_rgba(217,70,239,0.35)]',
-        indicator: 'bg-gradient-to-b from-fuchsia-400 to-pink-500 shadow-[0_0_8px_rgba(217,70,239,0.6)]'
-    },
-    'optimization-cluster': {
-        activeBg: 'bg-gradient-to-r from-lime-950/20 via-green-950/10 to-slate-950/20 border-lime-500/20 text-lime-300',
-        activeIcon: 'bg-gradient-to-br from-lime-500 to-green-500 text-white shadow-[0_0_15px_rgba(132,204,22,0.35)]',
-        indicator: 'bg-gradient-to-b from-lime-400 to-green-500 shadow-[0_0_8px_rgba(132,204,22,0.6)]'
+    'simulation': {
+        activeBg: 'bg-gradient-to-r from-violet-950/20 via-fuchsia-950/10 to-slate-950/20 border-violet-500/20 text-violet-300',
+        activeIcon: 'bg-gradient-to-br from-violet-500 to-fuchsia-500 text-white shadow-[0_0_15px_rgba(139,92,246,0.35)]',
+        indicator: 'bg-gradient-to-b from-violet-400 to-fuchsia-500 shadow-[0_0_8px_rgba(139,92,246,0.6)]'
     }
 };
 
-export default function LeftNavigation({ currentView, onNavigate, isMobileOpen, optimizationEnabled = false, isExpanded, onExpandedChange }) {
-    const [savedExpansion, setSavedExpansion] = useState(() => {
+export default function LeftNavigation({ currentView, onNavigate, isMobileOpen }) {
+    const [isExpanded, setIsExpanded] = useState(() => {
         const saved = localStorage.getItem('prism_sidebar_expanded');
         return saved !== null ? saved === 'true' : false;
     });
-    const expanded = isExpanded ?? savedExpansion;
 
     useEffect(() => {
-        localStorage.setItem('prism_sidebar_expanded', expanded);
-    }, [expanded]);
+        localStorage.setItem('prism_sidebar_expanded', isExpanded);
+    }, [isExpanded]);
 
     const handleItemClick = (view, disabled) => {
         if (!disabled) {
@@ -158,7 +121,7 @@ export default function LeftNavigation({ currentView, onNavigate, isMobileOpen, 
         }
     };
 
-    const visibleGroups = MENU_GROUPS.filter(group => !group.optimization || optimizationEnabled).map(group => ({
+    const visibleGroups = MENU_GROUPS.map(group => ({
         ...group,
         items: group.items.filter(item => !item.disabled)
     })).filter(group => group.items.length > 0);
@@ -168,7 +131,7 @@ export default function LeftNavigation({ currentView, onNavigate, isMobileOpen, 
             'fixed top-20 left-4 h-[calc(100vh-6rem)]',
             isMobileOpen ? 'flex' : 'hidden md:flex',
             'flex-col border border-slate-900/65 bg-slate-950/50 backdrop-blur-xl rounded-3xl transition-all duration-300 z-50 shadow-[0_20px_50px_rgba(0,0,0,0.5)]',
-            expanded ? 'w-80' : 'w-20'
+            isExpanded ? 'w-80' : 'w-20'
         )}>
 
 
@@ -180,7 +143,7 @@ export default function LeftNavigation({ currentView, onNavigate, isMobileOpen, 
                         {/* Group Header with Stable Vertical Footprint */}
                         {group.title && (
                             <span className="relative text-[10px] text-slate-500 uppercase tracking-widest px-3 mb-2.5 font-bold h-4 flex items-center">
-                                {expanded ? group.title : (gIdx > 0 ? <div className="absolute left-[10px] w-[36px] h-[1px] bg-slate-800/80 shrink-0" /> : null)}
+                                {isExpanded ? group.title : (gIdx > 0 ? <div className="absolute left-[10px] w-[36px] h-[1px] bg-slate-800/80 shrink-0" /> : null)}
                             </span>
                         )}
 
@@ -196,7 +159,7 @@ export default function LeftNavigation({ currentView, onNavigate, isMobileOpen, 
                                     <button
                                         onClick={() => handleItemClick(item.view, item.disabled)}
                                         aria-disabled={item.disabled}
-                                        title={!expanded ? item.label : undefined}
+                                        title={!isExpanded ? item.label : undefined}
                                         className={cn(
                                             'group relative flex items-center gap-4 px-3 py-2.5 rounded-2xl transition-all duration-300 w-full text-left font-normal border',
                                             isActive
@@ -218,7 +181,7 @@ export default function LeftNavigation({ currentView, onNavigate, isMobileOpen, 
                                             <Icon className="w-5 h-5 shrink-0" />
                                         </div>
 
-                                        {expanded && (
+                                        {isExpanded && (
                                             <div className="flex flex-1 items-center justify-between truncate">
                                                 <span className={cn('text-sm tracking-wide truncate', isActive ? 'text-white font-medium' : 'font-normal')}>
                                                     {item.label}
@@ -233,7 +196,7 @@ export default function LeftNavigation({ currentView, onNavigate, isMobileOpen, 
                                         )}
 
                                         {/* Tooltip when Collapsed */}
-                                        {!expanded && (
+                                        {!isExpanded && (
                                             <div className="absolute left-16 top-1/2 -translate-y-1/2 px-3 py-1.5 bg-slate-900 border border-slate-800/60 text-white text-xs font-medium rounded-lg invisible group-hover:visible shadow-xl z-[99999] whitespace-nowrap flex items-center gap-2">
                                                 {item.label}
                                                 {item.disabled && <span className="text-[10px] text-slate-500 font-mono">(Coming soon)</span>}
@@ -250,15 +213,11 @@ export default function LeftNavigation({ currentView, onNavigate, isMobileOpen, 
             {/* Fixed Bottom-Left Toggle */}
             <div className="mt-auto border-t border-slate-900/65 px-4 py-4 flex items-center justify-start bg-slate-950/20 shrink-0 rounded-b-3xl">
                 <button
-                    onClick={() => {
-                        const nextExpanded = !expanded;
-                        setSavedExpansion(nextExpanded);
-                        onExpandedChange?.(nextExpanded);
-                    }}
+                    onClick={() => setIsExpanded(!isExpanded)}
                     className="h-8 w-8 rounded-xl font-mono text-slate-500 hover:text-white hover:bg-slate-900/50 transition-all flex items-center justify-center cursor-pointer text-xs font-bold border border-slate-900/60 hover:border-slate-800/65"
-                    title={expanded ? "Collapse Sidebar" : "Expand Sidebar"}
+                    title={isExpanded ? "Collapse Sidebar" : "Expand Sidebar"}
                 >
-                    {expanded ? "<|" : "|>"}
+                    {isExpanded ? "<|" : "|>"}
                 </button>
             </div>
         </aside>
