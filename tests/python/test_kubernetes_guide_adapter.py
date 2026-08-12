@@ -1,8 +1,8 @@
 import asyncio
 from pathlib import Path
 
-from llm_d_bench.services.guide_adapter import GuideDefinition
-from llm_d_bench.services.kubernetes_guide_adapter import KubernetesExecutionPolicy, KubernetesGuideAdapter
+from llm_d_bench.deploy.providers.guide_adapter import GuideDefinition
+from llm_d_bench.deploy.providers.kubernetes import KubernetesExecutionPolicy, KubernetesGuideAdapter
 
 
 def _adapter(tmp_path: Path, calls: list[list[str]]) -> KubernetesGuideAdapter:

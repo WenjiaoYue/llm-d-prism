@@ -10,8 +10,8 @@ from llm_d_bench.deploy import (
     DeploymentStatus,
 )
 from llm_d_bench.deploy.service import DeploymentCreationCancelled, GuideAdapterDeploymentService
-from llm_d_bench.services.guide_adapter import GuideDefinition, GuideDeploymentArtifact, ValidationResult
-from llm_d_bench.services.guide_catalog import GuideCatalog
+from llm_d_bench.deploy.providers.guide_adapter import GuideDefinition, GuideDeploymentArtifact, ValidationResult
+from llm_d_bench.deploy.providers.guide_catalog import GuideCatalog
 
 
 class FakeGuideAdapter:

@@ -31,4 +31,4 @@ services:
       - LLM_D_BENCH_PRISM_SERVICE_TOKEN=${PRISM_RESULT_SERVICE_TOKEN}
     ports:
       - "8000:8000"
-    command: sh -c "pip install --no-cache-dir fastapi uvicorn pydantic && PYTHONPATH=/app/src uvicorn llm_d_bench.api.main:app --host 0.0.0.0 --port 8000"
+    command: sh -c "pip install --no-cache-dir fastapi uvicorn pydantic && PYTHONPATH=/app uvicorn llm_d_bench.api.main:app --host 0.0.0.0 --port 8000"

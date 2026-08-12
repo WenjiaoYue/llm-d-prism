@@ -1,0 +1,560 @@
+"""Explicit environment composition for the Deploy runtime."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+
+from llm_d_bench.common.hashing import stable_hash
+from llm_d_bench.deploy.service import GuideAdapterDeploymentService
+from llm_d_bench.deploy.providers.guide_adapter import GuideDefinition
+from llm_d_bench.deploy.providers.guide_catalog import GuideCatalog
+from llm_d_bench.deploy.providers.kubernetes import KubernetesExecutionPolicy, KubernetesGuideAdapter
+from llm_d_bench.deploy.providers.optimized_baseline import (
+    OptimizedBaselineGuideAdapter,
+    OptimizedBaselineGuidePolicy,
+)
+class RuntimeConfigurationError(ValueError):
+    """Raised when an explicitly enabled runtime has invalid configuration."""
+
+
+@dataclass(frozen=True)
+class RegisteredGuideRuntime:
+    """Immutable deployment metadata for one server-approved Guide."""
+
+    guide_id: str
+    source_ref: str
+    content_hash: str
+    maturity: str
+    manifest_path: Path
+    variant: str | None = None
+    readiness_deployment_name: str | None = None
+    endpoint_service_name: str | None = None
+    endpoint_service_port: int | None = None
+    adapter_type: str = "kubernetes"
+    guide_root: Path | None = None
+    router_values_path: Path | None = None
+    direct_service_path: Path | None = None
+    router_chart: str | None = None
+    router_chart_version: str | None = None
+    router_release_name: str | None = None
+    proxy_environment: dict[str, str] | None = None
+
+
+@dataclass(frozen=True)
+class CommandEvidence:
+    """Non-secret command outcome retained as an execution evidence reference."""
+
+    operation: str
+    namespace: str
+    status: int
+    timed_out: bool
+    output_checksum: str
+
+
+@dataclass(frozen=True)
+class RuntimeEnvironment:
+    manifest_root: Path
+    kubectl_path: Path
+    helm_path: Path | None
+    namespace_prefix: str
+    retain_namespace_on_failure: bool
+    readiness_timeout_seconds: int
+    command_timeout_seconds: int
+    model_environment: dict[str, str]
+
+    @classmethod
+    def from_environment(cls, environ: Mapping[str, str] | None = None) -> RuntimeEnvironment | None:
+        values = os.environ if environ is None else environ
+        if values.get("LLM_D_BENCH_DEPLOY_RUNTIME_ENABLED", "true").lower() in {"0", "false", "no"}:
+            return None
+
+        required = (
+            "LLM_D_BENCH_GUIDE_MANIFEST_ROOT",
+            "LLM_D_BENCH_KUBECTL_PATH",
+            "LLM_D_BENCH_NAMESPACE_PREFIX",
+        )
+        missing = [name for name in required if not values.get(name)]
+        if missing:
+            raise RuntimeConfigurationError(f"missing runtime configuration: {', '.join(missing)}")
+
+        manifest_root = Path(values["LLM_D_BENCH_GUIDE_MANIFEST_ROOT"]).resolve()
+        kubectl_path = Path(values["LLM_D_BENCH_KUBECTL_PATH"]).resolve()
+        if not kubectl_path.is_absolute() or not kubectl_path.is_file() or not os.access(kubectl_path, os.X_OK):
+            raise RuntimeConfigurationError("LLM_D_BENCH_KUBECTL_PATH must be an executable absolute path")
+        helm_path = _optional_executable_file(values, "LLM_D_BENCH_HELM_PATH")
+
+        namespace_prefix = values["LLM_D_BENCH_NAMESPACE_PREFIX"]
+        if not namespace_prefix.endswith("-") or not namespace_prefix.replace("-", "").isalnum():
+            raise RuntimeConfigurationError(
+                "LLM_D_BENCH_NAMESPACE_PREFIX must be a lowercase alphanumeric prefix ending in '-'"
+            )
+
+        return cls(
+            manifest_root=manifest_root,
+            kubectl_path=kubectl_path,
+            helm_path=helm_path,
+            namespace_prefix=namespace_prefix,
+            retain_namespace_on_failure=_enabled(values, "LLM_D_BENCH_RETAIN_NAMESPACE_ON_FAILURE"),
+            readiness_timeout_seconds=_positive_integer(values, "LLM_D_BENCH_READINESS_TIMEOUT_SECONDS", 300),
+            command_timeout_seconds=_positive_integer(values, "LLM_D_BENCH_KUBECTL_TIMEOUT_SECONDS", 120),
+            model_environment=_model_environment(values),
+        )
+
+
+class RestrictedKubectlRunner:
+    """Run only the command shapes required by the registered Kubernetes adapter."""
+
+    def __init__(self, kubectl_path: Path, namespace_prefix: str, timeout_seconds: int = 120) -> None:
+        self._kubectl_path = kubectl_path
+        self._namespace_prefix = namespace_prefix
+        self._timeout_seconds = timeout_seconds
+        self._evidence: list[CommandEvidence] = []
+
+    async def __call__(self, command: list[str]) -> tuple[int, str, str]:
+        self._validate(command)
+        process = await asyncio.create_subprocess_exec(
+            str(self._kubectl_path),
+            *command[1:],
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=self._timeout_seconds)
+        except TimeoutError:
+            process.kill()
+            await process.communicate()
+            self._record_evidence(command, 124, "kubectl command timed out", timed_out=True)
+            return 124, "", "kubectl command timed out"
+        safe_stdout = _redact_output(stdout)
+        safe_stderr = _redact_output(stderr)
+        self._record_evidence(command, process.returncode, f"{safe_stdout}\n{safe_stderr}")
+        return process.returncode, safe_stdout, safe_stderr
+
+    def take_evidence_refs(self) -> list[str]:
+        """Return and clear structured evidence refs without exposing command output."""
+        refs = [f"command-evidence://{stable_hash(evidence.__dict__)}" for evidence in self._evidence]
+        self._evidence.clear()
+        return refs
+
+    def _validate(self, command: list[str]) -> None:
+        has_kubeconfig = any("=" in item and item.startswith("--kubeconfig") for item in command)
+        if not command or command[0] != "kubectl" or has_kubeconfig:
+            raise RuntimeConfigurationError("unsupported Kubernetes command")
+        namespace_operation = tuple(command[:3])
+        is_namespace_command = namespace_operation in {
+            ("kubectl", "create", "namespace"),
+            ("kubectl", "delete", "namespace"),
+        } and len(command) == 4
+        is_async_namespace_delete = namespace_operation == ("kubectl", "delete", "namespace") and command[4:] == [
+            "--wait=false"
+        ]
+        is_namespace_command = is_namespace_command or is_async_namespace_delete
+        namespace = command[3] if is_namespace_command else _argument_after(command, "--namespace")
+        if namespace is None or not namespace.startswith(self._namespace_prefix) or namespace == self._namespace_prefix:
+            raise RuntimeConfigurationError("Kubernetes command namespace is outside the configured allowlist")
+        diagnostics_commands = {
+            ("kubectl", "get", "pods", "--namespace", namespace, "-o", "wide"),
+            ("kubectl", "get", "events", "--namespace", namespace, "--sort-by=.lastTimestamp"),
+            (
+                "kubectl", "logs", "--namespace", namespace, "-l", "llm-d.ai/role=decode",
+                "-c", "modelserver", "--tail=120",
+            ),
+        }
+        if tuple(command) in diagnostics_commands:
+            return
+        allowed = {
+            ("apply", "--namespace"),
+            ("get", "service"),
+            ("rollout", "status"),
+            ("rollout", "undo"),
+            ("set", "env"),
+            ("create", "namespace"),
+            ("delete", "namespace"),
+        }
+        if tuple(command[1:3]) not in allowed:
+            raise RuntimeConfigurationError("Kubernetes command operation is outside the configured allowlist")
+
+    def _record_evidence(self, command: list[str], status: int, output: str, *, timed_out: bool = False) -> None:
+        is_namespace_command = tuple(command[:3]) in {
+            ("kubectl", "create", "namespace"),
+            ("kubectl", "delete", "namespace"),
+        }
+        namespace = command[3] if is_namespace_command else _argument_after(command, "--namespace")
+        self._evidence.append(
+            CommandEvidence(
+                operation=" ".join(command[1:3]),
+                namespace=namespace or "",
+                status=status,
+                timed_out=timed_out,
+                output_checksum=stable_hash({"output": output}),
+            )
+        )
+
+
+class RegisteredGuideCommandRunner:
+    """Execute only the registered optimized-baseline Helm/Kustomize command plan."""
+
+    def __init__(
+        self,
+        kubectl_path: Path,
+        helm_path: Path,
+        namespace_prefix: str,
+        guide: RegisteredGuideRuntime,
+        timeout_seconds: int,
+        rendered_overlay_root: Path,
+    ) -> None:
+        self._kubectl = RestrictedKubectlRunner(kubectl_path, namespace_prefix, timeout_seconds)
+        self._helm_path = helm_path
+        self._namespace_prefix = namespace_prefix
+        self._guide = guide
+        self._timeout_seconds = timeout_seconds
+        self._rendered_overlay_root = rendered_overlay_root.resolve()
+        self._evidence: list[CommandEvidence] = []
+
+    async def __call__(self, command: list[str]) -> tuple[int, str, str]:
+        if command and command[0] == "kubectl":
+            self._validate_kustomize(command)
+            result = await self._kubectl(command)
+            self._evidence.extend(self._take_kubectl_evidence())
+            return result
+        self._validate_helm(command)
+        process = await asyncio.create_subprocess_exec(
+            str(self._helm_path),
+            *command[1:],
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=self._timeout_seconds)
+        except TimeoutError:
+            process.kill()
+            await process.communicate()
+            self._record(command, 124, "helm command timed out", timed_out=True)
+            return 124, "", "helm command timed out"
+        safe_stdout, safe_stderr = _redact_output(stdout), _redact_output(stderr)
+        self._record(command, process.returncode, f"{safe_stdout}\n{safe_stderr}")
+        return process.returncode, safe_stdout, safe_stderr
+
+    def take_evidence_refs(self) -> list[str]:
+        refs = [f"command-evidence://{stable_hash(item.__dict__)}" for item in self._evidence]
+        self._evidence.clear()
+        return refs
+
+    async def create_model_secret(self, namespace: str, token_file: Path) -> None:
+        expected_token_file = Path.home() / ".cache" / "huggingface" / "token"
+        is_allowed = (
+            token_file == expected_token_file
+            and token_file.is_file()
+            and namespace.startswith(self._namespace_prefix)
+        )
+        if not is_allowed:
+            raise RuntimeConfigurationError("model secret provisioning is outside the registered Guide plan")
+        create = await asyncio.create_subprocess_exec(
+            str(self._kubectl._kubectl_path),
+            "create",
+            "secret",
+            "generic",
+            "llm-d-hf-token",
+            "--namespace",
+            namespace,
+            f"--from-file=HF_TOKEN={token_file}",
+            "--dry-run=client",
+            "--output=yaml",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        secret_yaml, stderr = await create.communicate()
+        if create.returncode != 0:
+            self._record(["kubectl", "create", "secret"], create.returncode, _redact_output(stderr))
+            raise RuntimeError("host Hugging Face token could not be converted to a Kubernetes Secret")
+        apply = await asyncio.create_subprocess_exec(
+            str(self._kubectl._kubectl_path),
+            "apply",
+            "--namespace",
+            namespace,
+            "--filename=-",
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await apply.communicate(secret_yaml)
+        self._record(
+            ["kubectl", "apply", "secret"],
+            apply.returncode,
+            f"{_redact_output(stdout)}\n{_redact_output(stderr)}",
+        )
+        if apply.returncode != 0:
+            raise RuntimeError("host Hugging Face token could not be applied as a Kubernetes Secret")
+
+    async def endpoint_smoke_test(self, namespace: str, endpoint_url: str) -> str | None:
+        expected_endpoint = f"http://{self._guide.endpoint_service_name}.{namespace}.svc:{self._guide.endpoint_service_port}"
+        if endpoint_url != expected_endpoint:
+            raise RuntimeConfigurationError("endpoint smoke test is outside the registered Guide plan")
+        command = [
+            "kubectl",
+            "exec",
+            f"deployment/{self._guide.readiness_deployment_name}",
+            "--namespace",
+            namespace,
+            "--container",
+            "modelserver",
+            "--",
+            "python",
+            "-c",
+            (
+                "from urllib.request import urlopen; "
+                f"response = urlopen({endpoint_url!r} + '/v1/models', timeout=15); "
+                "assert response.status == 200"
+            ),
+        ]
+        process = await asyncio.create_subprocess_exec(
+            str(self._kubectl._kubectl_path),
+            *command[1:],
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=self._timeout_seconds)
+        except TimeoutError:
+            process.kill()
+            await process.communicate()
+            self._record(["kubectl", "exec", "endpoint-smoke"], 124, "endpoint smoke test timed out", timed_out=True)
+            return "endpoint smoke test timed out"
+        output = f"{_redact_output(stdout)}\n{_redact_output(stderr)}"
+        self._record(["kubectl", "exec", "endpoint-smoke"], process.returncode, output)
+        return None if process.returncode == 0 else "endpoint smoke test failed"
+
+    def _validate_kustomize(self, command: list[str]) -> None:
+        namespace = command[3] if tuple(command[:3]) in {
+            ("kubectl", "create", "namespace"),
+            ("kubectl", "delete", "namespace"),
+        } else _argument_after(command, "--namespace")
+        if namespace is None or not namespace.startswith(self._namespace_prefix):
+            raise RuntimeConfigurationError("Kubernetes command namespace is outside the configured allowlist")
+        rollout = (
+            "kubectl",
+            "rollout",
+            "status",
+            f"deployment/{self._guide.readiness_deployment_name}",
+            "--namespace",
+            namespace,
+        )
+        rendered_overlay = _argument_after(command, "--kustomize")
+        allowed = {
+            ("kubectl", "apply", "--namespace", namespace, "--filename", str(self._guide.direct_service_path)),
+            rollout,
+            ("kubectl", "create", "namespace", namespace),
+            ("kubectl", "delete", "namespace", namespace, "--wait=false"),
+            ("kubectl", "get", "pods", "--namespace", namespace, "-o", "wide"),
+            ("kubectl", "get", "events", "--namespace", namespace, "--sort-by=.lastTimestamp"),
+            (
+                "kubectl", "logs", "--namespace", namespace, "-l", "llm-d.ai/role=decode",
+                "-c", "modelserver", "--tail=120",
+            ),
+            (
+                "kubectl",
+                "exec",
+                f"deployment/{self._guide.readiness_deployment_name}",
+                "--namespace",
+                namespace,
+                "--container",
+                "modelserver",
+            ),
+        }
+        if rendered_overlay is not None:
+            path = Path(rendered_overlay).resolve()
+            if path.is_dir() and path.is_relative_to(self._rendered_overlay_root):
+                allowed.add(("kubectl", "apply", "--namespace", namespace, "--kustomize", str(path)))
+        prefix = tuple(command[: len(command) - 1]) if command[-1].startswith("--timeout=") else tuple(command)
+        is_endpoint_smoke = tuple(command[:7]) == (
+            "kubectl",
+            "exec",
+            f"deployment/{self._guide.readiness_deployment_name}",
+            "--namespace",
+            namespace,
+            "--container",
+            "modelserver",
+        ) and command[7:9] == ["--", "python"]
+        if prefix not in allowed and not is_endpoint_smoke:
+            raise RuntimeConfigurationError("Kubernetes command operation is outside the registered Guide plan")
+
+    def _validate_helm(self, command: list[str]) -> None:
+        namespace = _argument_after(command, "--namespace")
+        if namespace is None or not namespace.startswith(self._namespace_prefix):
+            raise RuntimeConfigurationError("Helm command namespace is outside the configured allowlist")
+        install = [
+            "helm", "upgrade", "--install", self._guide.router_release_name or "", self._guide.router_chart or "",
+            "--namespace", namespace, "--version", self._guide.router_chart_version or "", "--values",
+            str(self._guide.router_values_path),
+        ]
+        uninstall = ["helm", "uninstall", self._guide.router_release_name or "", "--namespace", namespace]
+        if command != install and command != uninstall:
+            raise RuntimeConfigurationError("Helm command operation is outside the registered Guide plan")
+
+    def _take_kubectl_evidence(self) -> list[CommandEvidence]:
+        refs = self._kubectl.take_evidence_refs()
+        return [CommandEvidence("kubectl", "", 0, False, stable_hash({"ref": ref})) for ref in refs]
+
+    def _record(self, command: list[str], status: int, output: str, *, timed_out: bool = False) -> None:
+        namespace = _argument_after(command, "--namespace") or ""
+        self._evidence.append(
+            CommandEvidence(
+                " ".join(command[1:3]), namespace, status, timed_out, stable_hash({"output": output})
+            )
+        )
+
+
+def build_deployment_service_from_environment(
+    environ: Mapping[str, str] | None = None,
+) -> tuple[GuideAdapterDeploymentService, GuideCatalog] | None:
+    """Build the Configuration-driven Deploy runtime from approved environment ports."""
+    settings = RuntimeEnvironment.from_environment(environ)
+    if settings is None:
+        return None
+
+    catalog = GuideCatalog([_build_optimized_baseline_provider(settings)])
+    return GuideAdapterDeploymentService(catalog, build_namespace_factory(settings.namespace_prefix)), catalog
+
+
+def _build_optimized_baseline_provider(settings: RuntimeEnvironment) -> OptimizedBaselineGuideAdapter:
+    if settings.helm_path is None:
+        raise RuntimeConfigurationError("LLM_D_BENCH_HELM_PATH is required for the optimized-baseline provider")
+    guide_root = settings.manifest_root / "llm-d"
+    if not guide_root.is_dir():
+        guide_root = settings.manifest_root
+    overlay_path = guide_root / "guides" / "optimized-baseline" / "modelserver" / "xpu" / "vllm"
+    router_values_path = guide_root / "guides" / "optimized-baseline" / "router" / "optimized-baseline.values.yaml"
+    direct_service_path = Path(__file__).resolve().parent / "artifacts" / "optimized-baseline-direct-service.yaml"
+    required_paths = (overlay_path, router_values_path, direct_service_path)
+    if not overlay_path.is_dir() or not all(path.is_file() for path in required_paths[1:]):
+        raise RuntimeConfigurationError("optimized-baseline provider artifacts are missing from the configured source tree")
+    definition = GuideDefinition(
+        guide_id="optimized-baseline",
+        source_ref="local-optimized-baseline",
+        content_hash=stable_hash(_tree_checksum(overlay_path)),
+        maturity="supported-core",
+        capabilities={"variant": "xpu-direct-model", "endpoint_service_name": "direct-model", "endpoint_service_port": 8000},
+    )
+    rendered_overlay_root = guide_root / "guides" / ".llm-d-bench-rendered-overlays"
+    guide = RegisteredGuideRuntime(
+        guide_id=definition.guide_id,
+        source_ref=definition.source_ref,
+        content_hash=definition.content_hash,
+        maturity=definition.maturity,
+        manifest_path=overlay_path,
+        adapter_type="optimized-baseline-xpu",
+        guide_root=guide_root,
+        router_values_path=router_values_path,
+        direct_service_path=direct_service_path,
+        router_chart="oci://ghcr.io/llm-d/charts/llm-d-router-standalone",
+        router_chart_version="v0.9.0",
+        router_release_name="optimized-baseline-router",
+        readiness_deployment_name="optimized-baseline-xpu-vllm-decode",
+        endpoint_service_name="direct-model",
+        endpoint_service_port=8000,
+        proxy_environment=settings.model_environment,
+    )
+    command_runner = RegisteredGuideCommandRunner(
+        settings.kubectl_path,
+        settings.helm_path,
+        settings.namespace_prefix,
+        guide,
+        max(settings.command_timeout_seconds, settings.readiness_timeout_seconds),
+        rendered_overlay_root,
+    )
+    return OptimizedBaselineGuideAdapter(
+        definition,
+        command_runner,
+        policy=OptimizedBaselineGuidePolicy(
+            namespace_prefix=settings.namespace_prefix,
+            guide_root=guide_root,
+            overlay_path=overlay_path,
+            router_values_path=router_values_path,
+            direct_service_path=direct_service_path,
+            router_chart=guide.router_chart or "",
+            router_chart_version=guide.router_chart_version or "",
+            router_release_name=guide.router_release_name or "",
+            model_deployment_name=guide.readiness_deployment_name or "",
+            direct_service_name=guide.endpoint_service_name or "",
+            model_token_file=Path.home() / ".cache" / "huggingface" / "token",
+            rendered_overlay_root=rendered_overlay_root,
+            proxy_environment=guide.proxy_environment or {},
+            retain_namespace_on_failure=settings.retain_namespace_on_failure,
+            readiness_timeout_seconds=settings.readiness_timeout_seconds,
+        ),
+    )
+
+
+def build_namespace_factory(namespace_prefix: str):
+    """Build DNS-safe namespaces unique to one Guide deployment request."""
+    def namespace_factory(request) -> str:
+        guide_id = str(request.provenance["guide_id"])
+        timestamp = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S%f")
+        available_guide_length = 63 - len(namespace_prefix) - len(timestamp) - 1
+        normalized_guide_id = re.sub(r"[^a-z0-9-]+", "-", guide_id.lower()).strip("-")
+        if not normalized_guide_id or available_guide_length < 1:
+            raise RuntimeConfigurationError("namespace prefix leaves no space for a registered Guide identifier")
+        return f"{namespace_prefix}{normalized_guide_id[:available_guide_length].rstrip('-')}-{timestamp}"
+
+    return namespace_factory
+
+
+def _positive_integer(values: Mapping[str, str], name: str, default: int) -> int:
+    value = values.get(name, str(default))
+    try:
+        parsed = int(value)
+    except ValueError as error:
+        raise RuntimeConfigurationError(f"{name} must be a positive integer") from error
+    if parsed <= 0:
+        raise RuntimeConfigurationError(f"{name} must be a positive integer")
+    return parsed
+
+
+def _model_environment(values: Mapping[str, str]) -> dict[str, str]:
+    """Return the small, explicit environment allowlist for deployed model pods."""
+    return {
+        name: value
+        for name in ("HTTP_PROXY", "HTTPS_PROXY", "HF_ENDPOINT")
+        if (value := values.get(name, "").strip())
+    }
+
+
+def _enabled(values: Mapping[str, str], name: str) -> bool:
+    return values.get(name, "").lower() in {"1", "true", "yes"}
+
+
+def _optional_executable_file(values: Mapping[str, str], name: str) -> Path | None:
+    value = values.get(name)
+    if not value:
+        return None
+    path = Path(value).resolve()
+    if not path.is_absolute() or not path.is_file() or not os.access(path, os.X_OK):
+        raise RuntimeConfigurationError(f"{name} must be an executable absolute path")
+    return path
+
+
+def _argument_after(command: list[str], argument: str) -> str | None:
+    try:
+        return command[command.index(argument) + 1]
+    except (ValueError, IndexError):
+        return None
+
+
+def _redact_output(value: bytes) -> str:
+    text = value.decode(errors="replace")
+    text = re.sub(r"(?i)bearer\s+\S+", "Bearer [REDACTED]", text)
+    return re.sub(r"(?i)(token|password|secret|authorization)\s*[:=]\s*\S+", r"\1=[REDACTED]", text)
+
+
+def _tree_checksum(path: Path) -> dict[str, str]:
+    return {
+        str(item.relative_to(path)): stable_hash({"content": item.read_text(encoding="utf-8")})
+        for item in sorted(path.rglob("*"))
+        if item.is_file()
+    }

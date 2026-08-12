@@ -1,0 +1,1 @@
+"""Cluster module boundary; ClusterSnapshot contracts will be defined here."""

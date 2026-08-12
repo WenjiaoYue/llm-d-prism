@@ -1,6 +1,10 @@
 # Phase 2 Implementation Todo
 
-Status: active implementation checklist
+Status: superseded historical checklist
+
+> 已废止：该清单描述已移除的 Prism-native Evaluate 集成。当前实现只保留
+> Configuration -> DeploymentCase -> Guide provider -> READY endpoint 的 Deploy
+> 控制面；现行设计见 `configuration-deploy-integration-plan.md`。
 
 This document records the current implementation state and the remaining work
 for Prism-native Evaluate integration. It is scoped to `sandbox-llm-d-prism`.
@@ -54,10 +58,10 @@ explicitly stated.
 | --- | --- | --- |
 | `third_party` isolation | Completed | `src` and `tests/python` are checked so sandbox code and tests do not import vendored OptimalBench paths or packages. |
 | Evaluate and suite behavior | Completed in sandbox scope | Contract coverage includes deploy failure, missing endpoint, warmup, partial scenario failure, recovery, exceptional cleanup, and cleanup failure. |
-| Suite executor boundary | Completed in sandbox scope | `SuiteRuntime`, `OptimalBenchSuiteCore`, and `OptimalBenchSuiteCoreExecutor` are the sole suite execution chain; required runtime ports fail during composition when absent. |
-| Sandbox runtime adapter | First version completed | `SandboxSuiteRuntimeBuilder` combines deterministic values rendering, `GuideAdapter` lifecycle work, and `BenchmarkScenarioClient`; deployment and benchmark artifacts are persisted in `RunResult`. |
+| Deploy executor boundary | Completed in sandbox scope | `DeploymentServiceRunCaseExecutor` is the sole Evaluate execution chain and delegates deployment lifecycle work to `DeploymentService`. |
+| Deploy runtime adapter | Completed | Runtime composition creates a registered `GuideCatalog`, `DeploymentService`, and benchmark scenario client; deployment and benchmark artifacts are persisted in `RunResult`. |
 | Evaluate worker runtime integration | Completed in test-cluster scope | An injected runtime executes Guide x Workload through API, worker, executor, suite core, adapter, and scenario client, persisting metrics, artifacts, structured evidence, config signatures, and provenance. A missing runtime returns `503 provider_unavailable`. |
-| Environment runtime composition | Test-cluster validated | `LLM_D_BENCH_EVALUATE_RUNTIME_ENABLED` plus validated Guide registry, manifest, kubectl, namespace, and pinned local `llm-d-benchmark` configuration composes the default ASGI runtime. Disabled or incomplete configuration does not enable cluster operations. |
+| Environment runtime composition | Test-cluster validated | `LLM_D_BENCH_DEPLOY_RUNTIME_ENABLED` plus validated Guide registry, manifest, kubectl, and namespace configuration composes the default ASGI runtime. Disabled or incomplete configuration does not enable cluster operations. |
 | Evaluate product API | Partially completed | Preview, shared workload hashes, matrix expansion, case results, partial aggregation, cancel entry point, retry-related routes, and legacy Benchmark/Suite adapter work exist. The remaining contract work is listed below. |
 | AIC and PD composition | Partially completed | AIC CLI provider and PD candidate normalization/provenance exist; application composition, fallback, Search worker, neighborhood expansion, Pareto, cancellation, and recovery remain. |
 | Guide artifact and pre-approval checks | Partially completed | Server-owned multi-Guide registry, `GuideCatalog`, namespace allowlist, artifact evidence, readiness target, endpoint discovery, and drift checks exist. Production source delivery, prerequisite evidence, and approval gating remain. |
@@ -86,10 +90,10 @@ is not evidence of real-model performance or object-storage publication.
 These items unblock a controlled test-cluster E2E run. The frontend must never
 receive Kubernetes credentials or arbitrary command capability.
 
-- [~] Add `build_runtime_from_environment()` for deployment-time composition.
-  - Completed: validated `LLM_D_BENCH_EVALUATE_RUNTIME_ENABLED` configuration
+- [x] Add `build_evaluate_executor_from_environment()` for deployment-time composition.
+  - Completed: validated `LLM_D_BENCH_DEPLOY_RUNTIME_ENABLED` configuration
     constructs a fixed `GuideCatalog`, `KubernetesGuideAdapter`, namespace
-    factory, benchmark transport, and `SandboxSuiteRuntimeBuilder`.
+    factory, benchmark transport, and `DeploymentServiceRunCaseExecutor`.
   - Completed: `create_app()` remains dependency-injected and safe by default;
     disabled configuration creates no runtime, so Evaluate creation continues to
     return `503 evaluate runtime unavailable`.

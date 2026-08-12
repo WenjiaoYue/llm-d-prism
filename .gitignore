@@ -36,6 +36,7 @@ Thumbs.db
 # Environment
 .env
 .envrc
+.venv/
 .secrets.env
 .deploy_config
 vendor/

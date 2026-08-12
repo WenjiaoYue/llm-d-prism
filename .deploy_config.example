@@ -16,10 +16,10 @@ PRISM_RESULT_SERVICE_TOKEN = "replace-with-a-secret-reference"
 # deep links remain routable so previously shared URLs do not break.
 VITE_OPTIMIZATION_NAV = "false"
 
-# Evaluate runtime is disabled unless this flag and every required value below
-# are configured by the deployment environment. Secret-bearing cluster access
-# must be mounted by the runtime and must not be placed in this file.
-LLM_D_BENCH_EVALUATE_RUNTIME_ENABLED = "false"
+# Deploy runtime is enabled by default. Set this to "false" only when this
+# process must not create cluster resources. Secret-bearing cluster access must
+# be mounted by the runtime and must not be placed in this file.
+LLM_D_BENCH_DEPLOY_RUNTIME_ENABLED = "true"
 LLM_D_BENCH_GUIDE_ID = "optimized-baseline"
 LLM_D_BENCH_GUIDE_SOURCE_REF = "llm-d@pinned-commit"
 LLM_D_BENCH_GUIDE_CONTENT_HASH = "replace-with-verified-content-hash"
@@ -28,13 +28,15 @@ LLM_D_BENCH_GUIDE_MANIFEST_PATH = "/opt/llm-d-bench/manifests/optimized-baseline
 LLM_D_BENCH_GUIDE_READINESS_DEPLOYMENT_NAME = "model"
 # Preferred production registration: a read-only JSON array of approved Guide
 # definitions. When set, it replaces the legacy single-Guide fields above.
-LLM_D_BENCH_GUIDE_REGISTRY_FILE = "/opt/llm-d-bench/evaluate-guide-registry.json"
+LLM_D_BENCH_GUIDE_REGISTRY_FILE = "/opt/llm-d-bench/deploy-guide-registry.json"
 LLM_D_BENCH_KUBECTL_PATH = "/usr/local/bin/kubectl"
 LLM_D_BENCH_NAMESPACE_PREFIX = "llm-d-bench-"
-LLM_D_BENCH_BENCHMARK_ENDPOINT_URL = "https://benchmark.internal/v1/run"
-# Optional path to a mounted file containing the complete Authorization value.
-# Do not place the authorization value itself in an environment variable or here.
-LLM_D_BENCH_BENCHMARK_AUTHORIZATION_FILE = "/var/run/secrets/benchmark/authorization"
 LLM_D_BENCH_READINESS_TIMEOUT_SECONDS = "300"
-LLM_D_BENCH_BENCHMARK_TIMEOUT_SECONDS = "120"
 LLM_D_BENCH_KUBECTL_TIMEOUT_SECONDS = "120"
+# Preserve failed namespaces and their Pods for troubleshooting instead of
+# deleting them after diagnostics capture.
+LLM_D_BENCH_RETAIN_NAMESPACE_ON_FAILURE = "false"
+# Values in this allowlist are injected into the modelserver Deployment.
+HTTP_PROXY = "http://proxy.ims.intel.com:911"
+HTTPS_PROXY = "http://proxy.ims.intel.com:911"
+HF_ENDPOINT = "https://hf-mirror.com"
