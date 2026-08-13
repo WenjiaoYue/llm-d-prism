@@ -14,6 +14,10 @@ FROM node:26-alpine
 
 WORKDIR /app
 
+# Guide planning renders official llm-d Kustomize overlays and inspects an
+# available Kubernetes context. Git is required by remote Kustomize URLs.
+RUN apk add --no-cache curl git kubectl
+
 # Install production dependencies for server
 COPY package*.json ./
 RUN npm install --omit=dev

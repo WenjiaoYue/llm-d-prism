@@ -1,0 +1,177 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://www.apache.org/licenses/LICENSE-2.0
+
+"""Configuration resolve, render, and persistence operations."""
+
+import hashlib
+import os
+import re
+import tempfile
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from .capability import check_capability
+from .errors import ConfigurationPersistenceError
+from .models import (
+    ConfigurationFile,
+    DeployableConfiguration,
+    RenderRequest,
+    RenderResponse,
+    ResolveRequest,
+    ResolveResponse,
+    ResolveResult,
+    SaveRequest,
+    SaveResponse,
+    ValidationResult,
+)
+from .normalizers import normalize_configuration
+from .validators import validate_candidate
+
+CONFIGURATION_OUTPUT_DIR = Path(
+    os.getenv("CONFIGURATION_OUTPUT_DIR", str(Path(tempfile.gettempdir()) / "prism-configurations"))
+).resolve()
+
+
+async def resolve_configurations(request: ResolveRequest) -> ResolveResponse:
+    results: list[ResolveResult] = []
+    for source_configuration in request.configurations:
+        try:
+            candidate = normalize_configuration(request.candidate_source, source_configuration, request.target)
+            supported, reason, capability_warnings = await check_capability(candidate)
+            validation = validate_candidate(candidate, capability_warnings)
+            if not supported:
+                validation = ValidationResult(
+                    status="invalid",
+                    errors=[reason or "Model and hardware combination is unsupported", *validation.errors],
+                    warnings=validation.warnings,
+                )
+        except ValueError as error:
+            # Return one result per selected file so the UI can identify exactly which edit failed.
+            fallback_payload: dict[str, Any] = {
+                "type": {
+                    "baseline_search": "baseline",
+                    "pd_search": "pd",
+                    "epd_search": "epd",
+                    "tiered_cache_search": "tiered_cache",
+                }.get(request.candidate_source.name, "baseline"),
+                "candidate_source": request.candidate_source,
+                "target": request.target.model_dump(exclude_none=True),
+            }
+            candidate = normalize_configuration(
+                request.candidate_source,
+                source_configuration.model_copy(update={"payload": fallback_payload}),
+                request.target,
+            )
+            validation = ValidationResult(status="invalid", errors=[str(error)], warnings=[])
+        results.append(
+            ResolveResult(
+                configuration_id=source_configuration.configuration_id,
+                candidate_config=candidate,
+                validation=validation,
+            )
+        )
+    return ResolveResponse(results=results)
+
+
+def _component_content(component: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not component or (
+        component.get("tensor_parallel_size") is None and component.get("replicas") is None
+    ):
+        return None
+    content = {
+        "replicaCount": component.get("replicas", 1),
+        "tensorParallelSize": component.get("tensor_parallel_size", 1),
+    }
+    if component.get("batch_size") is not None:
+        content["batchSize"] = component["batch_size"]
+    return content
+
+
+def render_configuration(request: RenderRequest) -> RenderResponse:
+    candidate = request.candidate_config
+    serving = candidate.serving or {}
+    content: dict[str, Any] = {
+        "deploymentType": candidate.type,
+        "model": {
+            "name": candidate.target.get("model"),
+            "maxModelLen": serving.get("max_model_len"),
+        },
+    }
+    component_map = {
+        "serving": candidate.serving,
+        "encode": candidate.encode,
+        "prefill": candidate.prefill,
+        "decode": candidate.decode,
+    }
+    for name, component in component_map.items():
+        rendered = _component_content(component)
+        if rendered:
+            content[name] = rendered
+    if candidate.cache:
+        content["cache"] = candidate.cache
+    if candidate.resources:
+        content["resources"] = candidate.resources
+    if candidate.network:
+        content["network"] = candidate.network
+    content["model"] = {key: value for key, value in content["model"].items() if value is not None}
+
+    return RenderResponse(
+        deployable_configuration=DeployableConfiguration(
+            type=candidate.type,
+            format=request.render.format,
+            content=content,
+        ),
+        metadata={
+            "guide_ref": request.render.guide_ref,
+            "template_ref": request.render.template_ref,
+            "renderer_version": "1.0",
+        },
+    )
+
+
+def _safe_file_name(requested: str | None, config_type: str, file_format: str) -> str:
+    extension = ".yaml" if file_format in {"helm", "kustomize", "manifest"} else ".json"
+    candidate = Path(requested or f"{config_type}-configuration{extension}").name
+    candidate = re.sub(r"[^A-Za-z0-9_.-]+", "-", candidate).strip(".-")
+    if not candidate:
+        candidate = f"{config_type}-configuration{extension}"
+    if not Path(candidate).suffix:
+        candidate += extension
+    return candidate
+
+
+def save_configuration(request: SaveRequest) -> SaveResponse:
+    deployable = request.deployable_configuration
+    file_name = _safe_file_name(request.file.name, deployable.type, deployable.format)
+    try:
+        CONFIGURATION_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+        output_path = (CONFIGURATION_OUTPUT_DIR / file_name).resolve()
+        if output_path.parent != CONFIGURATION_OUTPUT_DIR:
+            raise ValueError("Configuration path must remain inside the output directory")
+
+        serialized = yaml.safe_dump(
+            {"deployable_configuration": deployable.model_dump(mode="json")},
+            sort_keys=False,
+            allow_unicode=True,
+        ).encode()
+        output_path.write_bytes(serialized)
+    except OSError as error:
+        raise ConfigurationPersistenceError(f"Unable to save configuration: {error}") from error
+    digest = hashlib.sha256(serialized).hexdigest()
+    return SaveResponse(
+        configuration_file=ConfigurationFile(
+            type=deployable.type,
+            file_name=file_name,
+            format=deployable.format,
+            path=f"/configs/{file_name}",
+            size=len(serialized),
+            sha256=digest,
+        )
+    )

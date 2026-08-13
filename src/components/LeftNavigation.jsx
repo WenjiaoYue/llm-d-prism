@@ -18,7 +18,12 @@ import {
     Library,
     Blocks,
     Server,
-    FlaskConical
+    Rocket,
+    LayoutGrid,
+    Target,
+    Search,
+    FlaskConical,
+    Repeat
 } from 'lucide-react';
 import { cn } from '../utils/cn';
 
@@ -48,6 +53,30 @@ const MENU_GROUPS = [
             { id: 'schema-browser', label: 'Schema explorer', icon: FileCode, view: 'schema-explorer', disabled: false },
             { id: 'value-analysis', label: 'Value analysis', icon: TrendingUp, view: 'value-analysis', disabled: true },
             { id: 'simulation', label: 'Simulation', icon: FlaskConical, view: 'simulation' }
+        ]
+    },
+    {
+        title: "Optimization",
+        items: [
+            { id: 'optimization-workspace', label: 'Deploy workflow', icon: LayoutGrid, view: 'optimization-workspace' },
+            { id: 'opt-define', label: 'Define workload', icon: Target, view: 'opt-define' },
+            { id: 'opt-search', label: 'Plan deployment', icon: Search, view: 'opt-search' },
+            { id: 'opt-deploy', label: 'Deployment', icon: Rocket, view: 'opt-deploy' },
+            { id: 'opt-benchmark', label: 'Benchmark · independent', icon: FlaskConical, view: 'opt-benchmark' },
+            { id: 'opt-simulation', label: 'Simulation · independent', icon: Repeat, view: 'opt-simulation' },
+            { id: 'opt-performance', label: 'Performance & TCO', icon: DollarSign, view: 'opt-performance' }
+        ]
+    },
+    {
+        title: "Optimization",
+        items: [
+            { id: 'optimization-workspace', label: 'Deploy workflow', icon: LayoutGrid, view: 'optimization-workspace' },
+            { id: 'opt-define', label: 'Define workload', icon: Target, view: 'opt-define' },
+            { id: 'opt-search', label: 'Plan deployment', icon: Search, view: 'opt-search' },
+            { id: 'opt-deploy', label: 'Deployment', icon: Rocket, view: 'opt-deploy' },
+            { id: 'opt-benchmark', label: 'Benchmark · independent', icon: FlaskConical, view: 'opt-benchmark' },
+            { id: 'opt-simulation', label: 'Simulation · independent', icon: Repeat, view: 'opt-simulation' },
+            { id: 'opt-performance', label: 'Performance & TCO', icon: DollarSign, view: 'opt-performance' }
         ]
     }
 ];
@@ -94,6 +123,11 @@ const ITEM_THEMES = {
         indicator: 'bg-gradient-to-b from-purple-400 to-violet-500 shadow-[0_0_8px_rgba(168,85,247,0.6)]'
     },
     'results-store': {
+        activeBg: 'bg-gradient-to-r from-emerald-950/20 via-teal-950/10 to-slate-950/20 border-emerald-500/20 text-emerald-300',
+        activeIcon: 'bg-gradient-to-br from-emerald-500 to-teal-500 text-white shadow-[0_0_15px_rgba(16,185,129,0.35)]',
+        indicator: 'bg-gradient-to-b from-emerald-400 to-teal-500 shadow-[0_0_8px_rgba(16,185,129,0.6)]'
+    },
+    'optimization-workspace': {
         activeBg: 'bg-gradient-to-r from-emerald-950/20 via-teal-950/10 to-slate-950/20 border-emerald-500/20 text-emerald-300',
         activeIcon: 'bg-gradient-to-br from-emerald-500 to-teal-500 text-white shadow-[0_0_15px_rgba(16,185,129,0.35)]',
         indicator: 'bg-gradient-to-b from-emerald-400 to-teal-500 shadow-[0_0_8px_rgba(16,185,129,0.6)]'
