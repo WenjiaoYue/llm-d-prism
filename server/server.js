@@ -29,6 +29,7 @@ import { deployRouter } from './deploy.ts';
 import { remoteDeployRouter } from './remoteDeploy.ts';
 import { candidateSearchRouter } from './candidateSearch.ts';
 import { configurationRouter } from './configuration.ts';
+import { guidePlanningRouter } from './guidePlanning.ts';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
@@ -70,6 +71,7 @@ app.use(deployRouter);
 app.use(remoteDeployRouter);
 app.use(candidateSearchRouter);
 app.use(configurationRouter);
+app.use(guidePlanningRouter);
 
 // Google Auth Client
 const auth = new GoogleAuth();

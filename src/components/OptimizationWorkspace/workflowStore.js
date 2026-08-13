@@ -22,7 +22,7 @@ import { createContext, useContext } from 'react';
 // become available after deployment; `view` is the Prism navigation id.
 export const STAGES = [
     { id: 'define-workload', view: 'opt-define', label: 'Define Workload', step: '1', group: 'Plan', agent: false },
-    { id: 'search-candidates', view: 'opt-search', label: 'Search Candidates', step: '2', group: 'Configure', agent: true },
+    { id: 'search-candidates', view: 'opt-search', label: 'Plan Deployment', step: '2', group: 'Configure', agent: true },
     { id: 'deployment', view: 'opt-deploy', label: 'Deploy Service', step: '3', group: 'Deploy', agent: false },
     { id: 'benchmark', view: 'opt-benchmark', label: 'Benchmark', group: 'Independent tool after deployment', agent: false, parallel: true },
     { id: 'simulation', view: 'opt-simulation', label: 'Simulation', group: 'Independent tool after deployment', agent: false, parallel: true },

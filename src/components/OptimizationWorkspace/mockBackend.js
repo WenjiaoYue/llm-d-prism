@@ -295,8 +295,8 @@ export const MOCK_REGISTRY = {
   },
   'search-candidates': {
     level: 'hybrid',
-    note: 'Source discovery uses OptimalBench; selected files are resolved, validated, rendered, and saved by the Configuration FastAPI service. Historical lookup remains local.',
-    realBackend: 'Prism Configuration API + OptimalBench AIC capability and candidate search; Prism Results Store pending for historical lookup',
+    note: 'Official llm-d guide YAML and machine/Kubernetes discovery are real. Model memory feasibility is an estimate when authoritative model metadata is unavailable.',
+    realBackend: 'llm-d official guide manifests + Prism machine discovery + kubectl preflight + planning resolver',
   },
   deployment: {
     level: 'real',

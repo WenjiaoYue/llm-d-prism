@@ -47,7 +47,7 @@ function assertEnabled() {
     }
 }
 
-function parseTarget(body: unknown, requireFingerprint = true): RemoteTarget {
+function parseTarget(body: unknown, requireFingerprint = true, requireCards = true): RemoteTarget {
     const raw = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
     const host = String(raw.host || '').trim();
     const port = Number(raw.port || 22);
@@ -68,7 +68,7 @@ function parseTarget(body: unknown, requireFingerprint = true): RemoteTarget {
     if (requireFingerprint && !/^SHA256:[A-Za-z0-9+/]{43}=?$/.test(hostFingerprint)) {
         throw Object.assign(new Error('A valid SSH host fingerprint is required'), { status: 400 });
     }
-    if (!cards.length || cards.some((card) => !CARD_RE.test(card))) {
+    if (requireCards && (!cards.length || cards.some((card) => !CARD_RE.test(card)))) {
         throw Object.assign(new Error('Select at least one valid accelerator card'), { status: 400 });
     }
     return { host, port, username, authMethod, keyPath, hostFingerprint, cards: [...new Set(cards)] };
@@ -136,6 +136,12 @@ function execRemote(client: Client, command: string): Promise<ExecResult> {
             stream.once('error', reject);
         });
     });
+}
+
+export async function executeRemoteInspection(targetBody: unknown, credentialsBody: unknown, command: string): Promise<ExecResult> {
+    assertEnabled();
+    const target = parseTarget(targetBody, true, false);
+    return withConnection(connectConfig(target, credentials(credentialsBody)), (client) => execRemote(client, command));
 }
 
 function shellQuote(value: string): string {

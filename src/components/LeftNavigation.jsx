@@ -60,7 +60,7 @@ const MENU_GROUPS = [
         items: [
             { id: 'optimization-workspace', label: 'Deploy workflow', icon: LayoutGrid, view: 'optimization-workspace' },
             { id: 'opt-define', label: 'Define workload', icon: Target, view: 'opt-define' },
-            { id: 'opt-search', label: 'Search candidates', icon: Search, view: 'opt-search' },
+            { id: 'opt-search', label: 'Plan deployment', icon: Search, view: 'opt-search' },
             { id: 'opt-deploy', label: 'Deployment', icon: Rocket, view: 'opt-deploy' },
             { id: 'opt-benchmark', label: 'Benchmark · independent', icon: FlaskConical, view: 'opt-benchmark' },
             { id: 'opt-simulation', label: 'Simulation · independent', icon: Repeat, view: 'opt-simulation' },
@@ -72,7 +72,7 @@ const MENU_GROUPS = [
         items: [
             { id: 'optimization-workspace', label: 'Deploy workflow', icon: LayoutGrid, view: 'optimization-workspace' },
             { id: 'opt-define', label: 'Define workload', icon: Target, view: 'opt-define' },
-            { id: 'opt-search', label: 'Search candidates', icon: Search, view: 'opt-search' },
+            { id: 'opt-search', label: 'Plan deployment', icon: Search, view: 'opt-search' },
             { id: 'opt-deploy', label: 'Deployment', icon: Rocket, view: 'opt-deploy' },
             { id: 'opt-benchmark', label: 'Benchmark · independent', icon: FlaskConical, view: 'opt-benchmark' },
             { id: 'opt-simulation', label: 'Simulation · independent', icon: Repeat, view: 'opt-simulation' },

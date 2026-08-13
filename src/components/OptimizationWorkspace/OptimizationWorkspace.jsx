@@ -22,12 +22,14 @@ import {
     Target, Search, FlaskConical, Repeat, DollarSign, Sparkles, Rocket,
     CheckCircle2, Circle, Loader2, ArrowRight, ArrowLeft, Cpu, ChevronRight, ChevronDown,
     Database, WandSparkles, History, Upload, FileText, Code2, Pencil, Eye, Copy, Check,
+    KeyRound, Network, ShieldCheck,
 } from 'lucide-react';
 import { WellLitHeader, Panel, Button, Badge, StatusChip, Input, Select, Label } from '../ui';
 import { cn } from '../../utils/cn';
 import { MOCK_MODELS, MOCK_ACCELERATORS, MOCK_MACHINE_TYPES, MOCK_REGISTRY, CANDIDATE_SOURCES } from './mockBackend';
 import { useWorkflow, STAGES, stageByView } from './workflowStore';
 import RemoteDeploymentTarget from './RemoteDeploymentTarget';
+import { fetchHostFingerprint } from './remoteDeployBackend';
 
 const STAGE_ICON = {
     'define-workload': Target,
@@ -169,6 +171,165 @@ function GeneratedConfigurationCard({ candidate, selected, onToggle }) {
     );
 }
 
+function ProfileCard({ title, badge, children }) {
+    return (
+        <div className="rounded-xl border border-slate-800 bg-slate-950/40 p-4">
+            <div className="mb-3 flex items-center justify-between gap-2">
+                <h3 className="text-xs font-bold uppercase tracking-wider text-slate-300">{title}</h3>
+                {badge && <Badge tone={badge === 'VERIFIED' ? 'success' : 'info'} size="xs">{badge}</Badge>}
+            </div>
+            {children}
+        </div>
+    );
+}
+
+function OfficialGuidePlanning({ ctx }) {
+    const {
+        workload, setWorkload, st, guideCatalog, guideSelection, setGuideSelection,
+        guidePlanningPhase, guidePlanningError, planningResult, handlePlanGuideDeployment, handleUpdatePlannedYaml,
+        selectedCandidateIds, setSelectedCandidateIds, remoteTarget, setRemoteTarget,
+    } = ctx;
+    const [machineMode, setMachineMode] = React.useState('current');
+    const [kubernetesMode, setKubernetesMode] = React.useState('auto');
+    const [password, setPassword] = React.useState('');
+    const [fetchingFingerprint, setFetchingFingerprint] = React.useState(false);
+    const [fingerprintError, setFingerprintError] = React.useState('');
+    const selectedGuide = guideCatalog?.guides?.find((item) => item.id === guideSelection.guide);
+    const accelerators = selectedGuide?.accelerators || [];
+    const selectedAccelerator = accelerators.find((item) => item.id === guideSelection.accelerator);
+    const modelServers = selectedAccelerator?.modelServers || [];
+    const planning = guidePlanningPhase === 'planning';
+    const result = planningResult;
+    const candidateId = result ? `guide-${guideSelection.guide}-${guideSelection.accelerator}-${guideSelection.modelServer}` : '';
+    const remoteReady = remoteTarget.host && remoteTarget.username && remoteTarget.hostFingerprint
+        && (remoteTarget.authMethod !== 'key' || remoteTarget.keyPath)
+        && (remoteTarget.authMethod !== 'password' || password);
+
+    const selectGuide = (guide) => {
+        const nextGuide = guideCatalog?.guides?.find((item) => item.id === guide);
+        const accelerator = nextGuide?.accelerators?.[0];
+        setGuideSelection({ guide, accelerator: accelerator?.id || '', modelServer: accelerator?.modelServers?.[0]?.id || '' });
+    };
+    const selectAccelerator = (accelerator) => {
+        const nextAccelerator = accelerators.find((item) => item.id === accelerator);
+        setGuideSelection({ ...guideSelection, accelerator, modelServer: nextAccelerator?.modelServers?.[0]?.id || '' });
+    };
+    const updateRemoteTarget = (field, value) => {
+        setFingerprintError('');
+        setRemoteTarget({ ...remoteTarget, [field]: value });
+    };
+    const discoverFingerprint = async () => {
+        setFetchingFingerprint(true);
+        setFingerprintError('');
+        try {
+            const response = await fetchHostFingerprint(remoteTarget);
+            setRemoteTarget({ ...remoteTarget, hostFingerprint: response.fingerprint });
+        } catch (error) {
+            setFingerprintError(error instanceof Error ? error.message : 'Could not fetch SSH host fingerprint');
+        } finally {
+            setFetchingFingerprint(false);
+        }
+    };
+    const generateYaml = () => handlePlanGuideDeployment(machineMode === 'remote' ? {
+        mode: 'remote',
+        kubernetesMode,
+        target: remoteTarget,
+        credentials: remoteTarget.authMethod === 'password' ? { password } : {},
+    } : { mode: 'current', kubernetesMode });
+
+    return (
+        <>
+            <p className="mb-5 text-sm text-slate-400">
+                Start from official llm-d guide YAML, inspect the selected machine and its Kubernetes environment,
+                then generate an editable deployment manifest sized for that environment.
+            </p>
+
+            <div className="mb-5 grid grid-cols-1 gap-3 lg:grid-cols-4">
+                {[
+                    ['1', 'Guide Selection', 'Official YAML'], ['2', 'Environment', 'Current or remote machine'],
+                    ['3', 'Model Selection', 'Any model ID'], ['4', 'Generated YAML', result?.status || 'Ready to generate'],
+                ].map(([number, title, detail]) => (
+                    <div key={number} className={cn('rounded-xl border p-3', result && number === '4' ? 'border-emerald-500/30 bg-emerald-500/5' : 'border-slate-800 bg-slate-950/40')}>
+                        <div className="mb-1 flex items-center gap-2"><span className="flex h-5 w-5 items-center justify-center rounded-full bg-cyan-500/15 text-[10px] text-cyan-300">{number}</span><span className="text-xs font-semibold text-slate-200">{title}</span></div>
+                        <p className="ml-7 text-[10px] text-slate-500">{detail}</p>
+                    </div>
+                ))}
+            </div>
+
+            <ProfileCard title="Step 1 — Guide Selection" badge="Official llm-d">
+                <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+                    <div><Label>Guide</Label><Select value={guideSelection.guide} disabled={!guideCatalog} onChange={(event) => selectGuide(event.target.value)}>{guideCatalog?.guides?.map((guide) => <option key={guide.id} value={guide.id}>{guide.label}</option>)}</Select></div>
+                    <div><Label>Accelerator</Label><Select value={guideSelection.accelerator} disabled={!accelerators.length} onChange={(event) => selectAccelerator(event.target.value)}>{accelerators.map((accelerator) => <option key={accelerator.id} value={accelerator.id}>{accelerator.id}</option>)}</Select></div>
+                    <div><Label>Model server</Label><Select value={guideSelection.modelServer} disabled={!modelServers.length} onChange={(event) => setGuideSelection({ ...guideSelection, modelServer: event.target.value })}>{modelServers.map((server) => <option key={server.id} value={server.id}>{server.id}</option>)}</Select></div>
+                </div>
+                <p className="mt-3 text-[10px] text-slate-500">Source: {guideCatalog?.repository || 'llm-d/llm-d'}@{guideCatalog?.ref || 'main'} / guides / {guideSelection.guide} / modelserver / {guideSelection.accelerator} / {guideSelection.modelServer}</p>
+            </ProfileCard>
+
+            <div className="my-3 flex justify-center"><ChevronDown className="h-4 w-4 text-slate-600" /></div>
+            <ProfileCard title="Step 2 — Deployment Environment" badge={kubernetesMode === 'required' ? 'Kubernetes required' : kubernetesMode === 'disabled' ? 'Planning only' : 'Auto-detect Kubernetes'}>
+                <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                    <button type="button" onClick={() => setMachineMode('current')} className={cn('rounded-lg border p-3 text-left', machineMode === 'current' ? 'border-cyan-500/40 bg-cyan-500/5' : 'border-slate-800')}><div className="mb-1 flex items-center gap-2 text-xs font-semibold text-slate-300"><Cpu className="h-4 w-4 text-cyan-400" />Current machine</div><p className="text-[10px] text-slate-500">Inspect this Prism host. Its active Kubernetes context is discovered automatically when available.</p></button>
+                    <button type="button" onClick={() => setMachineMode('remote')} className={cn('rounded-lg border p-3 text-left', machineMode === 'remote' ? 'border-violet-500/40 bg-violet-500/5' : 'border-slate-800')}><div className="mb-1 flex items-center gap-2 text-xs font-semibold text-slate-300"><Network className="h-4 w-4 text-violet-400" />Another machine</div><p className="text-[10px] text-slate-500">Connect over SSH and inspect CPU, RAM, accelerators, and any Kubernetes cluster configured on that machine.</p></button>
+                </div>
+                <div className="mt-4 rounded-lg border border-slate-800 bg-slate-900/30 p-3">
+                    <Label>Kubernetes usage</Label>
+                    <Select value={kubernetesMode} onChange={(event) => setKubernetesMode(event.target.value)}>
+                        <option value="auto">Auto-detect — use the machine's current Kubernetes context when available</option>
+                        <option value="required">Require Kubernetes — stop if cluster preflight cannot pass</option>
+                        <option value="disabled">Planning only — inspect machine resources without Kubernetes</option>
+                    </Select>
+                    <p className="mt-1 text-[10px] text-slate-500">For a remote machine, Prism uses the current kubectl context of the SSH user. No kubeconfig upload is needed.</p>
+                </div>
+                {machineMode === 'remote' && <div className="mt-4 rounded-lg border border-violet-500/20 bg-violet-500/5 p-3">
+                    <div className="grid grid-cols-1 gap-3 md:grid-cols-4">
+                        <div className="md:col-span-2"><Label>Host / IP</Label><Input value={remoteTarget.host} placeholder="gpu-node.example.com" onChange={(event) => updateRemoteTarget('host', event.target.value.trim())} /></div>
+                        <div><Label>SSH port</Label><Input type="number" min="1" max="65535" value={remoteTarget.port} onChange={(event) => updateRemoteTarget('port', event.target.value)} /></div>
+                        <div><Label>Username</Label><Input autoComplete="username" value={remoteTarget.username} onChange={(event) => updateRemoteTarget('username', event.target.value)} /></div>
+                    </div>
+                    <div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-2">
+                        <div><Label>Authentication</Label><Select value={remoteTarget.authMethod} onChange={(event) => updateRemoteTarget('authMethod', event.target.value)}><option value="agent">SSH Agent on Prism server</option><option value="key">Private key on Prism server</option><option value="password">One-time password</option></Select></div>
+                        {remoteTarget.authMethod === 'key' && <div><Label>Server-side private key path</Label><Input value={remoteTarget.keyPath} placeholder="~/.ssh/id_ed25519" onChange={(event) => updateRemoteTarget('keyPath', event.target.value)} /></div>}
+                        {remoteTarget.authMethod === 'password' && <div><Label>SSH password (never saved)</Label><Input type="password" autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value)} /></div>}
+                    </div>
+                    <div className="mt-3"><Label>SSH host fingerprint</Label><div className="flex gap-2"><Input className="font-mono" value={remoteTarget.hostFingerprint} placeholder="SHA256:…" onChange={(event) => updateRemoteTarget('hostFingerprint', event.target.value.trim())} /><Button type="button" variant="secondary" disabled={fetchingFingerprint || !remoteTarget.host} onClick={discoverFingerprint}>{fetchingFingerprint ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <KeyRound className="h-3.5 w-3.5" />} Fetch</Button></div></div>
+                    <div className="mt-3 flex gap-2 rounded-lg border border-amber-500/20 bg-amber-500/5 px-3 py-2 text-[10px] text-amber-200/80"><ShieldCheck className="h-4 w-4 shrink-0" />Verify the fingerprint with the machine owner. Credentials are used only for this request.</div>
+                    {fingerprintError && <p className="mt-2 text-xs text-red-300">{fingerprintError}</p>}
+                </div>}
+            </ProfileCard>
+
+            <div className="my-3 flex justify-center"><ChevronDown className="h-4 w-4 text-slate-600" /></div>
+            <ProfileCard title="Step 3 — Model Selection">
+                <div><Label>Model ID or path</Label><Input value={workload.model} placeholder="Organization/model-name or /path/to/model" onChange={(event) => setWorkload({ ...workload, model: event.target.value })} /><p className="mt-1 text-[10px] text-slate-500">Enter any model identifier; this field is not limited to a preset list.</p></div>
+                <div className="mt-4 flex justify-end"><Button disabled={planning || !guideSelection.guide || !guideSelection.accelerator || !guideSelection.modelServer || !workload.model.trim() || (machineMode === 'remote' && !remoteReady)} isLoading={planning} onClick={generateYaml}><WandSparkles className="h-3.5 w-3.5" />Generate deployment YAML</Button></div>
+            </ProfileCard>
+
+            {guidePlanningError && <div className="mt-4 rounded-lg border border-amber-500/20 bg-amber-500/5 px-4 py-3 text-xs text-amber-200">{guidePlanningError}</div>}
+
+            {result && <>
+                <div className="my-3 flex justify-center"><ChevronDown className="h-4 w-4 text-slate-600" /></div>
+                <ProfileCard title="Step 4 — Generated Deployment YAML" badge={result.status}>
+                    <div className="mb-3 grid grid-cols-2 gap-2 text-xs md:grid-cols-4">
+                        <div><span className="block text-slate-600">Machine</span><span className="text-slate-300">{result.machineProfile?.cpu?.logicalCores} CPU · {result.machineProfile?.memoryGiB} GiB</span></div>
+                        <div><span className="block text-slate-600">Accelerator</span><span className="text-slate-300">{result.machineProfile?.accelerator?.count || 0} × {result.machineProfile?.accelerator?.model || 'not detected'}</span></div>
+                        <div><span className="block text-slate-600">Guide → planned replicas</span><span className="text-slate-300">{result.summary?.guideReplicas || 'inherited'} → {result.summary?.plannedReplicas || 'inherited'}</span></div>
+                        <div><span className="block text-slate-600">Tensor parallelism</span><span className="text-slate-300">TP {result.summary?.tensorParallelSize || 1}</span></div>
+                    </div>
+                    <div className="mb-3 flex flex-wrap gap-2">{result.source?.files?.map((file) => <Badge key={file} tone="neutral" size="xs">{file.split('/').pop()}</Badge>)}</div>
+                    {result.validation?.errors?.map((error) => <p key={error} className="mb-1 text-xs text-red-300">Error: {error}</p>)}
+                    {result.validation?.warnings?.map((warning) => <p key={warning} className="mb-1 text-xs text-amber-300">Warning: {warning}</p>)}
+                    <div className="mt-3 rounded-lg border border-emerald-500/20 bg-slate-950/70">
+                        <div className="flex items-center gap-2 border-b border-slate-800 px-3 py-2"><input type="checkbox" checked={selectedCandidateIds.includes(candidateId)} onChange={(event) => setSelectedCandidateIds(event.target.checked ? [candidateId] : [])} className="accent-emerald-500" /><span className="text-xs text-emerald-300">Use this YAML in the Deployment step</span><Badge tone="neutral" size="xs" className="ml-auto">Editable</Badge></div>
+                        <textarea aria-label="Generated deployment YAML" value={result.plannedDeployment?.content || ''} onChange={(event) => handleUpdatePlannedYaml(event.target.value)} rows={24} spellCheck={false} className="w-full resize-y bg-transparent p-3 font-mono text-[10px] leading-relaxed text-slate-300 outline-none" />
+                    </div>
+                    <p className="mt-2 text-[10px] text-slate-500">The backend resolved model, capacity, replicas, tensor parallelism, and Kubernetes constraints against the official guide. Review or edit this final manifest before deployment.</p>
+                </ProfileCard>
+            </>}
+            {!result && guidePlanningPhase === 'catalog' && <div className="mt-4 flex items-center justify-center gap-2 text-xs text-slate-500"><Loader2 className="h-4 w-4 animate-spin" />Loading official guide catalog…</div>}
+            {st('search-candidates') === 'done' && <div className="mt-4 flex items-center gap-2 text-xs text-emerald-400"><CheckCircle2 className="h-4 w-4" />Deployment plan is ready for the Deployment step.</div>}
+        </>
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Per-stage body content
 // ---------------------------------------------------------------------------
@@ -238,6 +399,9 @@ function StageBody({ stageId, ctx }) {
             );
 
         case 'search-candidates':
+            return <OfficialGuidePlanning ctx={ctx} />;
+
+        case 'legacy-search-candidates':
             return (
                 <>
                     <p className="text-sm text-slate-400 mb-4">

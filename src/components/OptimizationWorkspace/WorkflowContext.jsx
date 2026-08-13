@@ -24,6 +24,7 @@ import {
 } from './mockBackend';
 import { checkOptimalBenchSupport, searchOptimalBenchCandidates } from './candidateBackend';
 import { renderConfiguration, resolveConfigurations, saveConfiguration } from './configurationBackend';
+import { loadGuideCatalog, planGuideDeployment } from './guidePlanningBackend';
 import {
     deployRemote, getRemoteDeploymentStatus, getRemoteDeploymentLogs, teardownRemoteDeployment,
 } from './remoteDeployBackend';
@@ -168,6 +169,14 @@ export function WorkflowProvider({ children }) {
         totalGpus: 8, aicSystemName: 'b60', aicBackendName: 'vllm', aicDatabaseMode: 'SILICON',
         maxCandidatesPerMode: 3, ...(persisted.candidateSearchConfig || {}),
     });
+    const [guideCatalog, setGuideCatalog] = useState(null);
+    const [guideSelection, setGuideSelection] = useState({
+        guide: 'optimized-baseline', accelerator: 'gpu', modelServer: 'vllm',
+        ...(persisted.guideSelection || {}),
+    });
+    const [guidePlanningPhase, setGuidePlanningPhase] = useState('idle');
+    const [guidePlanningError, setGuidePlanningError] = useState('');
+    const [planningResult, setPlanningResult] = useState(persisted.planningResult || null);
     const [manualCandidate, setManualCandidate] = useState({
         inputMode: 'form', name: 'manual-pd-config', servingMode: 'disagg',
         tp: 1, pp: 1, replicas: 1, batchSize: 128,
@@ -209,6 +218,7 @@ export function WorkflowProvider({ children }) {
         try {
             localStorage.setItem(STORAGE_KEY, JSON.stringify({
                 workload, status, candidateSourceIds, candidateSearchConfig, manualCandidate, sourceConfigurations, candidates, selectedCandidateIds,
+                guideSelection, planningResult,
                 deployConfig, remoteTarget, deployments, activeDeploymentId, benchmarkRuns, simulationRuns,
                 selectedBenchmarkIds, tco, rec,
             }));
@@ -216,6 +226,7 @@ export function WorkflowProvider({ children }) {
             // Ignore quota and serialization errors.
         }
     }, [workload, status, candidateSourceIds, candidateSearchConfig, manualCandidate, sourceConfigurations, candidates, selectedCandidateIds,
+        guideSelection, planningResult,
         deployConfig, deployments, activeDeploymentId, benchmarkRuns, simulationRuns,
         selectedBenchmarkIds, tco, rec, remoteTarget]);
 
@@ -234,6 +245,82 @@ export function WorkflowProvider({ children }) {
         const done = STAGES.filter((s) => status[s.id] === 'done').length;
         return Math.round((done / STAGES.length) * 100);
     }, [status]);
+
+    useEffect(() => {
+        let active = true;
+        setGuidePlanningPhase('catalog');
+        loadGuideCatalog()
+            .then((catalog) => {
+                if (!active) return;
+                setGuideCatalog(catalog);
+                const selectedGuide = catalog.guides?.find((item) => item.id === guideSelection.guide) || catalog.guides?.[0];
+                const selectedAccelerator = selectedGuide?.accelerators.find((item) => item.id === guideSelection.accelerator) || selectedGuide?.accelerators[0];
+                const selectedModelServer = selectedAccelerator?.modelServers.find((item) => item.id === guideSelection.modelServer) || selectedAccelerator?.modelServers[0];
+                if (selectedGuide && selectedAccelerator && selectedModelServer) {
+                    setGuideSelection({ guide: selectedGuide.id, accelerator: selectedAccelerator.id, modelServer: selectedModelServer.id });
+                }
+                setGuidePlanningPhase('ready');
+            })
+            .catch((error) => {
+                if (!active) return;
+                setGuidePlanningError(error instanceof Error ? error.message : 'Could not load guide catalog');
+                setGuidePlanningPhase('idle');
+            });
+        return () => { active = false; };
+    // The catalog is loaded once; selection changes are handled by the UI.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, []);
+
+    const handlePlanGuideDeployment = useCallback(async (environment = { mode: 'current' }) => {
+        setGuidePlanningPhase('planning');
+        setGuidePlanningError('');
+        setStep('search-candidates', 'running');
+        try {
+            const result = await planGuideDeployment({ ...guideSelection, model: workload.model, environment });
+            const summary = result.summary || {};
+            const plannedCandidate = {
+                id: `guide-${guideSelection.guide}-${guideSelection.accelerator}-${guideSelection.modelServer}`,
+                name: `${guideSelection.guide}-${guideSelection.accelerator}-${guideSelection.modelServer}.yaml`,
+                source: 'official-guide',
+                sourceLabel: 'Official llm-d Guide',
+                family: 'Official Guide',
+                topologyMode: guideSelection.guide,
+                prefillTp: 0,
+                prefillReplicas: 0,
+                decodeTp: Number(summary.tensorParallelSize || 1),
+                decodeReplicas: Number(summary.plannedReplicas || 1),
+                totalGpus: Number(summary.acceleratorsPerReplica || summary.tensorParallelSize || 1) * Number(summary.plannedReplicas || 1),
+                predicted: null,
+                deployable: result.validation?.status !== 'invalid',
+                validation: result.validation,
+                candidateConfig: { guide: result.source, model: result.modelConfig, planningPatch: result.planningPatch },
+                deployableConfiguration: result.plannedDeployment,
+                configurationFile: null,
+            };
+            setPlanningResult(result);
+            setCandidates([plannedCandidate]);
+            setSelectedCandidateIds(plannedCandidate.deployable ? [plannedCandidate.id] : []);
+            setGuidePlanningPhase('done');
+            setStep('search-candidates', 'done');
+            return result;
+        } catch (error) {
+            setGuidePlanningError(error instanceof Error ? error.message : 'Guide planning failed');
+            setGuidePlanningPhase('ready');
+            setStep('search-candidates', 'idle');
+            return null;
+        }
+    }, [guideSelection, workload.model, setStep]);
+
+    const handleUpdatePlannedYaml = useCallback((content) => {
+        setPlanningResult((previous) => previous ? {
+            ...previous,
+            plannedDeployment: { ...previous.plannedDeployment, content },
+        } : previous);
+        setCandidates((previous) => previous?.map((candidate) => candidate.source === 'official-guide' ? {
+            ...candidate,
+            deployableConfiguration: { ...candidate.deployableConfiguration, content },
+        } : candidate));
+    }, []);
 
     const handleCheckCandidateSupport = useCallback(async () => {
         setCheckingCandidateSupport(true);
@@ -548,6 +635,7 @@ export function WorkflowProvider({ children }) {
         workload, setWorkload,
         status, st, setStep, sla, progressPct,
         candidateSourceIds, setCandidateSourceIds, handleToggleCandidateSource, candidateSearchConfig, setCandidateSearchConfig,
+        guideCatalog, guideSelection, setGuideSelection, guidePlanningPhase, guidePlanningError, planningResult, handlePlanGuideDeployment, handleUpdatePlannedYaml,
         manualCandidate, setManualCandidate, candidateSearchError,
         candidateSupport, candidateSupportError, checkingCandidateSupport, handleCheckCandidateSupport,
         sourceConfigurations, updateSourceConfiguration, configurationPhase,
