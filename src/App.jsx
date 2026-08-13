@@ -25,7 +25,6 @@ import RegressionsAnalysisDashboard from './components/RegressionsAnalysisDashbo
 import AgenticWorkloadsDashboard from './components/AgenticWorkloadsDashboard';
 import PrefixCacheOffloadingDashboard from './components/PrefixCacheOffloadingDashboard';
 import PdDisaggregationDashboard from './components/PdDisaggregationDashboard';
-import SimulationDashboard from './components/SimulationDashboard';
 import SubmitValidationPage from './components/DataConnections/SubmitValidationPage';
 import OptimizationStage, { OptimizationOverview } from './components/OptimizationWorkspace/OptimizationWorkspace';
 import { WorkflowProvider } from './components/OptimizationWorkspace/WorkflowContext';
@@ -71,6 +70,7 @@ function App() {
     const view = params.get('view') || 'home';
     if (view === 'benchmark-comparison') return 'benchmark-browser';
     if (view === 'manage-benchmarks') return 'results-store';
+    if (view === 'simulation') return 'opt-simulation';
     return view;
   });
 
@@ -113,6 +113,8 @@ function App() {
         setCurrentView('benchmark-browser');
       } else if (view === 'manage-benchmarks') {
         setCurrentView('results-store');
+      } else if (view === 'simulation') {
+        setCurrentView('opt-simulation');
       } else {
         setCurrentView(view);
       }
@@ -241,32 +243,9 @@ function App() {
             {currentView === 'prefix-cache-offloading' && <PrefixCacheOffloadingDashboard onNavigateBack={() => handleNavigate('home')} onNavigate={handleNavigate} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} />}
             {currentView === 'pd-disaggregation' && <PdDisaggregationDashboard onNavigateBack={() => handleNavigate('home')} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} />}
             {currentView === 'regressions-analysis' && <RegressionsAnalysisDashboard onNavigateBack={() => handleNavigate('home')} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} />}
-            {currentView === 'simulation' && <SimulationDashboard onNavigateBack={() => handleNavigate('home')} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} />}
             {currentView === 'optimization-workspace' && <OptimizationOverview onNavigateBack={() => handleNavigate('home')} onNavigate={handleNavigate} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} />}
             {['opt-define', 'opt-search', 'opt-deploy', 'opt-benchmark', 'opt-simulation', 'opt-performance'].includes(currentView) && (
               <OptimizationStage stageView={currentView} onNavigateBack={() => handleNavigate('home')} onNavigate={handleNavigate} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} />
-            )}
-            {currentView === 'simulation' && (
-              <div className="min-h-screen flex flex-col items-center justify-center text-center px-6">
-                <div className="max-w-md space-y-4">
-                  <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full border border-violet-500/30 bg-violet-500/10 text-violet-300 text-xs font-mono">
-                    External tab · Placeholder
-                  </div>
-                  <h2 className="text-2xl font-bold text-slate-200">Replay / Simulation</h2>
-                  <p className="text-sm text-slate-400">
-                    This tab is owned by a separate team and hasn&apos;t landed in this build yet.
-                    The Deploy workflow links here so the flow is complete once it merges.
-                  </p>
-                  <div className="flex items-center justify-center gap-3 pt-2">
-                    <button onClick={() => handleNavigate('optimization-workspace')} className="px-4 py-2 text-sm rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition-colors cursor-pointer">
-                      Back to Deploy workflow
-                    </button>
-                    <button onClick={() => handleNavigate('home')} className="px-4 py-2 text-sm rounded-lg text-slate-400 hover:text-slate-200 transition-colors cursor-pointer">
-                      Home
-                    </button>
-                  </div>
-                </div>
-              </div>
             )}
             {currentView === 'guided-analysis' && <div className="p-8 text-center text-slate-400 mt-20">Guided Analysis Coming Soon... <button onClick={() => handleNavigate('home')} className="underline ml-2 text-indigo-400">Back</button></div>}
           </WorkflowProvider>

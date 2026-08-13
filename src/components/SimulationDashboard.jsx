@@ -547,7 +547,7 @@ function responseStatusGuidance(statusCode) {
     return 'Inspect the response and task log for this status code.';
 }
 
-export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav }) {
+export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav, embedded = false }) {
     const [backends, setBackends] = useState([]);
     const [scenarios, setScenarios] = useState(FALLBACK_SCENARIOS);
     const [datasets, setDatasets] = useState([]);
@@ -583,7 +583,7 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
     });
     const [listLoading, setListLoading] = useState(true);
     const [page, setPage] = useState(0);
-    const [pageSize, setPageSize] = useState(10);
+    const [pageSize, setPageSize] = useState(5);
     const [statusFilter, setStatusFilter] = useState('');
     const [searchInput, setSearchInput] = useState('');
     const [search, setSearch] = useState('');
@@ -1766,8 +1766,8 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
     };
 
     return (
-        <div className="min-h-screen bg-slate-950 text-slate-100">
-            <PageHeader
+        <div className={`${embedded ? '' : 'min-h-screen'} bg-slate-950 text-slate-100`}>
+            {!embedded && <PageHeader
                 title="Simulation"
                 subtitle="Replay production traces against an OpenAI-compatible inference endpoint"
                 badge={<Badge tone="violet">Utility suite</Badge>}
@@ -1783,9 +1783,19 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                         </Button>
                     </div>
                 }
-            />
+            />}
 
-            <div className="w-full space-y-5 px-6 py-6 lg:px-8 lg:pl-28">
+            <div className={`w-full space-y-5 px-6 lg:px-8 lg:pl-28 ${embedded ? '' : 'py-6'}`}>
+                {embedded && (
+                    <div className="flex justify-end gap-2">
+                        <Button variant="outline" size="sm" onClick={refreshAll} disabled={catalogLoading || listLoading}>
+                            <RefreshCw className="h-3.5 w-3.5" /> Refresh
+                        </Button>
+                        <Button size="sm" onClick={openNewTask}>
+                            <Plus className="h-3.5 w-3.5" /> New Task
+                        </Button>
+                    </div>
+                )}
                 {catalogError && (
                     <div role="status" className="flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-200">
                         <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
@@ -2183,7 +2193,7 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                                             setPage(0);
                                         }}
                                     >
-                                        {[10, 20, 50, 100].map((size) => <option key={size} value={size}>{size}</option>)}
+                                        {[5, 10, 20, 50, 100].map((size) => <option key={size} value={size}>{size}</option>)}
                                     </Select>
                                     <Button variant="secondary" size="sm" disabled={page === 0} onClick={() => setPage((current) => Math.max(0, current - 1))} aria-label="Previous page">
                                         <ChevronLeft className="h-3.5 w-3.5" />
