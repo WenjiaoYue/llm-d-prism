@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import copy
 import json
 import logging
 import math
@@ -13,25 +12,51 @@ import shutil
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
 
 from pydantic import ValidationError
 
-from .backends import get_backend, list_backends, live_summary_from_artifacts
-from .errors import SimulationCancelledError, SimulationConfigurationError, SimulationError
-from .models import TaskModel
+from .backends import (
+    completion_timeline_from_artifacts,
+    get_backend,
+    goodput_timeline_from_artifacts,
+    latency_timelines_from_artifacts,
+    list_backends,
+    live_summary_from_artifacts,
+    rate_timelines_from_artifacts,
+    response_code_issues_from_artifacts,
+    status_code_breakdown_from_artifacts,
+)
+from .errors import (
+    SimulationCancelledError,
+    SimulationConfigurationError,
+    SimulationError,
+    SimulationResultParseError,
+)
+from .models import (
+    BackendName,
+    SimulationConfig,
+    SimulationDataset,
+    SimulationPrompt,
+    SimulationResponseCodeIssuePage,
+    SimulationScenario,
+    SimulationTask,
+    SimulationTaskCreateRequest,
+    SimulationTaskListPage,
+    SimulationTaskStatus,
+    SimulationTrace,
+    TraceFormat,
+)
 from .process import RunContext
-from .timeline import validate_trace_range
-from .traces import TRACE_PRESETS, resolve_trace_path
+from .traces import trace_registry
 
 logger = logging.getLogger(__name__)
 TASK_ID_PATTERN = re.compile(r"^[0-9a-f]{8}$")
 
-tasks: dict[str, dict] = {}
+tasks: dict[str, SimulationTask] = {}
 controllers: dict[str, asyncio.Event] = {}
-runners: dict[str, asyncio.Task] = {}
+runners: dict[str, asyncio.Task[None]] = {}
 save_locks: dict[str, asyncio.Lock] = {}
-save_jobs: dict[str, set[asyncio.Task]] = {}
+save_jobs: dict[str, set[asyncio.Task[None]]] = {}
 pending_creates = 0
 create_lock: asyncio.Lock | None = None
 run_semaphore: asyncio.Semaphore | None = None
@@ -69,57 +94,58 @@ def _get_run_semaphore() -> asyncio.Semaphore:
     return run_semaphore
 
 
-def _schedule_task(task: dict) -> None:
-    task_id = task["id"]
-    if task_id in runners or task["status"] != "queued":
+def _schedule_task(task: SimulationTask) -> None:
+    task_id = task.id
+    if task_id in runners or task.status != "queued":
         return
 
     async def runner() -> None:
         await asyncio.sleep(0)
         async with _get_run_semaphore():
-            if task["status"] == "queued":
+            if task.status == "queued":
                 await _run_task(task)
 
     running = asyncio.create_task(runner())
     runners[task_id] = running
 
-    def completed(finished: asyncio.Task) -> None:
+    def completed(finished: asyncio.Task[None]) -> None:
         if runners.get(task_id) is finished:
             runners.pop(task_id, None)
 
     running.add_done_callback(completed)
 
 
-async def save_task(task: dict) -> None:
-    lock = save_locks.setdefault(task["id"], asyncio.Lock())
+async def save_task(task: SimulationTask) -> None:
+    lock = save_locks.setdefault(task.id, asyncio.Lock())
     async with lock:
-        directory = Path(task["task_dir"])
+        directory = Path(task.task_dir)
         directory.mkdir(parents=True, exist_ok=True)
         target = directory / "task.json"
         temporary = Path(f"{target}.{uuid.uuid4()}.tmp")
+        payload = task.model_dump(mode="json", exclude={"live_summary"})
         try:
-            temporary.write_text(json.dumps(task, indent=2), encoding="utf-8")
+            temporary.write_text(json.dumps(payload, indent=2), encoding="utf-8")
             os.chmod(temporary, 0o600)
             os.replace(temporary, target)
         finally:
             temporary.unlink(missing_ok=True)
 
 
-def _queue_save(task: dict) -> None:
+def _queue_save(task: SimulationTask) -> None:
     job = asyncio.create_task(save_task(task))
-    jobs = save_jobs.setdefault(task["id"], set())
+    jobs = save_jobs.setdefault(task.id, set())
     jobs.add(job)
 
-    def completed(finished: asyncio.Task) -> None:
+    def completed(finished: asyncio.Task[None]) -> None:
         jobs.discard(finished)
         if not jobs:
-            save_jobs.pop(task["id"], None)
+            save_jobs.pop(task.id, None)
         try:
             finished.result()
         except asyncio.CancelledError:
             pass
         except Exception:
-            logger.exception("Unable to save simulation task %s", task["id"])
+            logger.exception("Unable to save simulation task %s", task.id)
 
     job.add_done_callback(completed)
 
@@ -129,7 +155,7 @@ async def _await_saves(task_id: str) -> None:
         await asyncio.gather(*list(save_jobs[task_id]), return_exceptions=True)
 
 
-async def load_task(task_id: str) -> dict | None:
+async def load_task(task_id: str) -> SimulationTask | None:
     if not TASK_ID_PATTERN.fullmatch(task_id):
         return None
     active = tasks.get(task_id)
@@ -137,30 +163,135 @@ async def load_task(task_id: str) -> dict | None:
         return active
     path = task_root() / task_id / "task.json"
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        task = TaskModel.model_validate(raw).model_dump(mode="json")
+        task = SimulationTask.model_validate_json(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return None
-    except (OSError, json.JSONDecodeError, ValidationError, ValueError):
+    except (OSError, ValidationError, ValueError):
         logger.exception("Unable to load simulation task %s: invalid task data", task_id)
         return None
-    if task["id"] != task_id or Path(task["task_dir"]).resolve() != task_root() / task_id:
+    if task.id != task_id or Path(task.task_dir).resolve() != task_root() / task_id:
         logger.error("Unable to load simulation task %s: invalid task data", task_id)
         return None
-    if task["status"] == "running" and task_id not in runners:
-        task["status"] = "failed"
-        task["progress_message"] = "Simulation interrupted by service restart"
-        task["error_message"] = (
+    if task.status == "running" and task_id not in runners:
+        task.status = "failed"
+        task.progress_message = "Simulation interrupted by service restart"
+        task.error_message = (
             "Simulation runner is no longer active"
-            if task["owner_instance_id"] == service_instance_id
+            if task.owner_instance_id == service_instance_id
             else "Simulation belongs to a previous service instance"
         )
-        task["completed_at"] = _now()
+        task.completed_at = _now()
         await save_task(task)
     tasks[task_id] = task
-    if task["status"] == "queued":
+    if task.status == "queued":
         _schedule_task(task)
     return task
+
+
+async def get_task(task_id: str) -> SimulationTask | None:
+    task = await load_task(task_id)
+    if task is None:
+        return None
+    result = task.result
+    if result is not None and not result.backend_version:
+        descriptor = get_backend(result.backend or task.simulation.backend).descriptor()
+        if descriptor.version:
+            result.backend_version = descriptor.version
+            await save_task(task)
+    if task.status == "running":
+        response = task.model_copy(deep=True)
+        response.live_summary = await asyncio.to_thread(live_summary_from_artifacts, task)
+        return response
+    summary = task.result.summary if task.result is not None else None
+    timeline = summary.get("completion_timeline") if isinstance(summary, dict) else None
+    needs_timeline = not isinstance(timeline, list) or (
+        bool(timeline)
+        and (
+            "arrived_requests" not in timeline[0]
+            or "successful_requests" not in timeline[0]
+            or "failed_requests" not in timeline[0]
+        )
+    )
+    if isinstance(summary, dict) and needs_timeline:
+        try:
+            summary["completion_timeline"] = await asyncio.to_thread(completion_timeline_from_artifacts, task)
+            await save_task(task)
+        except SimulationResultParseError:
+            logger.warning("Unable to derive completion timeline for task %s", task_id, exc_info=True)
+    if isinstance(summary, dict) and (
+        "latency_timeline" not in summary
+        or "ttft_timeline" not in summary
+        or "tpot_timeline" not in summary
+        or "ttft_heatmap" not in summary
+        or "tpot_heatmap" not in summary
+        or not isinstance(summary.get("tpot_heatmap"), dict)
+        or summary["tpot_heatmap"].get("sequence_length") != "output"
+        or summary["tpot_heatmap"].get("sequence_length_source") != "requested"
+    ):
+        try:
+            summary.update(await asyncio.to_thread(latency_timelines_from_artifacts, task))
+            await save_task(task)
+        except SimulationResultParseError:
+            logger.warning("Unable to derive latency timeline for task %s", task_id, exc_info=True)
+    throughput_timeline = summary.get("throughput_timeline") if isinstance(summary, dict) else None
+    needs_rate_timelines = (
+        (
+            not isinstance(throughput_timeline, list)
+            or (bool(throughput_timeline) and "request_arrival_rps" not in throughput_timeline[0])
+            or "error_timeline" not in summary
+        )
+        if isinstance(summary, dict)
+        else False
+    )
+    if isinstance(summary, dict) and needs_rate_timelines:
+        try:
+            throughput_timeline, error_timeline = await asyncio.to_thread(rate_timelines_from_artifacts, task)
+            summary["throughput_timeline"] = throughput_timeline
+            summary["error_timeline"] = error_timeline
+            await save_task(task)
+        except SimulationResultParseError:
+            logger.warning("Unable to derive throughput and error timelines for task %s", task_id, exc_info=True)
+    if isinstance(summary, dict) and "goodput_timeline" not in summary:
+        try:
+            summary["goodput_timeline"] = await asyncio.to_thread(goodput_timeline_from_artifacts, task)
+            await save_task(task)
+        except SimulationResultParseError:
+            logger.warning("Unable to derive goodput timeline for task %s", task_id, exc_info=True)
+    if isinstance(summary, dict) and "status_code_breakdown" not in summary:
+        try:
+            summary["status_code_breakdown"] = await asyncio.to_thread(status_code_breakdown_from_artifacts, task)
+            await save_task(task)
+        except SimulationResultParseError:
+            logger.warning("Unable to derive response status breakdown for task %s", task_id, exc_info=True)
+    return task
+
+
+async def get_response_code_issues(
+    task_id: str,
+    status_code: int | None,
+    *,
+    offset: int = 0,
+    limit: int = 100,
+) -> SimulationResponseCodeIssuePage:
+    task = await load_task(task_id)
+    if task is None:
+        raise SimulationConfigurationError("Simulation task not found")
+    issue_slice = await asyncio.to_thread(
+        response_code_issues_from_artifacts,
+        task,
+        status_code,
+        offset=offset,
+        limit=limit,
+        tolerate_incomplete=task.status == "running",
+    )
+    return SimulationResponseCodeIssuePage(
+        task_id=task_id,
+        status_code=status_code,
+        items=issue_slice.items,
+        total=issue_slice.total,
+        offset=offset,
+        limit=limit,
+    )
 
 
 async def resume_queued_tasks() -> None:
@@ -172,70 +303,72 @@ async def resume_queued_tasks() -> None:
 
     def created_at(entry: Path) -> str:
         try:
-            value = json.loads((entry / "task.json").read_text(encoding="utf-8"))
-            return str(value.get("created_at", ""))
-        except (OSError, json.JSONDecodeError):
+            task = SimulationTask.model_validate_json((entry / "task.json").read_text(encoding="utf-8"))
+            return task.created_at
+        except (OSError, ValidationError, ValueError):
             return ""
 
     for entry in sorted(entries, key=created_at):
         await load_task(entry.name)
 
 
+def _empty_task_page(offset: int, limit: int) -> SimulationTaskListPage:
+    return SimulationTaskListPage(
+        tasks=[],
+        total=0,
+        offset=offset,
+        limit=limit,
+        counts={
+            "queued": 0,
+            "running": 0,
+            "completed": 0,
+            "failed": 0,
+            "cancelled": 0,
+        },
+        facets={
+            "backends": [],
+            "models": [],
+            "datasets": [],
+            "trace_formats": [],
+            "endpoints": [],
+        },
+    )
+
+
 async def list_tasks(
     *,
-    status: str | None = None,
-    scenario: str | None = None,
+    status: SimulationTaskStatus | None = None,
+    scenario: SimulationScenario | None = None,
     search: str | None = None,
-    backend: str | None = None,
+    backend: BackendName | None = None,
     model: str | None = None,
     dataset: str | None = None,
-    trace_format: str | None = None,
+    trace_format: TraceFormat | None = None,
     endpoint: str | None = None,
     created_after: str | None = None,
     created_before: str | None = None,
     offset: int = 0,
     limit: int = 10,
-) -> dict:
+) -> SimulationTaskListPage:
     try:
         entries = [entry for entry in task_root().iterdir() if entry.is_dir() and TASK_ID_PATTERN.fullmatch(entry.name)]
     except FileNotFoundError:
-        return {
-            "tasks": [],
-            "total": 0,
-            "offset": offset,
-            "limit": limit,
-            "counts": {
-                "queued": 0,
-                "running": 0,
-                "completed": 0,
-                "failed": 0,
-                "cancelled": 0,
-            },
-            "facets": {
-                "backends": [],
-                "models": [],
-                "datasets": [],
-                "trace_formats": [],
-                "endpoints": [],
-            },
-        }
+        return _empty_task_page(offset, limit)
     loaded = await asyncio.gather(*(load_task(entry.name) for entry in entries))
     valid = [task for task in loaded if task is not None]
-    counts = {
-        "queued": sum(task["status"] == "queued" for task in valid),
-        "running": sum(task["status"] == "running" for task in valid),
-        "completed": sum(task["status"] == "completed" for task in valid),
-        "failed": sum(task["status"] == "failed" for task in valid),
-        "cancelled": sum(task["status"] == "cancelled" for task in valid),
+    counts: dict[SimulationTaskStatus, int] = {
+        "queued": sum(task.status == "queued" for task in valid),
+        "running": sum(task.status == "running" for task in valid),
+        "completed": sum(task.status == "completed" for task in valid),
+        "failed": sum(task.status == "failed" for task in valid),
+        "cancelled": sum(task.status == "cancelled" for task in valid),
     }
     facets = {
-        "backends": sorted({task["simulation"]["backend"] for task in valid}),
-        "models": sorted({task["model_name"] for task in valid}),
-        "datasets": sorted(
-            {task["prompt"]["dataset"].get("name") for task in valid if task["prompt"]["dataset"].get("name")}
-        ),
-        "trace_formats": sorted({task["prompt"]["trace"]["format"] for task in valid}),
-        "endpoints": sorted({task["endpoint_url"] for task in valid}),
+        "backends": sorted({task.simulation.backend for task in valid}),
+        "models": sorted({task.model_name for task in valid}),
+        "datasets": sorted({task.prompt.dataset.name for task in valid if task.prompt.dataset.name}),
+        "trace_formats": sorted({task.prompt.trace.format for task in valid}),
+        "endpoints": sorted({task.endpoint_url for task in valid}),
     }
 
     def parse_timestamp(value: str) -> datetime:
@@ -247,22 +380,22 @@ async def list_tasks(
     after_timestamp = parse_timestamp(created_after) if created_after else None
     before_timestamp = parse_timestamp(created_before) if created_before else None
 
-    def matches(task: dict) -> bool:
-        if status and task["status"] != status:
+    def matches(task: SimulationTask) -> bool:
+        if status and task.status != status:
             return False
-        if scenario and task["scenario"] != scenario:
+        if scenario and task.scenario != scenario:
             return False
-        if backend and task["simulation"]["backend"] != backend:
+        if backend and task.simulation.backend != backend:
             return False
-        if model and task["model_name"] != model:
+        if model and task.model_name != model:
             return False
-        if dataset and task["prompt"]["dataset"].get("name") != dataset:
+        if dataset and task.prompt.dataset.name != dataset:
             return False
-        if trace_format and task["prompt"]["trace"]["format"] != trace_format:
+        if trace_format and task.prompt.trace.format != trace_format:
             return False
-        if normalized_endpoint and normalized_endpoint not in task["endpoint_url"].lower():
+        if normalized_endpoint and normalized_endpoint not in task.endpoint_url.lower():
             return False
-        created = parse_timestamp(task["created_at"])
+        created = parse_timestamp(task.created_at)
         if after_timestamp and created < after_timestamp:
             return False
         if before_timestamp and created > before_timestamp:
@@ -270,107 +403,102 @@ async def list_tasks(
         if not normalized_search:
             return True
         values = [
-            task["id"],
-            task["name"],
-            task["description"],
-            task["model_name"],
-            task["endpoint_url"],
-            task["scenario"],
-            task["simulation"]["backend"],
-            task["prompt"]["trace"]["path"],
-            task["prompt"]["trace"]["format"],
+            task.id,
+            task.name,
+            task.description,
+            task.model_name,
+            task.endpoint_url,
+            task.scenario,
+            task.simulation.backend,
+            task.prompt.trace.path,
+            task.prompt.trace.format,
         ]
         return any(normalized_search in value.lower() for value in values)
 
     filtered = [task for task in valid if matches(task)]
 
-    def sort_key(task: dict) -> tuple[float, str]:
+    def sort_key(task: SimulationTask) -> tuple[float, str]:
         try:
-            timestamp = datetime.fromisoformat(task["created_at"].replace("Z", "+00:00")).timestamp()
+            timestamp = datetime.fromisoformat(task.created_at.replace("Z", "+00:00")).timestamp()
         except ValueError:
             timestamp = 0
-        return timestamp, task["id"]
+        return timestamp, task.id
 
     filtered.sort(key=sort_key, reverse=True)
     summaries = []
     for task in filtered[offset : offset + limit]:
-        summary = copy.deepcopy(task)
-        summary["logs"] = []
-        if summary["result"] is not None:
-            summary["result"]["artifacts"] = []
-            summary["result"]["per_request"] = []
-            summary["result"]["backend_metrics"] = {}
+        summary = task.model_copy(deep=True)
+        summary.logs.clear()
+        if summary.result is not None:
+            summary.result.artifacts.clear()
+            summary.result.per_request.clear()
+            summary.result.backend_metrics.clear()
         summaries.append(summary)
-    live_tasks = [task for task in summaries if task["status"] == "running"]
+    live_tasks = [task for task in summaries if task.status == "running"]
     if live_tasks:
         live_summaries = await asyncio.gather(
             *(asyncio.to_thread(live_summary_from_artifacts, task) for task in live_tasks)
         )
         for task, live_summary in zip(live_tasks, live_summaries, strict=True):
-            task["live_summary"] = live_summary
-    return {
-        "tasks": summaries,
-        "total": len(filtered),
-        "offset": offset,
-        "limit": limit,
-        "counts": counts,
-        "facets": facets,
-    }
+            task.live_summary = live_summary
+    return SimulationTaskListPage(
+        tasks=summaries,
+        total=len(filtered),
+        offset=offset,
+        limit=limit,
+        counts=counts,
+        facets=facets,
+    )
 
 
-async def create_task(input_data: dict[str, Any]) -> dict:
+async def create_task(request: SimulationTaskCreateRequest) -> SimulationTask:
     global pending_creates
+    request = request.model_copy(deep=True)
     async with _get_create_lock():
         pending_creates += 1
     try:
         descriptor = next(
-            (candidate for candidate in list_backends() if candidate["name"] == input_data["backend"]),
+            (candidate for candidate in list_backends() if candidate.name == request.backend),
             None,
         )
         if descriptor is None:
-            raise SimulationConfigurationError(f"Unknown simulation backend '{input_data['backend']}'")
-        preset = TRACE_PRESETS.get(input_data["trace_dataset"])
-        if preset is None:
-            raise SimulationConfigurationError(f"Unknown trace dataset '{input_data['trace_dataset']}'")
-        if input_data["backend"] not in preset["supported_backends"]:
+            raise SimulationConfigurationError(f"Unknown simulation backend '{request.backend}'")
+        dataset = trace_registry.get(request.trace_dataset)
+        if not any(item.name == request.scenario for item in descriptor.scenarios):
             raise SimulationConfigurationError(
-                f"Backend '{input_data['backend']}' does not support dataset '{input_data['trace_dataset']}'"
+                f"Backend '{request.backend}' does not support scenario '{request.scenario}'"
             )
-        if not any(item["name"] == input_data["scenario"] for item in descriptor["scenarios"]):
+        trace_formats = descriptor.capabilities.get("trace_formats")
+        if not isinstance(trace_formats, list) or dataset["trace_format"] not in trace_formats:
             raise SimulationConfigurationError(
-                f"Backend '{input_data['backend']}' does not support scenario '{input_data['scenario']}'"
+                f"Backend '{request.backend}' does not support dataset '{request.trace_dataset}'"
             )
-        trace_formats = descriptor["capabilities"].get("trace_formats")
-        if not isinstance(trace_formats, list) or preset["trace_format"] not in trace_formats:
+        if dataset["scenario"] != request.scenario:
             raise SimulationConfigurationError(
-                f"Backend '{input_data['backend']}' does not support dataset '{input_data['trace_dataset']}'"
+                f"Dataset '{request.trace_dataset}' belongs to scenario '{dataset['scenario']}'"
             )
-        if preset["scenario"] != input_data["scenario"]:
-            raise SimulationConfigurationError(
-                f"Dataset '{input_data['trace_dataset']}' belongs to scenario '{preset['scenario']}'"
-            )
-        if preset.get("source_type") == "aiperf_public_dataset":
-            if input_data["trace_path"] != preset["public_dataset"]:
+        trace_type = trace_registry.get_type(dataset["trace_format"])
+        if trace_type.externally_managed:
+            if request.trace_path != dataset["public_dataset"]:
                 raise SimulationConfigurationError(
-                    f"Dataset '{input_data['trace_dataset']}' does not match the selected public dataset"
+                    f"Dataset '{request.trace_dataset}' does not match the selected public dataset"
                 )
-        elif Path(input_data["trace_path"]).name != preset["filename"]:
+        elif Path(request.trace_path).name != dataset["filename"]:
             raise SimulationConfigurationError(
-                f"Dataset '{input_data['trace_dataset']}' does not match the selected trace file"
+                f"Dataset '{request.trace_dataset}' does not match the selected trace file"
             )
-        capabilities = descriptor["capabilities"]
-        scale_factor = float(input_data["scale_factor"])
-        format_capabilities = capabilities.get("trace_format_capabilities", {}).get(preset["trace_format"], {})
+        capabilities = descriptor.capabilities
+        format_capabilities = capabilities.get("trace_format_capabilities", {}).get(dataset["trace_format"], {})
         supports_scale_factor = format_capabilities.get(
             "supports_scale_factor",
-            preset["trace_format"] in capabilities.get("scale_factor_trace_formats", []),
+            dataset["trace_format"] in capabilities.get("scale_factor_trace_formats", []),
         )
-        if scale_factor != 1 and not supports_scale_factor:
+        if request.scale_factor != 1 and not supports_scale_factor:
             raise SimulationConfigurationError(
-                f"Backend '{input_data['backend']}' does not support scale_factor for {preset['trace_format']} datasets"
+                f"Backend '{request.backend}' does not support scale_factor for {dataset['trace_format']} datasets"
             )
-        range_start = float(input_data.get("trace_start_seconds", 0))
-        range_end = input_data.get("trace_end_seconds")
+        range_start = request.trace_start_seconds
+        range_end = request.trace_end_seconds
         supports_trace_range = format_capabilities.get(
             "supports_trace_range",
             capabilities.get("supports_trace_range", False),
@@ -382,85 +510,77 @@ async def create_task(input_data: dict[str, Any]) -> dict:
         if not supports_trace_range:
             if range_start != 0 or range_end is not None:
                 raise SimulationConfigurationError(
-                    f"Backend '{input_data['backend']}' does not support trace start/end ranges"
+                    f"Backend '{request.backend}' does not support trace start/end ranges"
                 )
         elif trace_range_mode == "duration" and range_start != 0:
-            raise SimulationConfigurationError(
-                f"Backend '{input_data['backend']}' requires trace_start_seconds to be 0"
-            )
+            raise SimulationConfigurationError(f"Backend '{request.backend}' requires trace_start_seconds to be 0")
         elif range_end is None and range_start > 0:
             raise SimulationConfigurationError(
                 "trace_end_seconds is required when trace_start_seconds is greater than zero"
             )
+        duration_seconds = request.duration_seconds
         if range_end is not None:
             await asyncio.to_thread(
-                validate_trace_range,
-                resolve_trace_path(input_data["trace_path"]),
-                preset["trace_format"],
+                trace_registry.resolve_file(request.trace_path, dataset["trace_format"]).validate_range,
                 range_start,
-                float(range_end),
+                range_end,
             )
-            input_data["duration_seconds"] = max(
-                1,
-                math.ceil((float(range_end) - range_start) / float(input_data["scale_factor"])),
-            )
+            duration_seconds = max(1, math.ceil((range_end - range_start) / request.scale_factor))
         while True:
             task_id = uuid.uuid4().hex[:8]
             if task_id not in tasks and not (task_root() / task_id).exists():
                 break
-        task = {
-            "id": task_id,
-            "name": input_data["name"],
-            "description": input_data["description"],
-            "scenario": input_data["scenario"],
-            "status": "queued",
-            "endpoint_mode": input_data.get("endpoint_mode", "external"),
-            "endpoint_namespace": input_data.get("endpoint_namespace"),
-            "endpoint_service": input_data.get("endpoint_service"),
-            "endpoint_url": input_data["endpoint_url"].rstrip("/"),
-            "model_name": input_data["model_name"],
-            "simulation": {
-                "backend": input_data["backend"],
-                "backend_options": input_data["backend_options"],
-                "duration_seconds": input_data["duration_seconds"],
-                "num_requests": None,
-                "stream": input_data["stream"],
-                "warmup_enabled": False,
-                "grace_period_seconds": 30,
-            },
-            "prompt": {
-                "type": "trace",
-                "dataset": {
-                    "name": input_data["trace_dataset"],
-                    "scenario": preset["scenario"],
-                    "tokenizer": None,
-                },
-                "trace": {
-                    "path": input_data["trace_path"],
-                    "format": preset["trace_format"],
-                    "fixed_schedule": (
-                        False if preset.get("source_type") == "aiperf_public_dataset" else input_data["fixed_schedule"]
-                    ),
-                    "timeout_seconds": input_data["trace_timeout_seconds"],
-                    "synthesis_speedup_ratio": input_data["scale_factor"],
-                    "start_seconds": input_data.get("trace_start_seconds", 0),
-                    "end_seconds": input_data.get("trace_end_seconds"),
-                },
-            },
-            "task_dir": str(task_root() / task_id),
-            "progress_percent": 0,
-            "progress_message": "Queued",
-            "logs": [],
-            "result": None,
-            "error_message": None,
-            "created_at": _now(),
-            "started_at": None,
-            "completed_at": None,
-            "owner_pid": None,
-            "owner_instance_id": None,
-        }
-        backend = get_backend(input_data["backend"])
-        await backend.validate(task)
+        task = SimulationTask(
+            id=task_id,
+            name=request.name,
+            description=request.description,
+            scenario=request.scenario,
+            status="queued",
+            endpoint_mode=request.endpoint_mode,
+            endpoint_namespace=request.endpoint_namespace,
+            endpoint_service=request.endpoint_service,
+            endpoint_url=request.endpoint_url.rstrip("/"),
+            model_name=request.model_name,
+            simulation=SimulationConfig(
+                backend=request.backend,
+                backend_options=request.backend_options,
+                duration_seconds=duration_seconds,
+                num_requests=None,
+                stream=request.stream,
+                warmup_enabled=False,
+                grace_period_seconds=30,
+            ),
+            prompt=SimulationPrompt(
+                type="trace",
+                dataset=SimulationDataset(
+                    name=request.trace_dataset,
+                    scenario=dataset["scenario"],
+                    tokenizer=None,
+                ),
+                trace=SimulationTrace(
+                    path=request.trace_path,
+                    format=dataset["trace_format"],
+                    fixed_schedule=False if trace_type.externally_managed else request.fixed_schedule,
+                    timeout_seconds=request.trace_timeout_seconds,
+                    synthesis_speedup_ratio=request.scale_factor,
+                    start_seconds=range_start,
+                    end_seconds=range_end,
+                ),
+            ),
+            task_dir=str(task_root() / task_id),
+            progress_percent=0,
+            progress_message="Queued",
+            logs=[],
+            result=None,
+            error_message=None,
+            created_at=_now(),
+            started_at=None,
+            completed_at=None,
+            owner_pid=None,
+            owner_instance_id=None,
+        )
+        backend_instance = get_backend(request.backend)
+        await backend_instance.validate(task)
         tasks[task_id] = task
         await save_task(task)
     except Exception:
@@ -475,90 +595,103 @@ async def create_task(input_data: dict[str, Any]) -> dict:
     return task
 
 
-async def rerun_task(task_id: str) -> dict:
+async def rerun_task(task_id: str) -> SimulationTask:
+    global pending_creates
     source = await load_task(task_id)
     if source is None:
         raise SimulationConfigurationError("Simulation task not found")
-    if source["status"] in {"queued", "running"}:
+    if source.status in {"queued", "running"}:
         raise SimulationConfigurationError("Cannot rerun an active simulation task")
 
-    trace = source["prompt"]["trace"]
-    dataset = source["prompt"]["dataset"]
-    simulation = source["simulation"]
-    base_name = re.sub(r" · rerun [0-9a-f]{8}$", "", source["name"])
-    rerun = await create_task(
-        {
-            "name": base_name,
-            "description": source["description"],
-            "scenario": source["scenario"],
-            "backend": simulation["backend"],
-            "endpoint_mode": source.get("endpoint_mode", "external"),
-            "endpoint_namespace": source.get("endpoint_namespace"),
-            "endpoint_service": source.get("endpoint_service"),
-            "endpoint_url": source["endpoint_url"],
-            "model_name": source["model_name"],
-            "trace_dataset": dataset["name"],
-            "trace_path": trace["path"],
-            "duration_seconds": simulation["duration_seconds"],
-            "scale_factor": trace["synthesis_speedup_ratio"],
-            "trace_start_seconds": trace.get("start_seconds", 0),
-            "trace_end_seconds": trace.get("end_seconds"),
-            "trace_timeout_seconds": trace["timeout_seconds"],
-            "fixed_schedule": trace["fixed_schedule"],
-            "stream": simulation["stream"],
-            "backend_options": copy.deepcopy(simulation["backend_options"]),
-        }
-    )
-    rerun["name"] = f"{base_name} · rerun {rerun['id']}"
-    await save_task(rerun)
+    if source.prompt.dataset.name is None:
+        raise SimulationConfigurationError("Simulation task does not reference a trace dataset")
+    base_name = re.sub(r" · rerun [0-9a-f]{8}$", "", source.name)
+    async with _get_create_lock():
+        pending_creates += 1
+    try:
+        while True:
+            rerun_id = uuid.uuid4().hex[:8]
+            if rerun_id not in tasks and not (task_root() / rerun_id).exists():
+                break
+        rerun = source.model_copy(
+            update={
+                "id": rerun_id,
+                "name": f"{base_name} · rerun {rerun_id}",
+                "status": "queued",
+                "task_dir": str(task_root() / rerun_id),
+                "progress_percent": 0,
+                "progress_message": "Queued",
+                "logs": [],
+                "result": None,
+                "error_message": None,
+                "created_at": _now(),
+                "started_at": None,
+                "completed_at": None,
+                "owner_pid": None,
+                "owner_instance_id": None,
+            },
+            deep=True,
+        )
+        await get_backend(rerun.simulation.backend).validate(rerun)
+        tasks[rerun.id] = rerun
+        await save_task(rerun)
+    except Exception:
+        if "rerun" in locals():
+            tasks.pop(rerun.id, None)
+        raise
+    finally:
+        async with _get_create_lock():
+            pending_creates -= 1
+
+    _schedule_task(rerun)
     return rerun
 
 
-async def _run_task(task: dict) -> None:
+async def _run_task(task: SimulationTask) -> None:
     cancel_event = asyncio.Event()
-    controllers[task["id"]] = cancel_event
+    controllers[task.id] = cancel_event
 
     def log(message: str) -> None:
         if not message:
             return
-        task["logs"].append(f"[{_now()}] {message}")
+        task.logs.append(f"[{_now()}] {message}")
         maximum = _positive_environment("SIMULATION_MAX_TASK_LOG_LINES", 500)
-        if len(task["logs"]) > maximum:
-            del task["logs"][: len(task["logs"]) - maximum]
+        if len(task.logs) > maximum:
+            del task.logs[: len(task.logs) - maximum]
         _queue_save(task)
 
     def progress(percent: float, message: str) -> None:
-        task["progress_percent"] = max(0, min(100, percent))
-        task["progress_message"] = message
+        task.progress_percent = max(0, min(100, percent))
+        task.progress_message = message
         _queue_save(task)
 
     context = RunContext(cancel_event=cancel_event, log=log, progress=progress)
-    task["status"] = "running"
-    task["owner_pid"] = os.getpid()
-    task["owner_instance_id"] = service_instance_id
-    task["started_at"] = _now()
-    task["progress_message"] = "Simulation running"
+    task.status = "running"
+    task.owner_pid = os.getpid()
+    task.owner_instance_id = service_instance_id
+    task.started_at = _now()
+    task.progress_message = "Simulation running"
     await save_task(task)
     try:
-        task["result"] = await get_backend(task["simulation"]["backend"]).run(task, context)
-        task["status"] = "completed"
-        task["progress_percent"] = 100
-        task["progress_message"] = "Simulation completed"
+        task.result = await get_backend(task.simulation.backend).run(task, context)
+        task.status = "completed"
+        task.progress_percent = 100
+        task.progress_message = "Simulation completed"
     except (SimulationCancelledError, asyncio.CancelledError):
-        task["status"] = "cancelled"
-        task["progress_message"] = "Simulation cancelled"
+        task.status = "cancelled"
+        task.progress_message = "Simulation cancelled"
     except Exception as error:
-        task["status"] = "failed"
-        task["progress_message"] = "Simulation failed"
-        task["error_message"] = (
+        task.status = "failed"
+        task.progress_message = "Simulation failed"
+        task.error_message = (
             str(error) if isinstance(error, SimulationError) else f"Unexpected simulation error: {error}"
         )
         if not isinstance(error, SimulationError):
-            logger.exception("Unexpected simulation task failure %s", task["id"])
+            logger.exception("Unexpected simulation task failure %s", task.id)
     finally:
-        task["completed_at"] = _now()
-        controllers.pop(task["id"], None)
-        await _await_saves(task["id"])
+        task.completed_at = _now()
+        controllers.pop(task.id, None)
+        await _await_saves(task.id)
         await save_task(task)
 
 
@@ -566,8 +699,8 @@ async def stop_task(task_id: str) -> None:
     task = await load_task(task_id)
     if task is None:
         raise SimulationConfigurationError("Simulation task not found")
-    if task["status"] not in {"queued", "running"}:
-        raise SimulationConfigurationError("Simulation task is not running")
+    if task.status not in {"queued", "running"}:
+        return
     controller = controllers.get(task_id)
     if controller is not None:
         controller.set()
@@ -575,9 +708,9 @@ async def stop_task(task_id: str) -> None:
         queued_runner = runners.pop(task_id, None)
         if queued_runner is not None:
             queued_runner.cancel()
-        task["status"] = "cancelled"
-        task["completed_at"] = _now()
-    task["progress_message"] = "Cancellation requested"
+        task.status = "cancelled"
+        task.completed_at = _now()
+    task.progress_message = "Cancellation requested"
     await save_task(task)
 
 
@@ -585,11 +718,11 @@ async def delete_task(task_id: str) -> None:
     task = await load_task(task_id)
     if task is None:
         raise SimulationConfigurationError("Simulation task not found")
-    if task_id in runners or task["status"] in {"queued", "running"}:
+    if task_id in runners or task.status in {"queued", "running"}:
         raise SimulationConfigurationError("Stop the simulation task before deleting it")
     await _await_saves(task_id)
     directory = task_root() / task_id
-    if Path(task["task_dir"]).resolve() != directory or directory.is_symlink():
+    if Path(task.task_dir).resolve() != directory or directory.is_symlink():
         raise SimulationConfigurationError("Simulation task directory is invalid")
     shutil.rmtree(directory)
     tasks.pop(task_id, None)
@@ -600,7 +733,11 @@ async def delete_task(task_id: str) -> None:
 
 async def shutdown_service() -> None:
     """Cancel active simulations and wait for their subprocesses to terminate."""
-    queued = [runner for task_id, runner in list(runners.items()) if tasks.get(task_id, {}).get("status") == "queued"]
+    queued = [
+        runner
+        for task_id, runner in list(runners.items())
+        if (task := tasks.get(task_id)) is not None and task.status == "queued"
+    ]
     for runner in queued:
         runner.cancel()
     if queued:

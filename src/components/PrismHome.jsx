@@ -538,7 +538,7 @@ const PrismHome = ({ onNavigate }) => {
                         {/* Card 6: Simulation */}
                         <button
                             type="button"
-                            onClick={() => onNavigate('simulation')}
+                            onClick={() => onNavigate('opt-simulation')}
                             className="text-left bg-slate-900/60 shadow-xl border border-slate-800/80 hover:border-violet-500/25 rounded-xl p-3.5 hover:shadow-[0_8px_30px_rgba(139,92,246,0.08)] hover:-translate-y-1 transition-all duration-300 cursor-pointer flex flex-col justify-between h-full group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500/50"
                         >
                             <div>

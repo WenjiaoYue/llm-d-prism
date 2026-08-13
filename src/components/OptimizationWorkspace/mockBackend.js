@@ -308,11 +308,6 @@ export const MOCK_REGISTRY = {
     note: 'Benchmark measurements are synthesized against a selected deployment.',
     realBackend: 'OptimalBench benchmark runner',
   },
-  simulation: {
-    level: 'mock',
-    note: 'Simulation projections are synthesized independently against a selected deployment.',
-    realBackend: 'Simulation service',
-  },
   'performance-tco': {
     level: 'mock',
     note: 'TCO uses an illustrative GPU rate card; Pareto status and agent recommendation are local.',
