@@ -13,6 +13,7 @@ from llm_d_bench.deploy.run_store import JsonDeploymentRunStore
 from llm_d_bench.deploy.runtime.composition import (
     RuntimeConfigurationError,
     build_deployment_service_from_environment,
+    resolve_deployment_source,
 )
 from llm_d_bench.deploy.worker import DeploymentRunWorker
 
@@ -22,23 +23,37 @@ _worker: DeploymentRunWorker | None = None
 _refresh_task: asyncio.Task[None] | None = None
 
 
-def _deployment_worker() -> DeploymentRunWorker:
+def _deployment_worker(run=None) -> DeploymentRunWorker:
     global _worker
-    if _worker is not None:
+    source = run.provenance.get("deployment_source") if run else None
+    resolved_repository = source.get("resolved_repository") if isinstance(source, dict) else None
+    if not resolved_repository:
+        if _worker is not None:
+            return _worker
+        configured = build_deployment_service_from_environment()
+        if configured is None:
+            raise RuntimeConfigurationError("local Deploy runtime is disabled")
+        service, _catalog = configured
+        _worker = DeploymentRunWorker(_store, service)
         return _worker
-    configured = build_deployment_service_from_environment()
+    configured = build_deployment_service_from_environment({"LLM_D_ROOT": str(resolved_repository)})
     if configured is None:
         raise RuntimeConfigurationError("local Deploy runtime is disabled")
     service, _catalog = configured
-    _worker = DeploymentRunWorker(_store, service)
-    return _worker
+    return DeploymentRunWorker(_store, service)
+
+
+def _worker_for_run(run_id: str) -> DeploymentRunWorker:
+    run = _store.get_run(run_id)
+    if run is None:
+        raise ValueError("deployment run not found")
+    return _deployment_worker(run)
 
 
 async def _refresh_deployment_records() -> None:
     while True:
         await asyncio.sleep(300)
-        worker = _deployment_worker()
-        refreshes = [worker.refresh_run_executions(run.id) for run in _store.list_runs()]
+        refreshes = [_worker_for_run(run.id).refresh_run_executions(run.id) for run in _store.list_runs()]
         if refreshes:
             await asyncio.gather(*refreshes, return_exceptions=True)
 
@@ -61,8 +76,12 @@ async def stop_deployment_record_refresh() -> None:
 @router.post("/runs")
 async def create_run(request: DeploymentRunCreateRequest):
     try:
-        worker = _deployment_worker()
+        deployment_source = request.provenance.get("deployment_source")
+        if deployment_source is not None and not isinstance(deployment_source, dict):
+            raise ValueError("provenance.deployment_source must be an object")
+        request.provenance["deployment_source"] = resolve_deployment_source(deployment_source)
         run = DeploymentPlanService(_store).create_run(request)
+        worker = _deployment_worker(run)
     except (RuntimeConfigurationError, ValueError) as error:
         raise HTTPException(status_code=503, detail=str(error)) from error
     asyncio.create_task(worker.execute_run(run.id))
@@ -105,7 +124,7 @@ async def get_case(run_id: str, case_id: str):
 @router.post("/runs/{run_id}/cases/{case_id}/refresh")
 async def refresh_case(run_id: str, case_id: str):
     try:
-        execution = await _deployment_worker().refresh_case_execution(run_id, case_id)
+        execution = await _worker_for_run(run_id).refresh_case_execution(run_id, case_id)
     except ValueError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
     return _case_response(_store.get_case(run_id, case_id), execution)
@@ -114,7 +133,7 @@ async def refresh_case(run_id: str, case_id: str):
 @router.post("/runs/{run_id}/cases/{case_id}/stop")
 async def stop_case(run_id: str, case_id: str):
     try:
-        case, execution = await _deployment_worker().stop_case(run_id, case_id)
+        case, execution = await _worker_for_run(run_id).stop_case(run_id, case_id)
     except ValueError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
     return _case_response(case, execution)
@@ -123,7 +142,7 @@ async def stop_case(run_id: str, case_id: str):
 @router.post("/runs/{run_id}/cases/{case_id}/restart")
 async def restart_case(run_id: str, case_id: str):
     try:
-        case = await _deployment_worker().restart_case(run_id, case_id)
+        case = await _worker_for_run(run_id).restart_case(run_id, case_id)
     except ValueError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
     return {"case": case}
@@ -132,7 +151,7 @@ async def restart_case(run_id: str, case_id: str):
 @router.post("/runs/{run_id}/cases/{case_id}/clean")
 async def clean_case(run_id: str, case_id: str):
     try:
-        case, execution = await _deployment_worker().clean_case(run_id, case_id)
+        case, execution = await _worker_for_run(run_id).clean_case(run_id, case_id)
     except ValueError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
     return _case_response(case, execution)

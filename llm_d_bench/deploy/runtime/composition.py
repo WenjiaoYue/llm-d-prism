@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import re
+import subprocess
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -22,6 +23,60 @@ from llm_d_bench.deploy.providers.optimized_baseline import (
 )
 class RuntimeConfigurationError(ValueError):
     """Raised when an explicitly enabled runtime has invalid configuration."""
+
+
+def resolve_deployment_source(source: Mapping[str, object] | None) -> dict[str, object]:
+    """Resolve a GitHub source URL to a checked-out local Guide tree."""
+    resolved = dict(source or {})
+    repository = str(resolved.get("repository") or "").strip()
+    if not repository:
+        return resolved
+    github_match = re.fullmatch(
+        r"https://github\.com/(?P<owner>[A-Za-z0-9_.-]+)/(?P<repository>[A-Za-z0-9_.-]+?)(?:\.git)?/?",
+        repository,
+    )
+    if github_match is None:
+        return resolved
+    repository_name = github_match.group("repository")
+    checkout = Path.home() / ".tmp" / repository_name
+    branch = str(resolved.get("branch") or "main").strip()
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]*", branch) or ".." in branch:
+        raise RuntimeConfigurationError("deployment source branch is invalid")
+    checkout.parent.mkdir(parents=True, exist_ok=True)
+    if (checkout / ".git").is_dir():
+        _run_git(checkout, "fetch", "origin", "--prune")
+    elif checkout.exists():
+        raise RuntimeConfigurationError(f"deployment source cache path is not a Git repository: {checkout}")
+    else:
+        _run_git(checkout.parent, "clone", repository, str(checkout))
+    try:
+        _run_git(checkout, "checkout", "--force", branch)
+    except RuntimeConfigurationError:
+        _run_git(checkout, "checkout", "--force", "--track", f"origin/{branch}")
+    resolved.update(
+        {
+            "repository": repository,
+            "branch": branch,
+            "resolved_repository": str(checkout),
+            "resolved_from": "github",
+        }
+    )
+    return resolved
+
+
+def _run_git(cwd: Path, *arguments: str) -> None:
+    result = subprocess.run(
+        ["git", *arguments],
+        cwd=cwd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        check=False,
+    )
+    if result.returncode:
+        detail = (result.stderr or result.stdout).strip()
+        raise RuntimeConfigurationError(f"unable to prepare deployment source: {detail or 'git command failed'}")
 
 
 DEFAULT_RUNTIME_ENVIRONMENT = {
