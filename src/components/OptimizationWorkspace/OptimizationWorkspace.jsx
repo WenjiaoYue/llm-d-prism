@@ -631,10 +631,10 @@ export default function OptimizationStage({ stageView, onNavigateBack, onNavigat
                     <div className="flex items-center gap-2 text-xs text-slate-400">
                         <button onClick={() => onNavigate?.('optimization-workspace')} className="hover:text-slate-200 cursor-pointer">Deploy workflow</button>
                         <ChevronRight className="w-3 h-3 text-slate-600" />
-                        <span className="font-mono">{stage.parallel ? 'Independent tool' : `Step ${stage.step}`}</span>
+                        <span className="font-mono">{stage.id === 'simulation' ? 'Simulation' : stage.parallel ? 'Independent tool' : `Step ${stage.step}`}</span>
                         <span className="text-slate-600">·</span>
                         <span>{stage.group}</span>
-                        {stage.parallel && <Badge tone="violet" size="xs" className="font-mono">parallel branch</Badge>}
+                        {stage.parallel && stage.id !== 'simulation' && <Badge tone="violet" size="xs" className="font-mono">parallel branch</Badge>}
                         {stage.agent && <Badge tone="info" size="xs" className="font-mono ml-1">agent?</Badge>}
                         <MockChip stepId={stage.id} />
                     </div>
@@ -673,7 +673,7 @@ export default function OptimizationStage({ stageView, onNavigateBack, onNavigat
                     <span className="text-xs text-slate-500">
                         {stage.id === 'deployment' ? 'Choose either independent evaluation branch'
                             : stage.id === 'benchmark' ? 'Independent branch · output can feed Performance & TCO'
-                                : stage.id === 'simulation' ? 'Independent branch · no required next step'
+                                : stage.id === 'simulation' ? 'No required next step'
                                     : next ? 'Next step in the flow' : 'Final step'}
                     </span>
                     {stage.id === 'deployment' ? (
@@ -720,7 +720,7 @@ export function OptimizationOverview({ onNavigateBack, onNavigate, onToggleMobil
                     <div className="text-sm text-slate-300 space-y-1">
                         <p className="font-semibold text-amber-300">Prototype — backend is mocked</p>
                         <p className="text-slate-400">
-                            Define → source candidates → deploy → Benchmark / Simulation (parallel) → analyze Benchmark data. Each function has its own tab.
+                            Define → source candidates → deploy → Benchmark / Simulation → analyze Benchmark data. Each function has its own tab.
                             Missing backends are stubbed in <code className="text-slate-300 font-mono text-xs">mockBackend.js</code>;
                             hover a stage tag to see the real backend it stands in for.
                         </p>
@@ -758,7 +758,7 @@ export function OptimizationOverview({ onNavigateBack, onNavigate, onToggleMobil
                                 <div className="min-w-0 flex-1">
                                     <div className="flex items-center gap-2">
                                         <span className="text-[11px] font-mono text-slate-500">{s.parallel ? 'Independent tool' : `Step ${s.step}`}</span>
-                                        {s.parallel && <Badge tone="violet" size="xs" className="font-mono">parallel</Badge>}
+                                        {s.parallel && s.id !== 'simulation' && <Badge tone="violet" size="xs" className="font-mono">parallel</Badge>}
                                         {s.agent && <Badge tone="info" size="xs" className="font-mono">agent?</Badge>}
                                         <MockChip stepId={s.id} />
                                     </div>

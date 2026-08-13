@@ -98,7 +98,7 @@ export function InstallClusterStackModal({ isOpen, namespace, onClose, onOperati
         <Modal
             isOpen={isOpen}
             onClose={installing ? undefined : onClose}
-            title="Install monitoring stack"
+            title="Install observability stack"
             subtitle="Preflight must pass before installation can begin."
             size="lg"
             footer={footer}
@@ -120,23 +120,21 @@ export function InstallClusterStackModal({ isOpen, namespace, onClose, onOperati
                     <ToggleGroup
                         options={[
                             { value: 'central', label: 'Central (recommended)' },
-                            { value: 'individual', label: 'Individual' },
+                            { value: 'individual', label: 'Individual', disabled: true },
                         ]}
                         value={request.mode}
                         onChange={(mode) => updateRequest({ mode })}
                         fullWidth
                     />
-                    {request.mode === 'individual' && (
-                        <p className="mt-2 text-xs text-theme-muted">
-                            Workload namespaces must still be configured with the monitoring-ns label.
-                        </p>
-                    )}
+                    <p className="mt-2 text-xs text-theme-muted">
+                        Individual mode is not yet available.
+                    </p>
                 </div>
                 <Checkbox
                     checked={request.enable_tls}
                     onChange={(event) => updateRequest({ enable_tls: event.target.checked })}
                     label="Enable TLS"
-                    disabled={checking || installing}
+                    disabled
                 />
 
                 {error && (

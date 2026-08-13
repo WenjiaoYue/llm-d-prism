@@ -143,7 +143,7 @@ export default function ClusterMonitoringStackDashboard({ onNavigateBack, onTogg
             <div className="absolute bottom-0 -right-1/4 w-1/2 h-1/2 bg-emerald-600/20 rounded-full blur-3xl pointer-events-none animate-pulse" style={{ animationDelay: '2s' }} />
 
             <WellLitHeader
-                pageTitle="Monitoring"
+                pageTitle="Observability"
                 badgeLabel="Cluster operator"
                 onNavigateBack={onNavigateBack}
                 onToggleMobileNav={onToggleMobileNav}
@@ -169,7 +169,7 @@ export default function ClusterMonitoringStackDashboard({ onNavigateBack, onTogg
                                     <div>
                                         <h1 className="text-xl font-bold tracking-tight text-white">Cluster observability control plane</h1>
                                         <p className="mt-2 max-w-2xl text-xs leading-relaxed text-slate-300">
-                                            Continuously verifies the Prometheus and Grafana stack, its operators, CRDs, and llm-d dashboards. Missing infrastructure can be installed through a guarded preflight workflow.
+                                            Continuously verifies the cluster-level Prometheus and Grafana stack, its operators, CRDs, and llm-d dashboards. Missing infrastructure can be installed through a guarded preflight workflow. Per-deployment llm-d instance monitoring is planned separately.
                                         </p>
                                     </div>
                                 </div>
@@ -190,9 +190,9 @@ export default function ClusterMonitoringStackDashboard({ onNavigateBack, onTogg
                             <div className="absolute right-3 top-3 text-cyan-400/20">
                                 <Sparkles className="h-5 w-5" />
                             </div>
-                            <SectionLabel tone="sky">Monitoring target</SectionLabel>
+                            <SectionLabel tone="sky">Observability target</SectionLabel>
                             <div className="flex-1">
-                                <Label htmlFor="monitoring-namespace">Monitoring namespace</Label>
+                                <Label htmlFor="monitoring-namespace">Observability namespace</Label>
                                 <Input
                                     id="monitoring-namespace"
                                     value={namespaceInput}
@@ -213,9 +213,9 @@ export default function ClusterMonitoringStackDashboard({ onNavigateBack, onTogg
                 <section>
                     <div className="mb-3 flex items-end justify-between gap-4">
                         <div>
-                            <SectionLabel tone="violet">Monitoring services</SectionLabel>
+                            <SectionLabel tone="violet">Observability services</SectionLabel>
                             <p className="text-xs text-slate-500">
-                                Manage cluster-level observability separately from monitored llm-d deployments.
+                                Cluster-wide observability stack, managed separately from per-deployment llm-d instance monitoring.
                             </p>
                         </div>
                         <span className="hidden text-[10px] font-mono uppercase tracking-wider text-slate-600 sm:block">
@@ -283,7 +283,7 @@ export default function ClusterMonitoringStackDashboard({ onNavigateBack, onTogg
                                     <AlertOctagon className="h-5 w-5 text-red-300" />
                                 </span>
                                 <div>
-                                    <div className="text-sm font-bold text-red-200">Monitoring service is not responding normally</div>
+                                    <div className="text-sm font-bold text-red-200">Observability service is not responding normally</div>
                                     <p className="mt-1 text-xs leading-relaxed text-red-200/75">
                                         {status.error.message}
                                         {snapshot && ' The last successful snapshot is shown below and may be stale.'}
@@ -310,7 +310,7 @@ export default function ClusterMonitoringStackDashboard({ onNavigateBack, onTogg
                                 </span>
                                 <div>
                                     <div className="text-sm font-bold text-emerald-200">
-                                        Cluster monitoring stack installed successfully
+                                        Cluster observability stack installed successfully
                                     </div>
                                     <p className="mt-1 text-xs text-emerald-200/70">
                                         Prometheus and Grafana in <span className="font-mono">{installSuccess.namespace}</span> passed readiness verification.
@@ -354,7 +354,7 @@ export default function ClusterMonitoringStackDashboard({ onNavigateBack, onTogg
                                 </span>
                                 <div>
                                     <div className="flex flex-wrap items-center gap-2">
-                                        <span className="text-sm font-bold text-white">Monitoring is not fully operational</span>
+                                        <span className="text-sm font-bold text-white">Observability stack is not fully operational</span>
                                         <Badge
                                             tone={snapshot.status === 'absent' || snapshot.status === 'unsupported' ? 'warning' : 'danger'}
                                             size="xs"
@@ -384,7 +384,7 @@ export default function ClusterMonitoringStackDashboard({ onNavigateBack, onTogg
                 )}
 
                 {status.loading && !snapshot ? (
-                    <LoadingState label="Discovering monitoring infrastructure…" />
+                    <LoadingState label="Discovering observability infrastructure…" />
                 ) : snapshot ? (
                     <>
                         <ClusterStackSummary snapshot={snapshot} operation={operation} />
@@ -399,9 +399,9 @@ export default function ClusterMonitoringStackDashboard({ onNavigateBack, onTogg
                             <div className="relative overflow-hidden rounded-2xl border border-cyan-500/20 bg-gradient-to-br from-cyan-950/40 via-slate-900/80 to-slate-950 p-2 shadow-xl">
                                 <EmptyState
                                     icon={<CloudCog className="h-10 w-10" />}
-                                    title="Monitoring stack is not installed"
+                                    title="Observability stack is not installed"
                                     message="Run mandatory preflight checks, review the installation plan, then install Prometheus and Grafana infrastructure."
-                                    action={<Button onClick={() => setInstallOpen(true)}>Install monitoring stack</Button>}
+                                    action={<Button onClick={() => setInstallOpen(true)}>Install observability stack</Button>}
                                 />
                             </div>
                         )}
@@ -410,7 +410,7 @@ export default function ClusterMonitoringStackDashboard({ onNavigateBack, onTogg
                             <div className="relative overflow-hidden rounded-2xl border border-amber-500/20 bg-gradient-to-br from-amber-950/30 via-slate-900/80 to-slate-950 p-2 shadow-xl">
                                 <EmptyState
                                     icon={<AlertTriangle className="h-10 w-10" />}
-                                    title="Monitoring stack is degraded"
+                                    title="Observability stack is degraded"
                                     message="Review component diagnostics and refresh after resolving the underlying resources. Reinstallation is not available for an existing release."
                                     action={<Button variant="outline" onClick={refreshStatus}>Refresh status</Button>}
                                 />

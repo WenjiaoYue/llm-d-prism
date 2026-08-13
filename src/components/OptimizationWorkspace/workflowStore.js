@@ -25,7 +25,7 @@ export const STAGES = [
     { id: 'search-candidates', view: 'opt-search', label: 'Plan Deployment', step: '2', group: 'Configure', agent: true },
     { id: 'deployment', view: 'opt-deploy', label: 'Deploy Service', step: '3', group: 'Deploy', agent: false },
     { id: 'benchmark', view: 'opt-benchmark', label: 'Benchmark', group: 'Independent tool after deployment', agent: false, parallel: true },
-    { id: 'simulation', view: 'opt-simulation', label: 'Simulation', group: 'Independent tool after deployment', agent: false, parallel: true },
+    { id: 'simulation', view: 'opt-simulation', label: 'Simulation', group: 'stress test by trace replay', agent: false, parallel: true },
     { id: 'performance-tco', view: 'opt-performance', label: 'Performance & TCO', step: '5', group: 'Analyze benchmark data', agent: true },
 ];
 

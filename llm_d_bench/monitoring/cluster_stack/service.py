@@ -9,6 +9,7 @@ from pathlib import Path
 from llm_d_bench.monitoring.kubernetes import CommandRunner
 
 from .discovery import discover_cluster_stack
+from .repo import repo_root
 from .errors import ClusterStackError
 from .models import (
     ClusterStackInstallRequest,
@@ -30,30 +31,28 @@ def validate_namespace(value: str) -> str:
     return value
 
 
-def installer_path() -> Path | None:
-    root_value = os.getenv("LLM_D_REPO_ROOT")
-    if not root_value:
+async def installer_path() -> Path | None:
+    root = await repo_root()
+    if root is None:
         return None
-    root = Path(root_value).expanduser().resolve()
     path = (root / "guides/recipes/observability/install-prometheus-grafana.sh").resolve()
     if not path.is_relative_to(root):
         return None
     return path
 
 
-def dashboards_dir() -> Path | None:
-    root_value = os.getenv("LLM_D_REPO_ROOT")
-    if not root_value:
+async def dashboards_dir() -> Path | None:
+    root = await repo_root()
+    if root is None:
         return None
-    root = Path(root_value).expanduser().resolve()
     path = (root / "guides/recipes/observability/grafana/dashboards").resolve()
     if not path.is_relative_to(root):
         return None
     return path
 
 
-def expected_dashboard_names() -> list[str]:
-    path = dashboards_dir()
+async def expected_dashboard_names() -> list[str]:
+    path = await dashboards_dir()
     if path is None or not path.is_dir():
         return []
     return sorted(entry.stem for entry in path.glob("*.json"))
@@ -62,7 +61,7 @@ def expected_dashboard_names() -> list[str]:
 async def get_status(namespace: str) -> ClusterStackStatusResponse:
     namespace = validate_namespace(namespace)
     snapshot = await discover_cluster_stack(
-        namespace, runner, expected_dashboards=expected_dashboard_names()
+        namespace, runner, expected_dashboards=await expected_dashboard_names()
     )
     active = operations.active_id(snapshot.cluster.context, namespace)
     if active:
@@ -76,12 +75,12 @@ async def get_status(namespace: str) -> ClusterStackStatusResponse:
 async def verify_status(namespace: str) -> ClusterStackStatusResponse:
     """Read status without overlaying the operation currently being verified."""
     return await discover_cluster_stack(
-        validate_namespace(namespace), runner, expected_dashboards=expected_dashboard_names()
+        validate_namespace(namespace), runner, expected_dashboards=await expected_dashboard_names()
     )
 
 
 async def preflight(request: ClusterStackInstallRequest) -> ClusterStackPreflightResponse:
-    path = installer_path()
+    path = await installer_path()
     kubectl_available = runner.executable("kubectl") is not None
     helm_available = runner.executable("helm") is not None
     installer_available = path is not None and path.is_file() and os.access(path, os.X_OK)
@@ -164,7 +163,7 @@ async def install(
             )
         raise ClusterStackError("PREFLIGHT_FAILED", "Monitoring installation preflight failed", status_code=400)
     snapshot = await get_status(request.namespace)
-    script = installer_path()
+    script = await installer_path()
     if script is None:
         raise ClusterStackError("PREFLIGHT_FAILED", "llm-d monitoring installer is unavailable", status_code=400)
     try:
