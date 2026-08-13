@@ -37,8 +37,8 @@ class DeploymentPlanService:
         root_case_id = case.parent_case_id or case.id
         attempts = [item for item in run.cases if (item.parent_case_id or item.id) == root_case_id]
         latest = max(attempts, key=lambda item: item.attempt)
-        if latest.id != case.id or case.status != DeploymentCaseStatus.FAILED:
-            raise ValueError("only the latest failed deployment case may be retried")
+        if latest.id != case.id or case.status not in {DeploymentCaseStatus.FAILED, DeploymentCaseStatus.STOPPED}:
+            raise ValueError("only the latest stopped or failed deployment case may be retried")
         retry = case.model_copy(
             update={
                 "id": None,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 import shutil
 from collections.abc import Awaitable, Callable
@@ -29,17 +30,18 @@ class OptimizedBaselineGuidePolicy:
     guide_root: Path
     overlay_path: Path
     router_values_path: Path
-    direct_service_path: Path
     router_chart: str
     router_chart_version: str
     router_release_name: str
     model_deployment_name: str
-    direct_service_name: str
+    endpoint_service_name: str
+    endpoint_service_port: int
     model_token_file: Path | None = None
     rendered_overlay_root: Path = Path()
     proxy_environment: dict[str, str] = field(default_factory=dict)
     retain_namespace_on_failure: bool = False
     readiness_timeout_seconds: int = 900
+    docker_path: Path | None = None
 
 
 class OptimizedBaselineGuideAdapter(GuideAdapter):
@@ -59,6 +61,11 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
     def discover(self) -> GuideDefinition:
         return self._definition
 
+    def register_restored_namespace(self, namespace: str) -> None:
+        register = getattr(self._command_runner, "register_restored_namespace", None)
+        if callable(register):
+            register(namespace)
+
     def validate_inputs(
         self,
         definition: GuideDefinition,
@@ -68,7 +75,7 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
         if definition.guide_id != self._definition.guide_id:
             return ValidationResult(accepted=False, reasons=["unsupported_guide_mapping"])
         try:
-            deployment, _model_name = self._deployment_parameters(overrides)
+            deployment, _model_name, _runtime = self._deployment_parameters(overrides)
         except (TypeError, ValueError) as error:
             return ValidationResult(accepted=False, reasons=[f"invalid deployment override: {error}"])
         if any(value is not None and value <= 0 for value in deployment.values()):
@@ -88,23 +95,21 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
             self._policy.guide_root,
             self._policy.overlay_path,
             self._policy.router_values_path,
-            self._policy.direct_service_path,
         )
-        if not all(path.exists() and path.is_relative_to(self._policy.guide_root) for path in required_paths[:-1]):
+        if not all(path.exists() and path.is_relative_to(self._policy.guide_root) for path in required_paths):
             return ValidationResult(accepted=False, reasons=["registered_guide_artifact_missing"])
-        if not self._policy.direct_service_path.is_file():
-            return ValidationResult(accepted=False, reasons=["registered_direct_service_missing"])
         return ValidationResult(accepted=True)
 
     async def render(self, definition: GuideDefinition, overrides: dict[str, Any]) -> GuideDeploymentArtifact:
         if definition.guide_id != self._definition.guide_id:
             raise ValueError("adapter cannot render a different guide")
-        deployment, model_id = self._deployment_parameters(overrides)
-        rendered_overlay = self._render_overlay(deployment, model_id)
+        deployment, model_id, runtime = self._deployment_parameters(overrides)
+        if runtime["image_mode"] == "build-from-source":
+            await self._build_image(runtime["build_source_url"], runtime["image"])
+        rendered_overlay = self._render_overlay(deployment, model_id, runtime)
         contents = {
             "overlay": _tree_checksum(self._policy.overlay_path),
             "router_values": self._policy.router_values_path.read_text(encoding="utf-8"),
-            "direct_service": self._policy.direct_service_path.read_text(encoding="utf-8"),
         }
         manifest_checksum = stable_hash(contents)
         return GuideDeploymentArtifact(
@@ -157,11 +162,6 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
             status, stdout, stderr = await self._command_runner(command)
             if status != 0:
                 raise RuntimeError((stderr or stdout or "registered guide deployment failed").strip())
-        plan.append(["kubectl", "apply", "--namespace", namespace, "--filename", str(self._policy.direct_service_path)])
-        for command in plan[-1:]:
-            status, stdout, stderr = await self._command_runner(command)
-            if status != 0:
-                raise RuntimeError((stderr or stdout or "registered guide deployment failed").strip())
         execution = {"namespace": namespace, "artifact_hash": artifact.artifact_hash}
         take_evidence_refs = getattr(self._command_runner, "take_evidence_refs", None)
         if callable(take_evidence_refs):
@@ -184,7 +184,10 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
         )
         if status != 0:
             return ValidationResult(accepted=False, reasons=[(stderr or stdout or "deployment_not_ready").strip()])
-        endpoint_url = f"http://{self._policy.direct_service_name}.{namespace}.svc:8000"
+        endpoint_url = (
+            f"http://{self._policy.endpoint_service_name}.{namespace}.svc:"
+            f"{self._policy.endpoint_service_port}"
+        )
         smoke_test = getattr(self._command_runner, "endpoint_smoke_test", None)
         if not callable(smoke_test):
             return ValidationResult(accepted=False, reasons=["registered guide runner cannot smoke test the endpoint"])
@@ -192,7 +195,7 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
         if smoke_result is not None:
             return ValidationResult(accepted=False, reasons=[str(smoke_result)])
         execution["endpoint_url"] = endpoint_url
-        execution["endpoint_classification"] = "real_model_direct_endpoint"
+        execution["endpoint_classification"] = "routed_guide_endpoint"
         return ValidationResult(accepted=True)
 
     async def diagnostics(self, execution: dict[str, Any]) -> dict[str, Any]:
@@ -216,6 +219,14 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
             "captured_at": datetime.now(timezone.utc).isoformat(),
         }
 
+    async def stop(self, execution: dict[str, Any], artifact: GuideDeploymentArtifact) -> dict[str, Any]:
+        namespace = str(execution["namespace"])
+        status, stdout, stderr = await self._command_runner([
+            "kubectl", "scale", f"deployment/{self._policy.model_deployment_name}", "--namespace", namespace,
+            "--replicas=0",
+        ])
+        return {"stopped": status == 0, "output": stdout, "error": stderr or None}
+
     async def rollback(self, execution: dict[str, Any], artifact: GuideDeploymentArtifact) -> dict[str, Any]:
         namespace = str(execution["namespace"])
         status, stdout, stderr = await self._command_runner(
@@ -223,9 +234,11 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
         )
         return {"rolled_back": status == 0, "output": stdout, "error": stderr or None}
 
-    async def cleanup(self, execution: dict[str, Any], artifact: GuideDeploymentArtifact) -> dict[str, Any]:
+    async def cleanup(
+        self, execution: dict[str, Any], artifact: GuideDeploymentArtifact, *, force: bool = False
+    ) -> dict[str, Any]:
         namespace = str(execution["namespace"])
-        if self._policy.retain_namespace_on_failure:
+        if self._policy.retain_namespace_on_failure and not force:
             return {"cleaned_up": False, "retained": True, "output": "", "error": None}
         status, stdout, stderr = await self._command_runner(
             ["kubectl", "delete", "namespace", namespace, "--wait=false"]
@@ -248,18 +261,17 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
             {
                 "overlay": _tree_checksum(self._policy.overlay_path),
                 "router_values": self._policy.router_values_path.read_text(encoding="utf-8"),
-                "direct_service": self._policy.direct_service_path.read_text(encoding="utf-8"),
             }
         )
         if artifact.manifest_checksum != current_checksum:
             raise ValueError("artifact manifest content drift detected before deployment")
 
-    def _render_overlay(self, deployment: dict[str, int | None], model_id: str) -> Path:
+    def _render_overlay(self, deployment: dict[str, int | None], model_id: str, runtime: dict[str, str]) -> Path:
+        image = runtime["image"]
+        served_model = runtime["mounted_model_path"] or model_id
         rendered_overlay = (
             self._policy.rendered_overlay_root
-            / stable_hash({"guide": self._definition.content_hash})
-            / stable_hash({"deployment": deployment, "model_id": model_id})
-            / "vllm"
+            / f"llm-d-bench-{stable_hash({'guide': self._definition.content_hash, 'deployment': deployment, 'model_id': model_id, 'runtime': runtime})}"
         )
         if rendered_overlay.exists():
             shutil.rmtree(rendered_overlay)
@@ -269,29 +281,40 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
         claim_path = rendered_overlay / "resource-claim-template.yaml"
         patch = patch_path.read_text(encoding="utf-8")
         patch = re.sub(r"(?m)^(\s*replicas:)\s*\d+", rf"\g<1> {deployment['replicas']}", patch, count=1)
-        patch = re.sub(r"(?m)^(\s*--model=)\S+", rf"\g<1>{model_id}", patch, count=1)
-        replacement = f"--tensor-parallel-size={deployment['tensor_parallel_size']}"
-        patch = re.sub(r"--tensor-parallel-size=\d+", replacement, patch, count=1)
-        tp_line = re.search(r"(?m)^(?P<indent>\s*)--tensor-parallel-size=\d+ \\$", patch)
-        if tp_line is None:
-            raise ValueError("registered vLLM patch is missing tensor parallelism arguments")
-        indent = tp_line.group("indent")
-        continuation = chr(92)
-        optional_arguments = []
+        model_argument = re.search(r'(?m)^(?P<indent>\s*)-\s+["\'](?P<model>[^"\']+)["\']$', patch)
+        if model_argument is None:
+            raise ValueError("registered vLLM patch is missing the positional model argument")
+        indent = model_argument.group("indent")
+        patch = f"{patch[:model_argument.start('model')]}{served_model}{patch[model_argument.end('model'):]}"
+        model_argument = re.search(r'(?m)^(?P<indent>\s*)-\s+["\'](?P<model>[^"\']+)["\']$', patch)
+        if model_argument is None:
+            raise ValueError("rendered vLLM patch is missing the positional model argument")
+        optional_arguments = [f'{indent}- "--tensor-parallel-size={deployment["tensor_parallel_size"]}"']
         if deployment["max_num_seqs"] is not None:
-            optional_arguments.append(f"{indent}--max-num-seqs={deployment['max_num_seqs']} {continuation}")
+            optional_arguments.append(f'{indent}- "--max-num-seqs={deployment["max_num_seqs"]}"')
         if deployment["max_model_len"] is not None:
-            optional_arguments.append(f"{indent}--max-model-len={deployment['max_model_len']} {continuation}")
-        if optional_arguments:
-            patch = patch[:tp_line.end()] + f"\n{'\n'.join(optional_arguments)}" + patch[tp_line.end():]
+            optional_arguments.append(f'{indent}- "--max-model-len={deployment["max_model_len"]}"')
+        patch = patch[:model_argument.end()] + f"\n{'\n'.join(optional_arguments)}" + patch[model_argument.end():]
+        if runtime["mount_host_path"]:
+            patch = self._inject_model_cache_mount(patch, runtime["mount_host_path"])
         patch = self._inject_model_environment(patch)
         patch_path.write_text(patch, encoding="utf-8")
+        image_path = rendered_overlay / "kustomization.yaml"
+        image_config = image_path.read_text(encoding="utf-8")
+        image_name, image_tag = _image_parts(image)
+        image_path.write_text(
+            f"{image_config.rstrip()}\n\nimages:\n  - name: ghcr.io/llm-d/llm-d-xpu\n"
+            f"    newName: {image_name}\n    newTag: {image_tag}\n",
+            encoding="utf-8",
+        )
         claim = claim_path.read_text(encoding="utf-8")
         claim = re.sub(r"(?m)^(\s*count:)\s*\d+", rf"\g<1> {deployment['accelerator_count']}", claim, count=1)
         claim_path.write_text(claim, encoding="utf-8")
         return rendered_overlay.resolve()
 
-    def _deployment_parameters(self, overrides: dict[str, Any]) -> tuple[dict[str, int | None], str]:
+    def _deployment_parameters(
+        self, overrides: dict[str, Any]
+    ) -> tuple[dict[str, int | None], str, dict[str, str]]:
         """Map Configuration content to the registered Guide's render parameters."""
         model = overrides.get("model")
         decode = overrides.get("decode")
@@ -299,6 +322,30 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
             raise ValueError("configuration content requires model.name")
         if not isinstance(decode, dict):
             raise ValueError("optimized-baseline configuration requires decode values")
+        runtime = overrides.get("runtime")
+        if not isinstance(runtime, dict):
+            raise ValueError("configuration content requires runtime.image")
+        image = runtime.get("image")
+        image_mode = runtime.get("imageMode")
+        if not isinstance(image, str) or not image or not isinstance(image_mode, str):
+            raise ValueError("runtime.image and runtime.imageMode are required")
+        _image_parts(image)
+        build_source_url = runtime.get("buildSourceUrl")
+        mount_path = runtime.get("mountPath", "")
+        mount_model_name = runtime.get("mountModelName", "")
+        if not isinstance(mount_path, str) or not isinstance(mount_model_name, str):
+            raise ValueError("runtime mount values must be strings")
+        if bool(mount_path) != bool(mount_model_name):
+            raise ValueError("runtime.mountPath and runtime.mountModelName must be provided together")
+        if mount_path and (not mount_path.startswith("/") or "\n" in mount_path or "\r" in mount_path):
+            raise ValueError("runtime.mountPath must be an absolute host path")
+        if mount_model_name and ("/" in mount_model_name or mount_model_name in {".", ".."}):
+            raise ValueError("runtime.mountModelName must be a single directory name")
+        if image_mode == "build-from-source":
+            if not isinstance(build_source_url, str) or not re.fullmatch(r"https?://[^\s]+(?:\.git)?", build_source_url):
+                raise ValueError("runtime.buildSourceUrl must be an HTTP(S) Git URL")
+        elif image_mode != "use-upstream-image":
+            raise ValueError("runtime.imageMode must be use-upstream-image or build-from-source")
         replicas = decode.get("replicaCount")
         tensor_parallel_size = decode.get("tensorParallelSize")
         if isinstance(replicas, bool) or not isinstance(replicas, int):
@@ -314,7 +361,32 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
                 "max_model_len": _optional_positive_integer(decode, "maxModelLen"),
             },
             model["name"],
+            {
+                "image": image,
+                "image_mode": image_mode,
+                "build_source_url": build_source_url or "",
+                "mount_host_path": mount_path,
+                "mounted_model_path": f"/model-cache/{mount_model_name}" if mount_model_name else "",
+            },
         )
+
+    async def _build_image(self, source_url: str, target_image: str) -> None:
+        docker_path = self._policy.docker_path
+        if docker_path is None or not docker_path.is_file():
+            raise ValueError("Docker is required to build an image from source")
+        process = await asyncio.create_subprocess_exec(
+            str(docker_path), "build", "--tag", target_image, source_url,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            _stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=self._policy.readiness_timeout_seconds)
+        except TimeoutError:
+            process.kill()
+            await process.communicate()
+            raise ValueError("Docker image build timed out") from None
+        if process.returncode != 0:
+            raise ValueError(f"Docker image build failed: {stderr.decode(errors='replace').strip()}")
 
     def _namespace(self, execution_context: dict[str, Any]) -> str:
         namespace = str(execution_context.get("namespace") or "")
@@ -334,6 +406,28 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
             raise ValueError("registered vLLM patch is missing the modelserver environment section")
         return patch.replace(marker, f"{marker}{environment}\n", 1)
 
+    @staticmethod
+    def _inject_model_cache_mount(patch: str, host_path: str) -> str:
+        volume_mount_marker = "          volumeMounts:\n"
+        volumes_marker = "      volumes:\n"
+        if volume_mount_marker not in patch or volumes_marker not in patch:
+            raise ValueError("registered vLLM patch is missing volume sections")
+        patch = patch.replace(
+            volume_mount_marker,
+            f"{volume_mount_marker}            - mountPath: /model-cache\n"
+            "              name: model-cache\n"
+            "              readOnly: true\n",
+            1,
+        )
+        return patch.replace(
+            volumes_marker,
+            f"{volumes_marker}        - name: model-cache\n"
+            "          hostPath:\n"
+            f"            path: {host_path}\n"
+            "            type: Directory\n",
+            1,
+        )
+
 
 def _tree_checksum(path: Path) -> dict[str, str]:
     return {
@@ -350,3 +444,12 @@ def _optional_positive_integer(values: dict[str, Any], name: str) -> int | None:
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise ValueError(f"decode.{name} must be a positive integer")
     return value
+
+
+def _image_parts(image: str) -> tuple[str, str]:
+    name, separator, tag = image.rpartition(":")
+    if not separator or not name or not tag or "/" in tag or "@" in image:
+        raise ValueError("runtime.image must include a repository and tag")
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9./_-]*", name) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]*", tag):
+        raise ValueError("runtime.image contains unsupported characters")
+    return name, tag

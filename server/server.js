@@ -82,6 +82,15 @@ app.get('/api/config', (req, res) => {
     const rawBuckets = process.env.DEFAULT_BUCKETS || 'llm-d-benchmarks-staging,llm-d-benchmarks';
     const defaultBuckets = rawBuckets.split(',');
     const defaultProjects = process.env.DEFAULT_PROJECTS ? process.env.DEFAULT_PROJECTS.split(',') : [];
+    const deploymentDefaults = {
+        repository: process.env.LLM_D_ROOT || '/root/wenxin/llm-d',
+        branch: process.env.LLM_D_BRANCH || 'tpc-llmdbench',
+        httpProxy: process.env.HTTP_PROXY || '',
+        httpsProxy: process.env.HTTPS_PROXY || '',
+        noProxy: process.env.NO_PROXY || '',
+        mountPath: process.env.LLM_D_MOUNT_PATH || '',
+        mountModelName: process.env.LLM_D_MOUNT_MODEL_NAME || '',
+    };
 
     res.json({
         buckets: defaultBuckets.map(b => b.trim()).filter(b => b),
@@ -90,7 +99,8 @@ app.get('/api/config', (req, res) => {
         siteName: process.env.SITE_NAME || null,
         gaTrackingId: process.env.GA_TRACKING_ID || null,
         contactUrl: process.env.CONTACT_US_URL || null,
-        localDir: !!process.env.PRISM_LOCAL_DIR
+        localDir: !!process.env.PRISM_LOCAL_DIR,
+        deploymentDefaults,
     });
 });
 

@@ -127,6 +127,7 @@ def render_configuration(request: RenderRequest) -> RenderResponse:
             type=candidate.type,
             format=request.render.format,
             content=content,
+            provider_ref=request.render.guide_ref,
         ),
         metadata={
             "guide_ref": request.render.guide_ref,

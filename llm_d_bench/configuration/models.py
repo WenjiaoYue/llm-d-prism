@@ -95,6 +95,7 @@ class DeployableConfiguration(BaseModel):
     type: ConfigurationType
     format: Literal["helm", "kustomize", "manifest"]
     content: dict[str, Any]
+    provider_ref: str | None = Field(default=None, min_length=1)
 
 
 class RenderResponse(BaseModel):

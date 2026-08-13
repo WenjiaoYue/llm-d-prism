@@ -25,7 +25,18 @@ const USER_RE = /^[a-z_][a-z0-9_-]{0,31}$/i;
 const NAMESPACE_RE = /^(?=.{1,63}$)[a-z0-9]([-a-z0-9]*[a-z0-9])?$/;
 const CARD_RE = /^[0-9]{1,3}$/;
 const POD_RE = /^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$/;
+const BRANCH_RE = /^[A-Za-z0-9._/-]{1,128}$/;
 const TERMINAL_REASONS = new Set(['CrashLoopBackOff', 'ImagePullBackOff', 'ErrImagePull', 'CreateContainerConfigError', 'RunContainerError']);
+
+const remoteTargetDefaults = () => ({
+    repository: process.env.LLM_D_ROOT || process.env.LLM_D_REPOSITORY || '',
+    branch: process.env.LLM_D_BRANCH || '',
+    httpProxy: process.env.HTTP_PROXY || process.env.LLM_D_HTTP_PROXY || '',
+    httpsProxy: process.env.HTTPS_PROXY || process.env.LLM_D_HTTPS_PROXY || '',
+    noProxy: process.env.NO_PROXY || process.env.LLM_D_NO_PROXY || '',
+    mountPath: process.env.LLM_D_MOUNT_PATH || '',
+    mountModelName: process.env.LLM_D_MOUNT_MODEL_NAME || '',
+});
 
 type RemoteTarget = {
     host: string;
@@ -163,11 +174,76 @@ function combined(result: ExecResult): string {
 }
 
 function guideFor(plan: Record<string, unknown>): string {
+    const guide = String(plan.guide || '').trim();
+    if (guide) return guide;
     const source = String(plan.source || '');
     const prefillReplicas = Number(plan.prefillReplicas || 0);
     if (source === 'tiered-cache') return 'tiered-prefix-cache';
     if (source === 'epd') throw Object.assign(new Error('E/P/D deployment is not supported by the installed OptimalBench CLI'), { status: 400 });
     return prefillReplicas > 0 ? 'pd-disaggregation' : 'optimized-baseline';
+}
+
+function targetValue(plan: Record<string, unknown>, name: string): string {
+    const target = plan.deploymentTarget;
+    return target && typeof target === 'object' ? String((target as Record<string, unknown>)[name] || '').trim() : '';
+}
+
+function prepareRepositoryCommand(plan: Record<string, unknown>): { command: string; rootVariable: string } {
+    const repository = targetValue(plan, 'repository');
+    const branch = targetValue(plan, 'branch') || 'main';
+    if (!repository) throw Object.assign(new Error('Deployment repository path or GitHub URL is required'), { status: 400 });
+    if (!BRANCH_RE.test(branch)) throw Object.assign(new Error('Invalid repository branch'), { status: 400 });
+
+    const isGitHubUrl = /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:\.git)?\/?$/.test(repository);
+    const localPath = repository.startsWith('/') || repository.startsWith('~/');
+    if (!isGitHubUrl && !localPath) {
+        throw Object.assign(new Error('Repository must be an absolute local path or a GitHub HTTPS URL'), { status: 400 });
+    }
+    if (localPath) {
+        const expandedPath = repository.replace(/^~\//, '$HOME/');
+        return {
+            command: `LLM_D_ROOT=${shellQuote(expandedPath)}; test -d "$LLM_D_ROOT/.git"; git -C "$LLM_D_ROOT" fetch origin --prune; git -C "$LLM_D_ROOT" checkout ${shellQuote(branch)}`,
+            rootVariable: '"$LLM_D_ROOT"',
+        };
+    }
+
+    const repositoryName = repository.replace(/\/$/, '').split('/').pop()?.replace(/\.git$/, '') || 'llm-d';
+    const cachePath = `$HOME/.tmp/${repositoryName}`;
+    return {
+        command: `mkdir -p "$HOME/.tmp"; if test -d ${shellQuote(cachePath)}/.git; then git -C ${shellQuote(cachePath)} fetch origin --prune; else git clone ${shellQuote(repository)} ${shellQuote(cachePath)}; fi; LLM_D_ROOT=${shellQuote(cachePath)}; git -C "$LLM_D_ROOT" checkout ${shellQuote(branch)}`,
+        rootVariable: '"$LLM_D_ROOT"',
+    };
+}
+
+function modelserverPatchCommand(
+    namespace: string,
+    mountPath: string,
+    environment: Array<{ name: string; value: string }>,
+): string {
+    const encoded = Buffer.from(JSON.stringify({ mountPath, environment })).toString('base64');
+    const script = [
+        'import base64,json,subprocess,sys',
+        'cfg=json.loads(base64.b64decode(sys.argv[1]))',
+        'names=[]',
+        'for _ in range(60):',
+        ' try: names=subprocess.check_output(["kubectl","get","deployment","-n",sys.argv[2],"-o","name"],text=True).splitlines()',
+        ' except subprocess.CalledProcessError: names=[]',
+        ' if names: break',
+        ' import time; time.sleep(1)',
+        'if not names: raise SystemExit("modelserver deployment was not created within 60 seconds")',
+        'for deployment in names:',
+        ' data=json.loads(subprocess.check_output(["kubectl","get",deployment,"-n",sys.argv[2],"-o","json"],text=True))',
+        ' containers=data["spec"]["template"]["spec"].get("containers",[])',
+        ' container=next((item for item in containers if item.get("name") in ("modelserver","vllm")),None)',
+        ' if not container: continue',
+        ' patch={"spec":{"template":{"spec":{"containers":[{"name":container["name"],"env":cfg["environment"]}]}}}}',
+        ' if cfg["mountPath"]:',
+        '  patch["spec"]["template"]["spec"]["volumes"]=[{"name":"model-cache-hostpath","hostPath":{"path":cfg["mountPath"],"type":"Directory"}}]',
+        '  patch["spec"]["template"]["spec"]["containers"][0]["volumeMounts"]=[{"name":"model-cache-hostpath","mountPath":"/model-cache","readOnly":True}]',
+        '  patch["spec"]["template"]["spec"]["containers"][0]["env"].append({"name":"HF_HOME","value":"/model-cache"})',
+        ' subprocess.check_call(["kubectl","patch",deployment,"-n",sys.argv[2],"--type","strategic","--patch",json.dumps(patch)])',
+    ].join('\n');
+    return `python3 -c ${shellQuote(script)} ${shellQuote(encoded)} ${shellQuote(namespace)}`;
 }
 
 function deploymentCommand(plan: Record<string, unknown>, target: RemoteTarget, namespace: string, name: string): string {
@@ -192,14 +268,32 @@ function deploymentCommand(plan: Record<string, unknown>, target: RemoteTarget, 
         throw Object.assign(new Error(`Topology requires ${requiredCards} cards but only ${target.cards.length} card IDs were selected`), { status: 400 });
     }
     const model = String(plan.model || '').trim();
+    const mountPath = targetValue(plan, 'mountPath');
+    const mountModelName = targetValue(plan, 'mountModelName');
+    if (Boolean(mountPath) !== Boolean(mountModelName)) {
+        throw Object.assign(new Error('Model cache host path and mounted model name must be provided together'), { status: 400 });
+    }
+    const environment = [
+        ['HTTP_PROXY', targetValue(plan, 'httpProxy')],
+        ['HTTPS_PROXY', targetValue(plan, 'httpsProxy')],
+        ['NO_PROXY', targetValue(plan, 'noProxy')],
+    ].filter(([, value]) => value).map(([name, value]) => ({ name, value }));
+    const repository = prepareRepositoryCommand(plan);
     const args = [
         shellQuote(DEFAULT_DEPLOY_BIN), 'deploy', 'custom', guideFor(plan),
-        '-e', 'xpu', '-n', shellQuote(namespace), '--release-postfix', shellQuote(name), '--no-wait',
+        '-e', 'xpu', '-n', shellQuote(namespace), '--release-postfix', shellQuote(name), '--llm-d-root', repository.rootVariable, '--no-wait',
         '--prefill-replicas', String(prefillReplicas), '--prefill-tp', String(Math.max(1, prefillTp)),
         '--decode-replicas', String(decodeReplicas), '--decode-tp', String(decodeTp),
     ];
-    if (model) args.push('--model', shellQuote(model.startsWith('hf://') ? model : `hf://${model}`));
-    return args.join(' ');
+    const effectiveModel = mountPath ? `/model-cache/${mountModelName}` : model;
+    if (effectiveModel) args.push('--model', shellQuote(mountPath || effectiveModel.startsWith('hf://') ? effectiveModel : `hf://${effectiveModel}`));
+    if (mountPath) {
+        if (!/^\//.test(mountPath) || mountPath.includes('\n') || mountModelName.includes('\n')) {
+            throw Object.assign(new Error('Model cache host path must be an absolute path and mounted model name must be one line'), { status: 400 });
+        }
+    }
+    const hostEnvironment = environment.map((item) => `${item.name}=${shellQuote(item.value)}`).join(' ');
+    return `${repository.command}; ${hostEnvironment} ${args.join(' ')}; ${modelserverPatchCommand(namespace, mountPath, environment)}`;
 }
 
 type KubernetesPod = {
@@ -285,6 +379,10 @@ function errorResponse(res: express.Response, error: unknown) {
 
 // Retrieves the host key without authenticating. The UI must show it to the user
 // and send it back on authenticated calls, preventing silent man-in-the-middle use.
+remoteDeployRouter.get('/api/remote-deploy/defaults', (_req, res) => {
+    res.json(remoteTargetDefaults());
+});
+
 remoteDeployRouter.post('/api/remote-deploy/fingerprint', (req, res) => {
     try {
         assertEnabled();

@@ -52,10 +52,11 @@ class GuideHelmConfigurationAdapter:
         run_provenance: dict[str, object],
     ) -> list[DeploymentCase]:
         self._validate(configuration)
+        provider_ref = configuration.provider_ref or configuration.type
         artifact = ConfigurationArtifact(
             schema_version=configuration.schema_version,
             kind="guide-helm-values",
-            provider_ref=configuration.type,
+            provider_ref=provider_ref,
             media_type="application/json",
             checksum=configuration.checksum,
             content=json.dumps(configuration.content, ensure_ascii=True, separators=(",", ":"), sort_keys=True),
@@ -66,15 +67,15 @@ class GuideHelmConfigurationAdapter:
                 run_id=run_id,
                 ordinal=first_ordinal,
                 source_configuration_ordinal=source_configuration_ordinal,
-                provider_ref=configuration.type,
-                component=configuration.type,
+                provider_ref=provider_ref,
+                component=provider_ref,
                 create_request=DeploymentCreateRequest(
                     input_schema_version="deployment-create-request.v1",
                     configuration_artifacts=[artifact],
                     deployment_policy=VersionedPayload(
                         schema_version="deployment-policy.v1",
                         value={
-                            "guide_name": configuration.type,
+                            "guide_name": provider_ref,
                             "format": configuration.format,
                             "deployment_name": configuration.content["model"]["name"],
                         },
@@ -84,7 +85,7 @@ class GuideHelmConfigurationAdapter:
                         **configuration.provenance,
                         "deployment_run_id": run_id,
                         "source_configuration_ordinal": source_configuration_ordinal,
-                        "guide_id": configuration.type,
+                        "guide_id": provider_ref,
                     },
                 ),
             )

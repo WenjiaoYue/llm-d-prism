@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import threading
 from pathlib import Path
 
@@ -14,13 +15,28 @@ class DeploymentRunStoreError(Exception):
 
 
 class JsonDeploymentRunStore:
-    def __init__(self, base_dir: str = ".llm_d_bench/deploy_store") -> None:
-        self._base = Path(base_dir)
+    def __init__(self, base_dir: str | Path | None = None) -> None:
+        self._base = Path(base_dir) if base_dir is not None else Path.home() / ".llm-d-bench" / "deploy"
         self._runs_dir = self._base / "runs"
         self._executions_dir = self._base / "executions"
         self._runs_dir.mkdir(parents=True, exist_ok=True)
         self._executions_dir.mkdir(parents=True, exist_ok=True)
+        if base_dir is None:
+            self._migrate_legacy_records()
         self._lock = threading.Lock()
+
+    def _migrate_legacy_records(self) -> None:
+        legacy_base = Path.cwd() / ".llm_d_bench" / "deploy_store"
+        for source_dir, target_dir in (
+            (legacy_base / "runs", self._runs_dir),
+            (legacy_base / "executions", self._executions_dir),
+        ):
+            if not source_dir.is_dir():
+                continue
+            for source in source_dir.glob("*.json"):
+                target = target_dir / source.name
+                if not target.exists():
+                    shutil.copy2(source, target)
 
     def create_run(self, run: DeploymentRun) -> DeploymentRun:
         with self._lock:

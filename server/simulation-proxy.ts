@@ -43,7 +43,7 @@ async function requireSimulationOperator(req: Request, res: Response, next: Next
     }
 }
 
-simulationProxyRouter.use(['/api/simulation', '/api/cluster'], requireSimulationOperator, async (req, res) => {
+simulationProxyRouter.use(['/api/simulation', '/api/cluster', '/api/v1/deployments'], requireSimulationOperator, async (req, res) => {
     const upstreamBase = process.env.SIMULATION_API_URL
         || process.env.OPTIMALBENCH_URL
         || 'http://127.0.0.1:8081';

@@ -44,6 +44,12 @@ class DeploymentService(Protocol):
 
     async def get_logs(self, request: DeploymentLogRequest) -> DeploymentLogPage: ...
 
+    async def refresh_diagnostics(self, execution: DeploymentExecution) -> DeploymentExecution: ...
+
+    async def stop(self, execution: DeploymentExecution) -> DeploymentExecution: ...
+
+    async def clean(self, execution: DeploymentExecution) -> DeploymentExecution: ...
+
 
 class DeploymentCreationCancelled(asyncio.CancelledError):
     """Cancellation that retains the deployment execution cleaned during create."""
@@ -221,11 +227,114 @@ class GuideAdapterDeploymentService:
         self._provider_executions.pop(execution.execution_id, None)
         return self._store(updated)
 
+    async def stop(self, execution: DeploymentExecution) -> DeploymentExecution:
+        provider_state = self._provider_executions.get(execution.execution_id)
+        if provider_state is None:
+            adapter, artifact, provider_execution = self._restored_provider_state(execution)
+        else:
+            adapter, artifact, provider_execution = provider_state
+        diagnostics = await adapter.diagnostics(provider_execution)
+        stopped = await adapter.stop(provider_execution, artifact)
+        return self._store(
+            execution.model_copy(
+                update={
+                    "status": DeploymentStatus.ROLLED_BACK,
+                    "diagnostics": VersionedPayload(
+                        schema_version="deploy-diagnostics.v1",
+                        value={"snapshot": diagnostics, "stop": stopped},
+                    ),
+                    "updated_at": datetime.now(timezone.utc),
+                }
+            )
+        )
+
+    async def clean(self, execution: DeploymentExecution) -> DeploymentExecution:
+        provider_state = self._provider_executions.get(execution.execution_id)
+        if provider_state is None:
+            adapter, artifact, provider_execution = self._restored_provider_state(execution)
+        else:
+            adapter, artifact, provider_execution = provider_state
+        diagnostics = await adapter.diagnostics(provider_execution)
+        cleanup = await adapter.cleanup(provider_execution, artifact, force=True)
+        status = (
+            DeploymentStatus.CLEANED
+            if execution.status == DeploymentStatus.READY and cleanup.get("cleaned_up", False)
+            else execution.status
+        )
+        self._provider_executions.pop(execution.execution_id, None)
+        return self._store(
+            execution.model_copy(
+                update={
+                    "status": status,
+                    "diagnostics": VersionedPayload(
+                        schema_version="deploy-diagnostics.v1",
+                        value={"snapshot": diagnostics, "cleanup": cleanup},
+                    ),
+                    "updated_at": datetime.now(timezone.utc),
+                }
+            )
+        )
+
     async def get(self, execution_id: str) -> DeploymentExecution:
         try:
             return self._executions[execution_id]
         except KeyError as error:
             raise KeyError(f"unknown deployment execution: {execution_id}") from error
+
+    def _restored_provider_state(
+        self, execution: DeploymentExecution
+    ) -> tuple[GuideAdapter, GuideDeploymentArtifact, dict[str, Any]]:
+        if execution.namespace is None or not execution.configuration_artifacts:
+            raise ValueError("deployment execution has no persisted provider context")
+        provider_ref = execution.configuration_artifacts[0].provider_ref
+        adapter = self._catalog.get_adapter(provider_ref)
+        if adapter is None:
+            raise ValueError("deployment provider is no longer registered")
+        register_namespace = getattr(adapter, "register_restored_namespace", None)
+        if callable(register_namespace):
+            register_namespace(execution.namespace)
+        artifact = GuideDeploymentArtifact(
+            guide_id=provider_ref,
+            artifact_hash=execution.artifact.artifact_hash,
+            manifest_ref=execution.artifact.manifest_ref,
+            source_ref=execution.artifact.source_ref,
+        )
+        return adapter, artifact, {"namespace": execution.namespace}
+
+    async def refresh_diagnostics(self, execution: DeploymentExecution) -> DeploymentExecution:
+        provider_state = self._provider_executions.get(execution.execution_id)
+        if provider_state is None:
+            if execution.namespace is None or not execution.configuration_artifacts:
+                return execution
+            adapter, _artifact, provider_execution = self._restored_provider_state(execution)
+        else:
+            adapter, _artifact, provider_execution = provider_state
+        diagnostics = await adapter.diagnostics(provider_execution)
+        readiness = await adapter.readiness(provider_execution)
+        endpoint = execution.endpoint
+        status = execution.status
+        if readiness.accepted:
+            endpoint_url = str(provider_execution.get("endpoint_url") or "")
+            if endpoint_url:
+                endpoint = DeploymentEndpoint(url=endpoint_url)
+                status = DeploymentStatus.READY
+        elif execution.status == DeploymentStatus.READY and self._namespace_was_deleted(readiness.reasons):
+            status = DeploymentStatus.CLEANED
+        elif execution.status != DeploymentStatus.CLEANED_UP:
+            status = DeploymentStatus.FAILED
+        return self._store(
+            execution.model_copy(
+                update={
+                    "status": status,
+                    "endpoint": endpoint,
+                    "diagnostics": VersionedPayload(
+                        schema_version="deploy-diagnostics.v1",
+                        value={"snapshot": diagnostics, "readiness": readiness.reasons},
+                    ),
+                    "updated_at": datetime.now(timezone.utc),
+                }
+            )
+        )
 
     async def get_logs(self, request: DeploymentLogRequest) -> DeploymentLogPage:
         execution = await self.get(request.execution_id)
@@ -261,6 +370,10 @@ class GuideAdapterDeploymentService:
             entries=page_entries,
             next_cursor=next_cursor,
         )
+
+    @staticmethod
+    def _namespace_was_deleted(reasons: list[str]) -> bool:
+        return any("namespaces" in reason.lower() and "not found" in reason.lower() for reason in reasons)
 
     @staticmethod
     def _log_offset(cursor: str | None) -> int:

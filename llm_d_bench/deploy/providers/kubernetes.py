@@ -160,7 +160,17 @@ class KubernetesGuideAdapter(GuideAdapter):
         )
         return {"rolled_back": status == 0, "output": stdout, "error": stderr or None}
 
-    async def cleanup(self, execution: dict[str, Any], artifact: GuideDeploymentArtifact) -> dict[str, Any]:
+    async def stop(self, execution: dict[str, Any], artifact: GuideDeploymentArtifact) -> dict[str, Any]:
+        namespace = self._namespace(execution)
+        deployment_name = self._policy.readiness_deployment_name
+        status, stdout, stderr = await self._command_runner(
+            ["kubectl", "scale", f"deployment/{deployment_name}", "--namespace", namespace, "--replicas=0"],
+        )
+        return {"stopped": status == 0, "output": stdout, "error": stderr or None}
+
+    async def cleanup(
+        self, execution: dict[str, Any], artifact: GuideDeploymentArtifact, *, force: bool = False
+    ) -> dict[str, Any]:
         namespace = str(execution["namespace"])
         status, stdout, stderr = await self._command_runner(
             ["kubectl", "delete", "namespace", namespace, "--wait=false"],

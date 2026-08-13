@@ -28,6 +28,7 @@ class DeploymentStatus(str, Enum):
     FAILED = "failed"
     ROLLING_BACK = "rolling_back"
     ROLLED_BACK = "rolled_back"
+    CLEANED = "cleaned"
     CLEANED_UP = "cleaned_up"
 
 
@@ -47,8 +48,11 @@ class DeploymentCaseStatus(str, Enum):
     DEPLOYING = "deploying"
     READY = "ready"
     FAILED = "failed"
+    STOPPED = "stopped"
     CANCELLING = "cancelling"
     CANCELLED = "cancelled"
+    CLEANED = "cleaned"
+    CLEANED_UP = "cleaned_up"
 
 
 class VersionedPayload(BaseModel):
@@ -72,13 +76,14 @@ class DeployableConfiguration(BaseModel):
     type: str = Field(min_length=1)
     format: str = Field(min_length=1)
     content: dict[str, Any] = Field(default_factory=dict)
+    provider_ref: str | None = Field(default=None, min_length=1)
     checksum: str = Field(min_length=1)
     provenance: dict[str, Any] = Field(default_factory=dict)
 
 
 class DeploymentRunCreateRequest(BaseModel):
     configurations: list[DeployableConfiguration] = Field(min_length=1)
-    failure_policy: str = Field(default="stop", pattern="^(stop|continue)$")
+    failure_policy: str = Field(default="continue", pattern="^(stop|continue)$")
     provenance: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -136,7 +141,7 @@ class DeploymentRun(BaseModel):
     status: DeploymentRunStatus = DeploymentRunStatus.QUEUED
     source_configurations: list[DeployableConfiguration] = Field(min_length=1)
     cases: list[DeploymentCase] = Field(default_factory=list)
-    failure_policy: str = Field(default="stop", pattern="^(stop|continue)$")
+    failure_policy: str = Field(default="continue", pattern="^(stop|continue)$")
     provenance: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime = Field(default_factory=utcnow)
     started_at: datetime | None = None

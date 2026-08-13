@@ -12,6 +12,57 @@ async function post(path, body) {
     return payload;
 }
 
+export async function getRemoteDeploymentDefaults() {
+    const response = await fetch('/api/remote-deploy/defaults');
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(payload.error || `Request failed (${response.status})`);
+    return payload;
+}
+
+export async function startLocalDeployment(configurations, provenance) {
+    return post('/api/v1/deployments/runs', {
+        configurations,
+        provenance,
+    });
+}
+
+export async function getLocalDeploymentRun(runId) {
+    const response = await fetch(`/api/v1/deployments/runs/${encodeURIComponent(runId)}`);
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(payload.detail || `Request failed (${response.status})`);
+    return payload;
+}
+
+export async function getLocalDeploymentCase(runId, caseId) {
+    const response = await fetch(`/api/v1/deployments/runs/${encodeURIComponent(runId)}/cases/${encodeURIComponent(caseId)}`);
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(payload.detail || `Request failed (${response.status})`);
+    return payload;
+}
+
+export async function refreshLocalDeploymentCase(runId, caseId) {
+    return post(`/api/v1/deployments/runs/${encodeURIComponent(runId)}/cases/${encodeURIComponent(caseId)}/refresh`, {});
+}
+
+export async function stopLocalDeploymentCase(runId, caseId) {
+    return post(`/api/v1/deployments/runs/${encodeURIComponent(runId)}/cases/${encodeURIComponent(caseId)}/stop`, {});
+}
+
+export async function restartLocalDeploymentCase(runId, caseId) {
+    return post(`/api/v1/deployments/runs/${encodeURIComponent(runId)}/cases/${encodeURIComponent(caseId)}/restart`, {});
+}
+
+export async function cleanLocalDeploymentCase(runId, caseId) {
+    return post(`/api/v1/deployments/runs/${encodeURIComponent(runId)}/cases/${encodeURIComponent(caseId)}/clean`, {});
+}
+
+export async function searchLocalDeploymentRuns(query) {
+    const response = await fetch(`/api/v1/deployments/runs?query=${encodeURIComponent(query)}`);
+    const payload = await response.json().catch(() => []);
+    if (!response.ok) throw new Error(payload.detail || `Request failed (${response.status})`);
+    return payload;
+}
+
 export function fetchHostFingerprint(target) {
     return post('/api/remote-deploy/fingerprint', { target });
 }

@@ -1,4 +1,4 @@
-"""Sequential execution and cancellation of Deploy-owned deployment runs."""
+"""Concurrent execution and cancellation of Deploy-owned deployment runs."""
 
 from __future__ import annotations
 
@@ -20,8 +20,8 @@ class DeploymentRunWorker:
     def __init__(self, store: JsonDeploymentRunStore, service: DeploymentService) -> None:
         self._store = store
         self._service = service
-        self._run_lock = asyncio.Lock()
-        self._active_task: asyncio.Task[object] | None = None
+        self._active_tasks: dict[str, set[asyncio.Task[object]]] = {}
+        self._refresh_locks: dict[str, asyncio.Lock] = {}
 
     def request_cancel(self, run_id: str) -> None:
         run = self._store.get_run(run_id)
@@ -29,12 +29,131 @@ class DeploymentRunWorker:
             return
         run.status = DeploymentRunStatus.CANCELLING
         self._store.save_run(run)
-        if self._active_task is not None and not self._active_task.done():
-            self._active_task.cancel()
+        for task in self._active_tasks.get(run_id, set()):
+            task.cancel()
 
     async def execute_run(self, run_id: str) -> None:
-        async with self._run_lock:
-            await self._execute_run(run_id)
+        await self._execute_run(run_id)
+
+    async def refresh_case_execution(self, run_id: str, case_id: str):
+        refreshed = await self._refresh_case_executions(run_id, [case_id])
+        try:
+            return refreshed[case_id]
+        except KeyError as error:
+            raise ValueError("deployment case refresh failed") from error
+
+    async def refresh_run_executions(self, run_id: str) -> None:
+        run = self._store.get_run(run_id)
+        if run is None:
+            raise ValueError("deployment run not found")
+        case_ids = [
+            case.id
+            for case in run.cases
+            if case.execution_id is not None
+            and case.status not in {
+                DeploymentCaseStatus.STOPPED,
+                DeploymentCaseStatus.CLEANED,
+                DeploymentCaseStatus.CLEANED_UP,
+                DeploymentCaseStatus.CANCELLED,
+            }
+        ]
+        await self._refresh_case_executions(run_id, case_ids)
+
+    async def _refresh_case_executions(self, run_id: str, case_ids: list[str]):
+        run = self._store.get_run(run_id)
+        if run is None:
+            raise ValueError("deployment run not found")
+        executions = []
+        for case_id in case_ids:
+            case = next((item for item in run.cases if item.id == case_id), None)
+            if case is None:
+                raise ValueError("deployment case not found")
+            if case.execution_id is None:
+                raise ValueError("deployment case has no execution yet")
+            execution = self._store.get_execution(case.execution_id)
+            if execution is None:
+                raise ValueError("deployment execution not found")
+            executions.append((case_id, execution))
+        results = await asyncio.gather(
+            *(self._service.refresh_diagnostics(execution) for _case_id, execution in executions),
+            return_exceptions=True,
+        )
+        refreshed = {
+            case_id: result
+            for (case_id, _execution), result in zip(executions, results)
+            if not isinstance(result, Exception)
+        }
+        for execution in refreshed.values():
+            self._store.save_execution(execution)
+        async with self._refresh_locks.setdefault(run_id, asyncio.Lock()):
+            current_run = self._store.get_run(run_id)
+            if current_run is None:
+                raise ValueError("deployment run not found")
+            for case in current_run.cases:
+                execution = refreshed.get(case.id)
+                if execution is None:
+                    continue
+                self._apply_refreshed_status(case, execution.status)
+            self._aggregate(current_run)
+            self._store.save_run(current_run)
+        return refreshed
+
+    @staticmethod
+    def _apply_refreshed_status(case, status: DeploymentStatus) -> None:
+        if status == DeploymentStatus.READY:
+            case.status = DeploymentCaseStatus.READY
+            case.failure = None
+        elif status == DeploymentStatus.CLEANED:
+            case.status = DeploymentCaseStatus.CLEANED
+        elif case.status not in {
+            DeploymentCaseStatus.STOPPED,
+            DeploymentCaseStatus.CANCELLED,
+            DeploymentCaseStatus.CLEANED,
+            DeploymentCaseStatus.CLEANED_UP,
+        }:
+            case.status = DeploymentCaseStatus.FAILED
+
+    async def stop_case(self, run_id: str, case_id: str):
+        run, case, execution = self._case_execution(run_id, case_id)
+        stopped = await self._service.stop(execution)
+        self._store.save_execution(stopped)
+        case.status = DeploymentCaseStatus.STOPPED
+        self._store.save_run(run)
+        return case, stopped
+
+    async def clean_case(self, run_id: str, case_id: str):
+        run, case, execution = self._case_execution(run_id, case_id)
+        cleaned = await self._service.clean(execution)
+        self._store.save_execution(cleaned)
+        if case.status == DeploymentCaseStatus.READY and cleaned.status == DeploymentStatus.CLEANED:
+            case.status = DeploymentCaseStatus.CLEANED
+        self._store.save_run(run)
+        return case, cleaned
+
+    async def restart_case(self, run_id: str, case_id: str):
+        from llm_d_bench.deploy.plan_service import DeploymentPlanService
+
+        run = self._store.get_run(run_id)
+        if run is None:
+            raise ValueError("deployment run not found")
+        case = self._store.get_case(run_id, case_id)
+        if case is None or case.status not in {DeploymentCaseStatus.STOPPED, DeploymentCaseStatus.FAILED}:
+            raise ValueError("only stopped or failed deployment cases can be restarted")
+        retry = DeploymentPlanService(self._store).retry_case(run_id, case_id)
+        asyncio.create_task(self.execute_run(run_id))
+        return retry
+
+    def _case_execution(self, run_id: str, case_id: str):
+        run = self._store.get_run(run_id)
+        case = self._store.get_case(run_id, case_id)
+        if run is None or case is None:
+            raise ValueError("deployment case not found")
+        if case.execution_id is None:
+            raise ValueError("deployment case has no execution yet")
+        execution = self._store.get_execution(case.execution_id)
+        if execution is None:
+            raise ValueError("deployment execution not found")
+        return run, case, execution
 
     async def _execute_run(self, run_id: str) -> None:
         run = self._store.get_run(run_id)
@@ -50,70 +169,69 @@ class DeploymentRunWorker:
             if run.status == DeploymentRunStatus.CANCELLING:
                 self._cancel_pending(run)
                 return
-            case = self._next_case(run)
-            if case is None:
+            cases = self._next_cases(run)
+            if not cases:
                 self._aggregate(run)
                 return
-            case.status = DeploymentCaseStatus.RENDERING
+            for case in cases:
+                case.status = DeploymentCaseStatus.RENDERING
             self._store.save_run(run)
-            self._active_task = asyncio.current_task()
-            try:
-                execution = await self._service.create(case.create_request)
-                self._store.save_execution(execution)
-                case.execution_id = execution.execution_id
-                if execution.status == DeploymentStatus.READY:
-                    case.status = DeploymentCaseStatus.READY
-                else:
-                    case.status = DeploymentCaseStatus.FAILED
-                    case.failure = ProblemDetails(
-                        status=500,
-                        title="deployment case failed",
-                        detail=self._failure_detail(execution),
-                        code="deployment_failed",
-                    )
-            except DeploymentCreationCancelled as error:
-                self._store.save_execution(error.execution)
-                case.execution_id = error.execution.execution_id
-                case.status = DeploymentCaseStatus.CANCELLED
-            except asyncio.CancelledError:
-                if case.execution_id is not None:
-                    execution = self._store.get_execution(case.execution_id)
-                    if execution is not None:
-                        cleaned = await self._service.kill(
-                            DeploymentKillRequest(execution_id=execution.execution_id, reason="deployment run cancelled"),
-                            execution,
-                        )
-                        self._store.save_execution(cleaned)
-                case.status = DeploymentCaseStatus.CANCELLED
-                self._store.save_run(run)
-                self._cancel_pending(run)
-                return
-            except Exception as error:
-                case.status = DeploymentCaseStatus.FAILED
-                case.failure = ProblemDetails(
-                    status=500,
-                    title="deployment case failed",
-                    detail=str(error),
-                    code="deployment_failed",
-                )
-            finally:
-                self._active_task = None
+            tasks = {asyncio.create_task(self._execute_case(run, case)) for case in cases}
+            self._active_tasks[run_id] = tasks
+            await asyncio.gather(*tasks, return_exceptions=True)
+            self._active_tasks.pop(run_id, None)
             self._store.save_run(run)
-            if case.status == DeploymentCaseStatus.FAILED and run.failure_policy == "stop":
+            if any(case.status == DeploymentCaseStatus.FAILED for case in cases) and run.failure_policy == "stop":
                 self._cancel_pending(run)
                 return
 
     @staticmethod
-    def _next_case(run):
+    def _next_cases(run):
         ready = {case.id for case in run.cases if case.status == DeploymentCaseStatus.READY}
-        return next(
-            (
-                case
-                for case in sorted(run.cases, key=lambda item: (item.ordinal, item.attempt))
-                if case.status == DeploymentCaseStatus.QUEUED and set(case.depends_on).issubset(ready)
-            ),
-            None,
-        )
+        return [
+            case
+            for case in sorted(run.cases, key=lambda item: (item.ordinal, item.attempt))
+            if case.status == DeploymentCaseStatus.QUEUED and set(case.depends_on).issubset(ready)
+        ]
+
+    async def _execute_case(self, run, case) -> None:
+        try:
+            execution = await self._service.create(case.create_request)
+            self._store.save_execution(execution)
+            case.execution_id = execution.execution_id
+            if execution.status == DeploymentStatus.READY:
+                case.status = DeploymentCaseStatus.READY
+            else:
+                case.status = DeploymentCaseStatus.FAILED
+                case.failure = ProblemDetails(
+                    status=500,
+                    title="deployment case failed",
+                    detail=self._failure_detail(execution),
+                    code="deployment_failed",
+                )
+        except DeploymentCreationCancelled as error:
+            self._store.save_execution(error.execution)
+            case.execution_id = error.execution.execution_id
+            case.status = DeploymentCaseStatus.CANCELLED
+        except asyncio.CancelledError:
+            if case.execution_id is not None:
+                execution = self._store.get_execution(case.execution_id)
+                if execution is not None:
+                    cleaned = await self._service.kill(
+                        DeploymentKillRequest(execution_id=execution.execution_id, reason="deployment run cancelled"),
+                        execution,
+                    )
+                    self._store.save_execution(cleaned)
+            case.status = DeploymentCaseStatus.CANCELLED
+            raise
+        except Exception as error:
+            case.status = DeploymentCaseStatus.FAILED
+            case.failure = ProblemDetails(
+                status=500,
+                title="deployment case failed",
+                detail=str(error),
+                code="deployment_failed",
+            )
 
     def _cancel_pending(self, run) -> None:
         for case in run.cases:

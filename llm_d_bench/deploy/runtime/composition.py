@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import re
 from collections.abc import Mapping
@@ -23,6 +24,21 @@ class RuntimeConfigurationError(ValueError):
     """Raised when an explicitly enabled runtime has invalid configuration."""
 
 
+DEFAULT_RUNTIME_ENVIRONMENT = {
+    "LLM_D_ROOT": "/root/wenxin/llm-d",
+    "LLM_D_BENCH_KUBECTL_PATH": "/usr/local/bin/kubectl",
+    "LLM_D_BENCH_HELM_PATH": "/usr/local/bin/helm",
+    "LLM_D_BENCH_DOCKER_PATH": "/usr/bin/docker",
+    "LLM_D_BENCH_NAMESPACE_PREFIX": "llmd-",
+    "LLM_D_BENCH_READINESS_TIMEOUT_SECONDS": "300",
+    "LLM_D_BENCH_KUBECTL_TIMEOUT_SECONDS": "300",
+    "LLM_D_BENCH_RETAIN_NAMESPACE_ON_FAILURE": "true",
+    "HTTP_PROXY": "http://proxy.ims.intel.com:911",
+    "HTTPS_PROXY": "http://proxy.ims.intel.com:911",
+    "NO_PROXY": "intel.com,.intel.com,localhost,127.0.0.1",
+}
+
+
 @dataclass(frozen=True)
 class RegisteredGuideRuntime:
     """Immutable deployment metadata for one server-approved Guide."""
@@ -39,7 +55,6 @@ class RegisteredGuideRuntime:
     adapter_type: str = "kubernetes"
     guide_root: Path | None = None
     router_values_path: Path | None = None
-    direct_service_path: Path | None = None
     router_chart: str | None = None
     router_chart_version: str | None = None
     router_release_name: str | None = None
@@ -62,6 +77,7 @@ class RuntimeEnvironment:
     manifest_root: Path
     kubectl_path: Path
     helm_path: Path | None
+    docker_path: Path | None
     namespace_prefix: str
     retain_namespace_on_failure: bool
     readiness_timeout_seconds: int
@@ -70,24 +86,16 @@ class RuntimeEnvironment:
 
     @classmethod
     def from_environment(cls, environ: Mapping[str, str] | None = None) -> RuntimeEnvironment | None:
-        values = os.environ if environ is None else environ
+        values = {**DEFAULT_RUNTIME_ENVIRONMENT, **(os.environ if environ is None else environ)}
         if values.get("LLM_D_BENCH_DEPLOY_RUNTIME_ENABLED", "true").lower() in {"0", "false", "no"}:
             return None
 
-        required = (
-            "LLM_D_BENCH_GUIDE_MANIFEST_ROOT",
-            "LLM_D_BENCH_KUBECTL_PATH",
-            "LLM_D_BENCH_NAMESPACE_PREFIX",
-        )
-        missing = [name for name in required if not values.get(name)]
-        if missing:
-            raise RuntimeConfigurationError(f"missing runtime configuration: {', '.join(missing)}")
-
-        manifest_root = Path(values["LLM_D_BENCH_GUIDE_MANIFEST_ROOT"]).resolve()
+        manifest_root = Path(values["LLM_D_ROOT"]).resolve()
         kubectl_path = Path(values["LLM_D_BENCH_KUBECTL_PATH"]).resolve()
         if not kubectl_path.is_absolute() or not kubectl_path.is_file() or not os.access(kubectl_path, os.X_OK):
             raise RuntimeConfigurationError("LLM_D_BENCH_KUBECTL_PATH must be an executable absolute path")
         helm_path = _optional_executable_file(values, "LLM_D_BENCH_HELM_PATH")
+        docker_path = _optional_executable_file(values, "LLM_D_BENCH_DOCKER_PATH")
 
         namespace_prefix = values["LLM_D_BENCH_NAMESPACE_PREFIX"]
         if not namespace_prefix.endswith("-") or not namespace_prefix.replace("-", "").isalnum():
@@ -99,6 +107,7 @@ class RuntimeEnvironment:
             manifest_root=manifest_root,
             kubectl_path=kubectl_path,
             helm_path=helm_path,
+            docker_path=docker_path,
             namespace_prefix=namespace_prefix,
             retain_namespace_on_failure=_enabled(values, "LLM_D_BENCH_RETAIN_NAMESPACE_ON_FAILURE"),
             readiness_timeout_seconds=_positive_integer(values, "LLM_D_BENCH_READINESS_TIMEOUT_SECONDS", 300),
@@ -113,8 +122,15 @@ class RestrictedKubectlRunner:
     def __init__(self, kubectl_path: Path, namespace_prefix: str, timeout_seconds: int = 120) -> None:
         self._kubectl_path = kubectl_path
         self._namespace_prefix = namespace_prefix
+        self._restored_namespaces: set[str] = set()
         self._timeout_seconds = timeout_seconds
         self._evidence: list[CommandEvidence] = []
+
+    def register_restored_namespace(self, namespace: str) -> None:
+        self._restored_namespaces.add(namespace)
+
+    def allows_namespace(self, namespace: str) -> bool:
+        return namespace.startswith(self._namespace_prefix) or namespace in self._restored_namespaces
 
     async def __call__(self, command: list[str]) -> tuple[int, str, str]:
         self._validate(command)
@@ -156,7 +172,7 @@ class RestrictedKubectlRunner:
         ]
         is_namespace_command = is_namespace_command or is_async_namespace_delete
         namespace = command[3] if is_namespace_command else _argument_after(command, "--namespace")
-        if namespace is None or not namespace.startswith(self._namespace_prefix) or namespace == self._namespace_prefix:
+        if namespace is None or not self.allows_namespace(namespace) or namespace == self._namespace_prefix:
             raise RuntimeConfigurationError("Kubernetes command namespace is outside the configured allowlist")
         diagnostics_commands = {
             ("kubectl", "get", "pods", "--namespace", namespace, "-o", "wide"),
@@ -174,6 +190,7 @@ class RestrictedKubectlRunner:
             ("rollout", "status"),
             ("rollout", "undo"),
             ("set", "env"),
+            ("scale", "deployment"),
             ("create", "namespace"),
             ("delete", "namespace"),
         }
@@ -216,6 +233,11 @@ class RegisteredGuideCommandRunner:
         self._timeout_seconds = timeout_seconds
         self._rendered_overlay_root = rendered_overlay_root.resolve()
         self._evidence: list[CommandEvidence] = []
+
+    def register_restored_namespace(self, namespace: str) -> None:
+        legacy_prefix = f"llm-d-bench-{self._guide.guide_id}-"
+        if namespace.startswith(legacy_prefix):
+            self._kubectl.register_restored_namespace(namespace)
 
     async def __call__(self, command: list[str]) -> tuple[int, str, str]:
         if command and command[0] == "kubectl":
@@ -335,7 +357,7 @@ class RegisteredGuideCommandRunner:
             ("kubectl", "create", "namespace"),
             ("kubectl", "delete", "namespace"),
         } else _argument_after(command, "--namespace")
-        if namespace is None or not namespace.startswith(self._namespace_prefix):
+        if namespace is None or not self._kubectl.allows_namespace(namespace):
             raise RuntimeConfigurationError("Kubernetes command namespace is outside the configured allowlist")
         rollout = (
             "kubectl",
@@ -347,10 +369,10 @@ class RegisteredGuideCommandRunner:
         )
         rendered_overlay = _argument_after(command, "--kustomize")
         allowed = {
-            ("kubectl", "apply", "--namespace", namespace, "--filename", str(self._guide.direct_service_path)),
             rollout,
             ("kubectl", "create", "namespace", namespace),
             ("kubectl", "delete", "namespace", namespace, "--wait=false"),
+            ("kubectl", "scale", f"deployment/{self._guide.readiness_deployment_name}", "--namespace", namespace, "--replicas=0"),
             ("kubectl", "get", "pods", "--namespace", namespace, "-o", "wide"),
             ("kubectl", "get", "events", "--namespace", namespace, "--sort-by=.lastTimestamp"),
             (
@@ -386,7 +408,7 @@ class RegisteredGuideCommandRunner:
 
     def _validate_helm(self, command: list[str]) -> None:
         namespace = _argument_after(command, "--namespace")
-        if namespace is None or not namespace.startswith(self._namespace_prefix):
+        if namespace is None or not self._kubectl.allows_namespace(namespace):
             raise RuntimeConfigurationError("Helm command namespace is outside the configured allowlist")
         install = [
             "helm", "upgrade", "--install", self._guide.router_release_name or "", self._guide.router_chart or "",
@@ -430,18 +452,17 @@ def _build_optimized_baseline_provider(settings: RuntimeEnvironment) -> Optimize
         guide_root = settings.manifest_root
     overlay_path = guide_root / "guides" / "optimized-baseline" / "modelserver" / "xpu" / "vllm"
     router_values_path = guide_root / "guides" / "optimized-baseline" / "router" / "optimized-baseline.values.yaml"
-    direct_service_path = Path(__file__).resolve().parent / "artifacts" / "optimized-baseline-direct-service.yaml"
-    required_paths = (overlay_path, router_values_path, direct_service_path)
-    if not overlay_path.is_dir() or not all(path.is_file() for path in required_paths[1:]):
+    if not overlay_path.is_dir() or not router_values_path.is_file():
         raise RuntimeConfigurationError("optimized-baseline provider artifacts are missing from the configured source tree")
     definition = GuideDefinition(
         guide_id="optimized-baseline",
         source_ref="local-optimized-baseline",
         content_hash=stable_hash(_tree_checksum(overlay_path)),
         maturity="supported-core",
-        capabilities={"variant": "xpu-direct-model", "endpoint_service_name": "direct-model", "endpoint_service_port": 8000},
+        capabilities={"variant": "xpu-routed-guide", "endpoint_service_name": "optimized-baseline-epp", "endpoint_service_port": 80},
     )
-    rendered_overlay_root = guide_root / "guides" / ".llm-d-bench-rendered-overlays"
+    # Keep generated overlays alongside vllm so the upstream relative resource paths resolve unchanged.
+    rendered_overlay_root = overlay_path.parent
     guide = RegisteredGuideRuntime(
         guide_id=definition.guide_id,
         source_ref=definition.source_ref,
@@ -451,13 +472,12 @@ def _build_optimized_baseline_provider(settings: RuntimeEnvironment) -> Optimize
         adapter_type="optimized-baseline-xpu",
         guide_root=guide_root,
         router_values_path=router_values_path,
-        direct_service_path=direct_service_path,
         router_chart="oci://ghcr.io/llm-d/charts/llm-d-router-standalone",
         router_chart_version="v0.9.0",
-        router_release_name="optimized-baseline-router",
+        router_release_name="optimized-baseline",
         readiness_deployment_name="optimized-baseline-xpu-vllm-decode",
-        endpoint_service_name="direct-model",
-        endpoint_service_port=8000,
+        endpoint_service_name="optimized-baseline-epp",
+        endpoint_service_port=80,
         proxy_environment=settings.model_environment,
     )
     command_runner = RegisteredGuideCommandRunner(
@@ -476,17 +496,18 @@ def _build_optimized_baseline_provider(settings: RuntimeEnvironment) -> Optimize
             guide_root=guide_root,
             overlay_path=overlay_path,
             router_values_path=router_values_path,
-            direct_service_path=direct_service_path,
             router_chart=guide.router_chart or "",
             router_chart_version=guide.router_chart_version or "",
             router_release_name=guide.router_release_name or "",
             model_deployment_name=guide.readiness_deployment_name or "",
-            direct_service_name=guide.endpoint_service_name or "",
+            endpoint_service_name=guide.endpoint_service_name or "",
+            endpoint_service_port=guide.endpoint_service_port or 0,
             model_token_file=Path.home() / ".cache" / "huggingface" / "token",
             rendered_overlay_root=rendered_overlay_root,
             proxy_environment=guide.proxy_environment or {},
             retain_namespace_on_failure=settings.retain_namespace_on_failure,
             readiness_timeout_seconds=settings.readiness_timeout_seconds,
+            docker_path=settings.docker_path,
         ),
     )
 
@@ -495,12 +516,18 @@ def build_namespace_factory(namespace_prefix: str):
     """Build DNS-safe namespaces unique to one Guide deployment request."""
     def namespace_factory(request) -> str:
         guide_id = str(request.provenance["guide_id"])
+        artifact = request.configuration_artifacts[0]
+        content = json.loads(artifact.content or "{}")
+        decode = content.get("decode") if isinstance(content, dict) else {}
+        replicas = int(decode.get("replicaCount", 1)) if isinstance(decode, dict) else 1
+        tensor_parallelism = int(decode.get("tensorParallelSize", 1)) if isinstance(decode, dict) else 1
         timestamp = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S%f")
-        available_guide_length = 63 - len(namespace_prefix) - len(timestamp) - 1
+        suffix = f"-{replicas}-{tensor_parallelism}-{timestamp}"
+        available_guide_length = 63 - len(namespace_prefix) - len(suffix)
         normalized_guide_id = re.sub(r"[^a-z0-9-]+", "-", guide_id.lower()).strip("-")
         if not normalized_guide_id or available_guide_length < 1:
             raise RuntimeConfigurationError("namespace prefix leaves no space for a registered Guide identifier")
-        return f"{namespace_prefix}{normalized_guide_id[:available_guide_length].rstrip('-')}-{timestamp}"
+        return f"{namespace_prefix}{normalized_guide_id[:available_guide_length].rstrip('-')}{suffix}"
 
     return namespace_factory
 
@@ -518,11 +545,18 @@ def _positive_integer(values: Mapping[str, str], name: str, default: int) -> int
 
 def _model_environment(values: Mapping[str, str]) -> dict[str, str]:
     """Return the small, explicit environment allowlist for deployed model pods."""
-    return {
+    environment = {
         name: value
         for name in ("HTTP_PROXY", "HTTPS_PROXY", "HF_ENDPOINT")
         if (value := values.get(name, "").strip())
     }
+    if "HTTP_PROXY" in environment or "HTTPS_PROXY" in environment:
+        no_proxy_entries = [entry.strip() for entry in values.get("NO_PROXY", "").split(",") if entry.strip()]
+        for entry in ("localhost", "127.0.0.1", ".svc", ".cluster.local"):
+            if entry not in no_proxy_entries:
+                no_proxy_entries.append(entry)
+        environment["NO_PROXY"] = ",".join(no_proxy_entries)
+    return environment
 
 
 def _enabled(values: Mapping[str, str], name: str) -> bool:

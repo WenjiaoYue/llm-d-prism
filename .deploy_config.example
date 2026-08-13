@@ -20,7 +20,9 @@ VITE_OPTIMIZATION_NAV = "false"
 # process must not create cluster resources. Secret-bearing cluster access must
 # be mounted by the runtime and must not be placed in this file.
 LLM_D_BENCH_DEPLOY_RUNTIME_ENABLED = "true"
-LLM_D_BENCH_GUIDE_MANIFEST_ROOT = "/opt/llm-d"
+# Single Guide source root for the local Deploy runtime and Deployment Source
+# form default. It must be a local llm-d checkout for the runtime.
+LLM_D_ROOT = "/root/wenxin/llm-d"
 LLM_D_BENCH_KUBECTL_PATH = "/usr/local/bin/kubectl"
 LLM_D_BENCH_HELM_PATH = "/usr/local/bin/helm"
 LLM_D_BENCH_NAMESPACE_PREFIX = "llm-d-bench-"
@@ -29,7 +31,26 @@ LLM_D_BENCH_KUBECTL_TIMEOUT_SECONDS = "120"
 # Preserve failed namespaces and their Pods for troubleshooting instead of
 # deleting them after diagnostics capture.
 LLM_D_BENCH_RETAIN_NAMESPACE_ON_FAILURE = "false"
-# Values in this allowlist are injected into the modelserver Deployment.
+# Values in this allowlist are injected into the local Deploy runtime's
+# modelserver Deployment. They also initialize the corresponding Remote Deploy
+# Target fields when that browser has no saved override.
 HTTP_PROXY = "http://proxy.ims.intel.com:911"
 HTTPS_PROXY = "http://proxy.ims.intel.com:911"
+NO_PROXY = "intel.com,.intel.com,localhost,127.0.0.1"
 HF_ENDPOINT = "https://hf-mirror.com"
+
+# Deployment Source and Model Runtime form defaults. These values are exposed
+# through the allowlisted general configuration endpoint; other process
+# environment variables are never returned to the browser.
+LLM_D_BRANCH = "tpc-llmdbench"
+# Set both fields to use a hostPath-backed model cache in the modelserver.
+LLM_D_MOUNT_PATH = ""
+LLM_D_MOUNT_MODEL_NAME = ""
+
+# Compatibility aliases for deployments that adopted the first Remote Deploy
+# Target configuration draft. New deployments should use LLM_D_ROOT and the
+# standard proxy variables above.
+# LLM_D_REPOSITORY = "https://github.com/llm-d/llm-d.git"
+# LLM_D_HTTP_PROXY = "http://proxy.ims.intel.com:911"
+# LLM_D_HTTPS_PROXY = "http://proxy.ims.intel.com:911"
+# LLM_D_NO_PROXY = "intel.com,.intel.com,localhost,127.0.0.1"
