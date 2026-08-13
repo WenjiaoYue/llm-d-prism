@@ -583,7 +583,7 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
     });
     const [listLoading, setListLoading] = useState(true);
     const [page, setPage] = useState(0);
-    const [pageSize, setPageSize] = useState(5);
+    const [pageSize, setPageSize] = useState(7);
     const [statusFilter, setStatusFilter] = useState('');
     const [searchInput, setSearchInput] = useState('');
     const [search, setSearch] = useState('');
@@ -2193,7 +2193,7 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
                                             setPage(0);
                                         }}
                                     >
-                                        {[5, 10, 20, 50, 100].map((size) => <option key={size} value={size}>{size}</option>)}
+                                        {[5, 7, 10, 20, 50, 100].map((size) => <option key={size} value={size}>{size}</option>)}
                                     </Select>
                                     <Button variant="secondary" size="sm" disabled={page === 0} onClick={() => setPage((current) => Math.max(0, current - 1))} aria-label="Previous page">
                                         <ChevronLeft className="h-3.5 w-3.5" />

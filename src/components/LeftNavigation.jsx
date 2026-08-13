@@ -12,6 +12,7 @@ import {
     DollarSign,
     FileCode,
     Activity,
+    Webcam,
     TrendingUp,
     Zap,
     Settings,
@@ -51,6 +52,7 @@ const MENU_GROUPS = [
             { id: 'regressions-analysis', label: 'Regressions & analysis', icon: Activity, view: 'regressions-analysis' },
             { id: 'benchmark-browser', label: 'Benchmark browser', icon: BarChart2, view: 'benchmark-browser' },
             { id: 'schema-browser', label: 'Schema explorer', icon: FileCode, view: 'schema-explorer', disabled: false },
+            { id: 'cluster-monitoring-stack', label: 'Observability', icon: Webcam, view: 'cluster-monitoring-stack' },
             { id: 'value-analysis', label: 'Value analysis', icon: TrendingUp, view: 'value-analysis', disabled: true }
         ]
     },
