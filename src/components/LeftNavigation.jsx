@@ -51,8 +51,7 @@ const MENU_GROUPS = [
             { id: 'regressions-analysis', label: 'Regressions & analysis', icon: Activity, view: 'regressions-analysis' },
             { id: 'benchmark-browser', label: 'Benchmark browser', icon: BarChart2, view: 'benchmark-browser' },
             { id: 'schema-browser', label: 'Schema explorer', icon: FileCode, view: 'schema-explorer', disabled: false },
-            { id: 'value-analysis', label: 'Value analysis', icon: TrendingUp, view: 'value-analysis', disabled: true },
-            { id: 'simulation', label: 'Simulation', icon: FlaskConical, view: 'simulation' }
+            { id: 'value-analysis', label: 'Value analysis', icon: TrendingUp, view: 'value-analysis', disabled: true }
         ]
     },
     {
@@ -132,7 +131,7 @@ const ITEM_THEMES = {
         activeIcon: 'bg-gradient-to-br from-emerald-500 to-teal-500 text-white shadow-[0_0_15px_rgba(16,185,129,0.35)]',
         indicator: 'bg-gradient-to-b from-emerald-400 to-teal-500 shadow-[0_0_8px_rgba(16,185,129,0.6)]'
     },
-    'simulation': {
+    'opt-simulation': {
         activeBg: 'bg-gradient-to-r from-violet-950/20 via-fuchsia-950/10 to-slate-950/20 border-violet-500/20 text-violet-300',
         activeIcon: 'bg-gradient-to-br from-violet-500 to-fuchsia-500 text-white shadow-[0_0_15px_rgba(139,92,246,0.35)]',
         indicator: 'bg-gradient-to-b from-violet-400 to-fuchsia-500 shadow-[0_0_8px_rgba(139,92,246,0.6)]'

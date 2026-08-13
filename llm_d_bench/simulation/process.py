@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
 from .errors import SimulationCancelledError, SimulationExecutionError
+from .models import BackendAvailability
 
 
 def utc_now() -> datetime:
@@ -33,7 +34,7 @@ class RunContext:
     process: asyncio.subprocess.Process | None = None
 
 
-def executable_availability(executable: str) -> dict:
+def executable_availability(executable: str) -> BackendAvailability:
     try:
         probe = subprocess.run(
             [executable, "--version"],
@@ -44,16 +45,16 @@ def executable_availability(executable: str) -> dict:
             check=False,
         )
     except FileNotFoundError:
-        return {
-            "available": False,
-            "version": None,
-            "unavailable_reason": f"Executable '{executable}' was not found in PATH",
-        }
+        return BackendAvailability(
+            available=False,
+            version=None,
+            unavailable_reason=f"Executable '{executable}' was not found in PATH",
+        )
     except (OSError, subprocess.TimeoutExpired):
-        return {"available": True, "version": None, "unavailable_reason": None}
+        return BackendAvailability(available=True, version=None, unavailable_reason=None)
     output = (probe.stdout or probe.stderr or "").strip().splitlines()
     version = output[0][:200] if probe.returncode == 0 and output else None
-    return {"available": True, "version": version, "unavailable_reason": None}
+    return BackendAvailability(available=True, version=version, unavailable_reason=None)
 
 
 async def terminate_process(process: asyncio.subprocess.Process, grace_seconds: float = 5) -> None:
@@ -82,11 +83,11 @@ async def _copy_stream(
 
 async def execute_command(
     executable: str,
-    args: list[str],
+    args: Sequence[str],
     artifact_dir: Path,
     timeout_seconds: int,
     context: RunContext,
-    progress_duration_seconds: float | None = None,
+    progress_request_counts: Callable[[], tuple[int, int | None] | None] | None = None,
 ) -> CommandResult:
     artifact_dir.mkdir(parents=True, exist_ok=True)
     stdout_path = artifact_dir / "stdout.log"
@@ -111,17 +112,25 @@ async def execute_command(
         cancel_task = asyncio.create_task(context.cancel_event.wait())
         timeout_task = asyncio.create_task(asyncio.sleep(timeout_seconds))
         progress_task: asyncio.Task | None = None
-        if progress_duration_seconds and progress_duration_seconds > 0:
+        if progress_request_counts is not None:
             started_monotonic = asyncio.get_running_loop().time()
 
             async def report_progress() -> None:
                 while True:
-                    elapsed = asyncio.get_running_loop().time() - started_monotonic
-                    percent = min(90, 5 + elapsed / progress_duration_seconds * 85)
-                    context.progress(
-                        percent,
-                        f"Simulation running · {elapsed:.0f}s / {progress_duration_seconds:.0f}s",
-                    )
+                    counts = await asyncio.to_thread(progress_request_counts)
+                    if counts is not None:
+                        completed, expected = counts
+                        elapsed = asyncio.get_running_loop().time() - started_monotonic
+                        percent = min(99, completed / expected * 100) if expected is not None and expected > 0 else 0
+                        request_progress = (
+                            f"{completed} / {expected} requests completed"
+                            if expected is not None
+                            else f"{completed} requests completed"
+                        )
+                        context.progress(
+                            percent,
+                            f"Simulation running · {elapsed:.0f}s elapsed · {request_progress}",
+                        )
                     await asyncio.sleep(1)
 
             progress_task = asyncio.create_task(report_progress())

@@ -32,6 +32,7 @@ import { MOCK_MODELS, MOCK_ACCELERATORS, MOCK_MACHINE_TYPES, MOCK_REGISTRY, CAND
 import { useWorkflow, STAGES, stageByView } from './workflowStore';
 import RemoteDeploymentTarget from './RemoteDeploymentTarget';
 import { cleanLocalDeploymentCase, fetchHostFingerprint, getLocalDeploymentCase, getLocalDeploymentRun, refreshLocalDeploymentCase, restartLocalDeploymentCase, searchLocalDeploymentRuns, stopLocalDeploymentCase } from './remoteDeployBackend';
+import SimulationDashboard from '../SimulationDashboard';
 
 const PROVIDED_SERVICE_CONFIGURATIONS = [
     { id: 'optimized-baseline-replica-1-tp-1', guide: 'optimized-baseline', model: 'Qwen/Qwen3-0.6B', replicas: 1, tensorParallelSize: 1 },
@@ -854,9 +855,12 @@ export default function OptimizationStage({ stageView, onNavigateBack, onNavigat
                 isPrototype
             />
 
-            <div className="max-w-4xl mx-auto px-4 sm:px-6 py-8 space-y-5">
+            <div className={cn('py-8 space-y-5', stage.id === 'simulation' ? 'w-full' : 'max-w-4xl mx-auto px-4 sm:px-6')}>
                 {/* Context strip: position in the pipeline + progress + mock tag */}
-                <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className={cn(
+                    'flex flex-wrap items-center justify-between gap-3',
+                    stage.id === 'simulation' && 'mx-4 sm:mx-6 lg:ml-28 lg:mr-8',
+                )}>
                     <div className="flex items-center gap-2 text-xs text-slate-400">
                         <button onClick={() => onNavigate?.('optimization-workspace')} className="hover:text-slate-200 cursor-pointer">Deploy workflow</button>
                         <ChevronRight className="w-3 h-3 text-slate-600" />
@@ -876,7 +880,9 @@ export default function OptimizationStage({ stageView, onNavigateBack, onNavigat
                 </div>
 
                 {/* Stage content */}
-                <Panel padding="none" className="overflow-hidden">
+                {stage.id === 'simulation' ? (
+                    <SimulationDashboard embedded />
+                ) : <Panel padding="none" className="overflow-hidden">
                     <div className="flex items-center justify-between gap-4 px-5 py-3.5 border-b border-theme-border">
                         <h2 className="text-base font-bold text-theme-text truncate">{stage.label}</h2>
                         <StatusText status={status} />
@@ -884,10 +890,14 @@ export default function OptimizationStage({ stageView, onNavigateBack, onNavigat
                     <div className="p-5">
                         <StageBody stageId={stage.id} ctx={ctx} />
                     </div>
-                </Panel>
+                </Panel>}
 
                 {/* Guidance: previous / next */}
-                <div className={cn('rounded-2xl border bg-slate-900/40 px-4 py-3 flex flex-wrap items-center justify-between gap-3', stage.parallel ? 'border-violet-500/20' : 'border-slate-800')}>
+                <div className={cn(
+                    'rounded-2xl border bg-slate-900/40 px-4 py-3 flex flex-wrap items-center justify-between gap-3',
+                    stage.parallel ? 'border-violet-500/20' : 'border-slate-800',
+                    stage.id === 'simulation' && 'mx-4 sm:mx-6 lg:ml-28 lg:mr-8',
+                )}>
                     {prev ? (
                         <Button variant="secondary" onClick={() => onNavigate?.(prev.view)}>
                             <ArrowLeft className="w-3.5 h-3.5" /> {prev.label}

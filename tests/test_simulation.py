@@ -1,31 +1,51 @@
 import asyncio
+import importlib
 import json
 import shutil
+import subprocess
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 
 import llm_d_bench.simulation.service as simulation_service
 from llm_d_bench.api import app
-from llm_d_bench.simulation import aiperf_backend, trace_replayer_backend
 from llm_d_bench.simulation.backends import (
-    AIPerfBackend,
-    TraceReplayerBackend,
-    _command_for_log,
-    _execution_trace_path,
+    Backend,
+    get_backend,
     list_backends,
     live_completion_timeline_from_artifacts,
     live_summary_from_artifacts,
+    register_backend,
     response_code_issues_from_artifacts,
     status_code_breakdown_from_artifacts,
 )
+from llm_d_bench.simulation.backends import command_for_log as _command_for_log
+from llm_d_bench.simulation.backends.aiperf import AIPerfBackend
+from llm_d_bench.simulation.backends.trace_replayer import TraceReplayerBackend
 from llm_d_bench.simulation.endpoints import models_url
 from llm_d_bench.simulation.errors import (
     SimulationCancelledError,
     SimulationConfigurationError,
+)
+from llm_d_bench.simulation.models import (
+    ArtifactRecord,
+    BackendCommand,
+    BackendDescriptor,
+    SimulationArtifact,
+    SimulationConfig,
+    SimulationDataset,
+    SimulationPrompt,
+    SimulationRequestResult,
+    SimulationResponseCodeIssuePage,
+    SimulationResult,
+    SimulationTask,
+    SimulationTaskCreateRequest,
+    SimulationTaskListPage,
+    SimulationTrace,
 )
 from llm_d_bench.simulation.process import CommandResult, RunContext, execute_command
 from llm_d_bench.simulation.service import (
@@ -36,19 +56,16 @@ from llm_d_bench.simulation.service import (
     rerun_task,
     reset_service_state,
     save_task,
+    stop_task,
 )
-from llm_d_bench.simulation.timeline import (
-    build_timeline_index,
-    materialize_trace_range,
-    timeline_response,
-)
-from llm_d_bench.simulation.tokenizers import ensure_tokenizer, model_cache_path
 from llm_d_bench.simulation.traces import (
-    TRACE_PRESETS,
-    _transform_downloaded_trace,
-    download_trace_preset,
-    resolve_trace_path,
-    validate_trace,
+    BailianTrace,
+    BasetenTrace,
+    BaseTrace,
+    BurstGPTTrace,
+    MooncakeTrace,
+    WekaPublicDatasetTrace,
+    trace_registry,
 )
 
 
@@ -67,59 +84,74 @@ def simulation_root(tmp_path, monkeypatch):
     shutil.rmtree(tmp_path, ignore_errors=True)
 
 
-def task_record(root: Path, task_id: str, status: str = "completed") -> dict:
+def task_record(root: Path, task_id: str, status: str = "completed") -> SimulationTask:
     now = datetime.now(UTC).isoformat().replace("+00:00", "Z")
-    return {
-        "id": task_id,
-        "name": f"task {task_id}",
-        "description": "",
-        "scenario": "chat",
-        "status": status,
-        "endpoint_url": "http://127.0.0.1:8000",
-        "model_name": "model",
-        "simulation": {
-            "backend": "aiperf",
-            "backend_options": {},
-            "duration_seconds": 60,
-            "num_requests": None,
-            "stream": True,
-            "warmup_enabled": False,
-            "grace_period_seconds": 30,
-        },
-        "prompt": {
-            "type": "trace",
-            "dataset": {
-                "name": "mooncake-arxiv",
-                "scenario": "chat",
-                "tokenizer": None,
-            },
-            "trace": {
-                "path": "mooncake_trace.jsonl",
-                "format": "mooncake_trace",
-                "fixed_schedule": True,
-                "timeout_seconds": 900,
-                "synthesis_speedup_ratio": 1,
-            },
-        },
-        "task_dir": str(root / "tasks" / task_id),
-        "progress_percent": 100 if status == "completed" else 0,
-        "progress_message": status,
-        "logs": ["large log"],
-        "result": None,
-        "error_message": None,
-        "created_at": now,
-        "started_at": None,
-        "completed_at": now if status in {"completed", "failed", "cancelled"} else None,
-        "owner_pid": None,
-        "owner_instance_id": None,
-    }
+    return SimulationTask(
+        id=task_id,
+        name=f"task {task_id}",
+        description="",
+        scenario="chat",
+        status=status,
+        endpoint_url="http://127.0.0.1:8000",
+        model_name="model",
+        simulation=SimulationConfig(
+            backend="aiperf",
+            backend_options={},
+            duration_seconds=60,
+            num_requests=None,
+            stream=True,
+            warmup_enabled=False,
+            grace_period_seconds=30,
+        ),
+        prompt=SimulationPrompt(
+            type="trace",
+            dataset=SimulationDataset(
+                name="mooncake-arxiv",
+                scenario="chat",
+                tokenizer=None,
+            ),
+            trace=SimulationTrace(
+                path="mooncake_trace.jsonl",
+                format="mooncake_trace",
+                fixed_schedule=True,
+                timeout_seconds=900,
+                synthesis_speedup_ratio=1,
+            ),
+        ),
+        task_dir=str(root / "tasks" / task_id),
+        progress_percent=100 if status == "completed" else 0,
+        progress_message=status,
+        logs=["large log"],
+        result=None,
+        error_message=None,
+        created_at=now,
+        started_at=None,
+        completed_at=now if status in {"completed", "failed", "cancelled"} else None,
+        owner_pid=None,
+        owner_instance_id=None,
+    )
+
+
+def update_simulation(task: SimulationTask, **changes) -> None:
+    task.simulation = SimulationConfig.model_validate({**task.simulation.model_dump(mode="python"), **changes})
+
+
+def update_dataset(task: SimulationTask, **changes) -> None:
+    dataset = SimulationDataset.model_validate({**task.prompt.dataset.model_dump(mode="python"), **changes})
+    task.prompt = task.prompt.model_copy(update={"dataset": dataset}, deep=True)
+
+
+def update_trace(task: SimulationTask, **changes) -> None:
+    trace = SimulationTrace.model_validate({**task.prompt.trace.model_dump(mode="python"), **changes})
+    task.prompt = task.prompt.model_copy(update={"trace": trace}, deep=True)
 
 
 def test_catalog_and_fastapi_contract(simulation_root):
     backends = list_backends()
-    assert [backend["name"] for backend in backends] == ["aiperf", "trace-replayer"]
-    assert all(backend["version"] for backend in backends)
-    capabilities = {backend["name"]: backend["capabilities"] for backend in backends}
+    assert all(isinstance(backend, BackendDescriptor) for backend in backends)
+    assert [backend.name for backend in backends] == ["aiperf", "trace-replayer"]
+    assert all(backend.version for backend in backends)
+    capabilities = {backend.name: backend.capabilities for backend in backends}
     assert capabilities["aiperf"]["supports_trace_range"] is True
     assert capabilities["aiperf"]["scale_factor_trace_formats"] == ["baseten_trace"]
     assert {option["name"] for option in capabilities["aiperf"]["advanced_options"]} >= {
@@ -136,7 +168,7 @@ def test_catalog_and_fastapi_contract(simulation_root):
         "mooncake_trace",
         "bailian_trace",
     ]
-    assert TRACE_PRESETS["bailian-coder"]["scenario"] == "coding"
+    assert trace_registry.get("bailian-coder")["scenario"] == "coding"
     with TestClient(app) as client:
         assert client.get("/api/health").status_code == 200
         assert client.get("/api/simulation/health").status_code == 200
@@ -149,7 +181,7 @@ def test_catalog_and_fastapi_contract(simulation_root):
             "api-calling",
             "coding",
         ]
-        datasets = client.get("/api/simulation/trace-datasets").json()["presets"]
+        datasets = client.get("/api/simulation/trace-datasets").json()["datasets"]
         coder = next(item for item in datasets if item["name"] == "bailian-coder")
         assert coder["supported_backends"] == ["aiperf", "trace-replayer"]
         baseten = next(item for item in datasets if item["name"] == "baseten-synthetic")
@@ -157,7 +189,7 @@ def test_catalog_and_fastapi_contract(simulation_root):
         weka = next(item for item in datasets if item["name"] == "weka-claude-code")
         assert weka["scenario"] == "coding"
         assert weka["supported_backends"] == ["aiperf"]
-        assert weka["source_type"] == "aiperf_public_dataset"
+        assert weka["source_type"] == "external_dataset"
         assert weka["downloaded"] is True
         burst = next(item for item in datasets if item["name"] == "burstgpt-conversation")
         assert burst["supported_backends"] == ["aiperf"]
@@ -165,7 +197,7 @@ def test_catalog_and_fastapi_contract(simulation_root):
         assert (
             client.post(
                 "/api/simulation/trace-datasets/download",
-                json={"preset": "unknown", "url": "https://example.com/trace"},
+                json={"dataset": "unknown", "url": "https://example.com/trace"},
             ).status_code
             == 422
         )
@@ -179,18 +211,93 @@ def test_catalog_and_fastapi_contract(simulation_root):
         )
 
 
+def test_backend_registration_rejects_duplicate_names():
+    list_backends()
+
+    class DuplicateBackend(Backend):
+        name = "aiperf"
+        display_name = "Duplicate"
+        trace_formats = []
+        capabilities = {}
+
+        async def validate_backend(self, task, context=None):
+            return None
+
+        async def run(self, task, context):
+            return {}
+
+    with pytest.raises(ValueError, match="already registered"):
+        register_backend(DuplicateBackend)
+
+
+def test_backend_discovery_and_module_boundaries():
+    discovered = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import json; "
+                "from llm_d_bench.simulation.backends.registry import list_backends; "
+                "print(json.dumps([item.name for item in list_backends()]))"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert json.loads(discovered.stdout) == ["aiperf", "trace-replayer"]
+    assert AIPerfBackend.__module__ == "llm_d_bench.simulation.backends.aiperf"
+    assert TraceReplayerBackend.__module__ == "llm_d_bench.simulation.backends.trace_replayer"
+    base_source = Path(importlib.import_module("llm_d_bench.simulation.backends.base").__file__).read_text(
+        encoding="utf-8"
+    )
+    assert "AIPerf" not in base_source
+    assert "Trace-Replayer" not in base_source
+    assert ".aiperf" not in base_source
+    assert ".trace_replayer" not in base_source
+
+
+def test_non_command_backend_contract():
+    class InProcessBackend(Backend):
+        name = "in-process"
+        display_name = "In-process"
+        trace_formats = []
+        capabilities = {"prompt_kinds": ["trace"]}
+
+        async def validate_backend(self, task):
+            return None
+
+        async def run(self, task, context):
+            return SimulationResult(
+                run_id=task.id,
+                backend="aiperf",
+                backend_version="in-process",
+                summary={},
+                artifacts=[],
+                per_request=[],
+                backend_metrics={},
+                warnings=[],
+            )
+
+    backend = InProcessBackend()
+    assert backend.descriptor().available is True
+    result = asyncio.run(backend.run(task_record(Path("."), "1234abcd"), None))
+    assert isinstance(result, SimulationResult)
+    assert result.run_id == "1234abcd"
+
+
 def test_task_details_backfills_backend_version(simulation_root):
     task = task_record(simulation_root, "1234abcd")
-    task["result"] = {
-        "run_id": task["id"],
-        "backend": "trace-replayer",
-        "backend_version": None,
-        "summary": {},
-        "artifacts": [],
-        "per_request": [],
-        "backend_metrics": {},
-        "warnings": [],
-    }
+    task.result = SimulationResult(
+        run_id=task.id,
+        backend="trace-replayer",
+        backend_version=None,
+        summary={},
+        artifacts=[],
+        per_request=[],
+        backend_metrics={},
+        warnings=[],
+    )
     asyncio.run(save_task(task))
 
     with TestClient(app) as client:
@@ -198,7 +305,183 @@ def test_task_details_backfills_backend_version(simulation_root):
 
     assert response.status_code == 200
     assert response.json()["result"]["backend_version"].startswith("0.2.0+")
-    assert asyncio.run(load_task(task["id"]))["result"]["backend_version"].startswith("0.2.0+")
+    loaded = asyncio.run(load_task(task.id))
+    assert loaded is not None
+    assert loaded.result is not None
+    assert loaded.result.backend_version.startswith("0.2.0+")
+
+
+@pytest.mark.asyncio
+async def test_typed_persistence_round_trip_preserves_result_extensions(simulation_root):
+    task = task_record(simulation_root, "1234abcd")
+    task.result = SimulationResult.model_validate(
+        {
+            "run_id": task.id,
+            "backend": "aiperf",
+            "backend_version": "0.12.0",
+            "summary": {"custom_summary_metric": {"value": 7}},
+            "artifacts": [
+                SimulationArtifact(
+                    kind="summary",
+                    path=str(Path(task.task_dir) / "artifacts" / "summary.json"),
+                    media_type="application/json",
+                )
+            ],
+            "per_request": [{"request_id": "request-1", "ttft_ms": None}],
+            "backend_metrics": {"custom_backend_metric": True},
+            "warnings": [],
+            "historical_result_extension": {"kept": True},
+        }
+    )
+
+    await save_task(task)
+    loaded = await load_task(task.id)
+
+    assert isinstance(loaded, SimulationTask)
+    assert loaded is not task
+    assert isinstance(loaded.result, SimulationResult)
+    assert isinstance(loaded.result.artifacts[0], SimulationArtifact)
+    assert isinstance(loaded.result.per_request[0], SimulationRequestResult)
+    assert loaded.result.summary["custom_summary_metric"] == {"value": 7}
+    assert loaded.result.per_request[0].request_id == "request-1"
+    assert loaded.result.per_request[0].ttft_ms is None
+    assert loaded.result.model_extra["historical_result_extension"] == {"kept": True}
+    persisted = json.loads((Path(task.task_dir) / "task.json").read_text(encoding="utf-8"))
+    assert persisted["result"]["historical_result_extension"] == {"kept": True}
+
+
+@pytest.mark.asyncio
+async def test_historical_task_json_loads_with_defaults_and_typed_results(simulation_root):
+    task = task_record(simulation_root, "1234abcd")
+    payload = task.model_dump(mode="json", exclude={"live_summary"})
+    payload.pop("endpoint_mode")
+    payload.pop("endpoint_namespace")
+    payload.pop("endpoint_service")
+    payload["prompt"]["trace"].pop("start_seconds")
+    payload["prompt"]["trace"].pop("end_seconds")
+    payload["result"] = {
+        "run_id": task.id,
+        "backend": "aiperf",
+        "summary": {"ttft": None, "legacy_metric": 9},
+        "artifacts": [
+            {
+                "kind": "summary",
+                "path": str(Path(task.task_dir) / "summary.json"),
+                "media_type": "application/json",
+            }
+        ],
+        "per_request": [],
+        "backend_metrics": {},
+        "warnings": [],
+        "legacy_parser_detail": "preserve-me",
+    }
+    directory = Path(task.task_dir)
+    directory.mkdir(parents=True)
+    (directory / "task.json").write_text(json.dumps(payload), encoding="utf-8")
+
+    loaded = await load_task(task.id)
+
+    assert isinstance(loaded, SimulationTask)
+    assert loaded.endpoint_mode == "external"
+    assert loaded.prompt.trace.start_seconds == 0
+    assert loaded.prompt.trace.end_seconds is None
+    assert isinstance(loaded.result, SimulationResult)
+    assert loaded.result.backend_version is None
+    assert loaded.result.summary["ttft"] is None
+    assert loaded.result.model_extra["legacy_parser_detail"] == "preserve-me"
+    await save_task(loaded)
+    round_trip = json.loads((directory / "task.json").read_text(encoding="utf-8"))
+    assert round_trip["result"]["legacy_parser_detail"] == "preserve-me"
+
+
+def test_model_freezing_lifecycle_mutation_and_deep_copy(simulation_root):
+    task = task_record(simulation_root, "1234abcd", "queued")
+    with pytest.raises(ValidationError):
+        task.simulation.duration_seconds = 90
+    with pytest.raises(ValidationError):
+        task.prompt.trace.path = "other.jsonl"
+    with pytest.raises(ValidationError):
+        task.status = "invalid"
+
+    copied = task.model_copy(deep=True)
+    copied.status = "running"
+    copied.logs.append("copy-only")
+    update_simulation(copied, backend_options={"threads": 4})
+
+    assert task.status == "queued"
+    assert task.logs == ["large log"]
+    assert task.simulation.backend_options == {}
+    assert copied.status == "running"
+    assert copied.simulation.backend_options == {"threads": 4}
+
+
+@pytest.mark.asyncio
+async def test_service_passes_typed_task_to_backend(simulation_root, monkeypatch):
+    trace = simulation_root / "traces" / "mooncake_trace.jsonl"
+    trace.write_text('{"timestamp":0,"input_length":1,"output_length":1,"hash_ids":[]}\n', encoding="utf-8")
+    backend = get_backend("aiperf")
+    received = []
+
+    async def validate(task):
+        received.append(task)
+
+    monkeypatch.setattr(backend, "validate", validate)
+    monkeypatch.setattr(simulation_service, "_schedule_task", lambda _task: None)
+    request = SimulationTaskCreateRequest(
+        scenario="chat",
+        backend="aiperf",
+        endpoint_url="http://127.0.0.1:8000",
+        model_name="model",
+        trace_dataset="mooncake-arxiv",
+        trace_path=trace.name,
+    )
+
+    task = await create_task(request)
+
+    assert isinstance(task, SimulationTask)
+    assert received == [task]
+    assert simulation_service.tasks[task.id] is task
+
+
+def test_create_api_keeps_json_shape_and_passes_typed_request(simulation_root, monkeypatch):
+    task = task_record(simulation_root, "1234abcd", "queued")
+    received = []
+
+    async def fake_create(request):
+        received.append(request)
+        return task
+
+    monkeypatch.setattr(importlib.import_module("llm_d_bench.simulation.router"), "create_task", fake_create)
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/simulation/tasks",
+            json={
+                "name": "API replay",
+                "description": "",
+                "scenario": "chat",
+                "backend": "aiperf",
+                "endpoint_url": "http://127.0.0.1:8000",
+                "model_name": "model",
+                "trace_dataset": "mooncake-arxiv",
+                "trace_path": "mooncake_trace.jsonl",
+                "duration_seconds": 60,
+                "scale_factor": 1,
+                "trace_timeout_seconds": 3600,
+                "fixed_schedule": True,
+                "stream": True,
+                "backend_options": {},
+            },
+        )
+
+    assert response.status_code == 202
+    payload = response.json()
+    assert payload["task_id"] == task.id
+    assert payload["status"] == "queued"
+    assert payload["task"]["id"] == task.id
+    assert payload["task"]["simulation"]["backend"] == "aiperf"
+    assert "live_summary" not in payload["task"]
+    assert len(received) == 1
+    assert isinstance(received[0], SimulationTaskCreateRequest)
 
 
 def test_models_url_normalization():
@@ -226,14 +509,13 @@ def test_command_log_quotes_arguments_and_redacts_url_credentials():
 
 
 @pytest.mark.parametrize(
-    ("environment_name", "backend_type", "backend_module"),
+    ("environment_name", "backend_type"),
     [
         (
             "TRACE_REPLAYER_EXECUTABLE",
             TraceReplayerBackend,
-            trace_replayer_backend,
         ),
-        ("AIPERF_EXECUTABLE", AIPerfBackend, aiperf_backend),
+        ("AIPERF_EXECUTABLE", AIPerfBackend),
     ],
 )
 @pytest.mark.asyncio
@@ -242,7 +524,6 @@ async def test_backend_installs_its_executable(
     monkeypatch,
     environment_name,
     backend_type,
-    backend_module,
 ):
     monkeypatch.delenv(environment_name)
     monkeypatch.setenv(
@@ -251,12 +532,12 @@ async def test_backend_installs_its_executable(
     )
     if environment_name == "AIPERF_EXECUTABLE":
         monkeypatch.setattr(
-            backend_module.sys,
+            importlib.import_module(backend_type.__module__).sys,
             "executable",
             str(simulation_root / "runtime" / "bin" / "python"),
         )
     monkeypatch.setattr(
-        backend_module.shutil,
+        importlib.import_module(backend_type.__module__).shutil,
         "which",
         lambda executable: None,
     )
@@ -287,9 +568,9 @@ async def test_all_command_backends_log_the_launch_command(
     backend,
 ):
     task = task_record(simulation_root, "1234abcd")
-    task["simulation"]["backend"] = backend.name
+    update_simulation(task, backend=backend.name)
     if backend.name == "aiperf":
-        task["prompt"]["trace"].update({"start_seconds": 10, "end_seconds": 20})
+        update_trace(task, start_seconds=10, end_seconds=20)
     executable = sys.executable
     logs = []
 
@@ -302,14 +583,23 @@ async def test_all_command_backends_log_the_launch_command(
     async def command(_task):
         args = ["--version"]
         if backend.name == "aiperf":
-            args.extend(["--input-file", "/tmp/selected_trace.parquet"])
-        return args, 10
+            args.extend(["--input-file", str(simulation_root / "selected_trace.parquet")])
+        return BackendCommand(args=tuple(args), timeout_seconds=10)
 
     async def parse(_task, _result, _version):
-        return {}
+        return SimulationResult(
+            run_id=_task.id,
+            backend=backend.name,
+            backend_version=_version,
+            summary={},
+            artifacts=[],
+            per_request=[],
+            backend_metrics={},
+            warnings=[],
+        )
 
     async def execute(*_args, **_kwargs):
-        root = Path(task["task_dir"])
+        root = Path(task.task_dir)
         root.mkdir(parents=True)
         now = datetime.now(UTC)
         return CommandResult(0, now, now, root / "stdout.log", root / "stderr.log")
@@ -318,7 +608,8 @@ async def test_all_command_backends_log_the_launch_command(
     monkeypatch.setattr(backend, "prepare_executable", prepare)
     monkeypatch.setattr(backend, "command", command)
     monkeypatch.setattr(backend, "parse", parse)
-    monkeypatch.setattr("llm_d_bench.simulation.backends.execute_command", execute)
+    monkeypatch.setattr(backend, "expected_request_count", lambda _task: 1)
+    monkeypatch.setattr("llm_d_bench.simulation.backends.base.execute_command", execute)
     context = RunContext(asyncio.Event(), logs.append, lambda *_args: None)
 
     await backend.run(task, context)
@@ -326,7 +617,8 @@ async def test_all_command_backends_log_the_launch_command(
     assert any(log.startswith(f"Command: {executable} --version") for log in logs)
     if backend.name == "aiperf":
         assert any(
-            "Replay range: 10.000s-20.000s source time" in log and "input=/tmp/selected_trace.parquet" in log
+            "Replay range: 10.000s-20.000s source time" in log
+            and f"input={simulation_root / 'selected_trace.parquet'}" in log
             for log in logs
         )
 
@@ -334,32 +626,72 @@ async def test_all_command_backends_log_the_launch_command(
 @pytest.mark.asyncio
 async def test_rerun_copies_configuration(simulation_root, monkeypatch):
     original = task_record(simulation_root, "1234abcd")
-    original["name"] = "production replay"
-    original["endpoint_mode"] = "in-cluster"
-    original["endpoint_namespace"] = "serving"
-    original["endpoint_service"] = "gateway"
-    original["simulation"]["backend_options"] = {"threads": 4}
-    original["prompt"]["trace"]["start_seconds"] = 10
-    original["prompt"]["trace"]["end_seconds"] = 40
+    original.name = "production replay"
+    original.endpoint_mode = "in-cluster"
+    original.endpoint_namespace = "serving"
+    original.endpoint_service = "gateway"
+    original.simulation = SimulationConfig(
+        backend="aiperf",
+        backend_options={"threads": 4},
+        duration_seconds=12.5,
+        num_requests=None,
+        stream=True,
+        warmup_enabled=False,
+        grace_period_seconds=7.5,
+    )
+    update_dataset(original, tokenizer="/models/tokenizer.json")
+    update_trace(original, start_seconds=10, end_seconds=40, timeout_seconds=90.5)
     await save_task(original)
-    captured = {}
+    monkeypatch.setattr("llm_d_bench.simulation.service._schedule_task", lambda _task: None)
 
-    async def fake_create_task(input_data):
-        captured.update(input_data)
-        return {
-            **original,
-            "id": "87654321",
-            "task_dir": str(simulation_root / "tasks/87654321"),
-        }
+    class AvailableBackend:
+        async def validate(self, _task):
+            return None
 
-    monkeypatch.setattr("llm_d_bench.simulation.service.create_task", fake_create_task)
-    rerun = await rerun_task(original["id"])
-    assert rerun["name"] == "production replay · rerun 87654321"
-    assert captured["endpoint_mode"] == "in-cluster"
-    assert captured["endpoint_namespace"] == "serving"
-    assert captured["trace_start_seconds"] == 10
-    assert captured["trace_end_seconds"] == 40
-    assert captured["backend_options"] == {"threads": 4}
+    monkeypatch.setattr(simulation_service, "get_backend", lambda _name: AvailableBackend())
+    rerun = await rerun_task(original.id)
+    assert rerun.name == f"production replay · rerun {rerun.id}"
+    assert rerun.endpoint_mode == "in-cluster"
+    assert rerun.endpoint_namespace == "serving"
+    assert rerun.prompt.dataset.tokenizer == "/models/tokenizer.json"
+    assert rerun.prompt.trace.start_seconds == 10
+    assert rerun.prompt.trace.end_seconds == 40
+    assert rerun.prompt.trace.timeout_seconds == 90.5
+    assert rerun.simulation.duration_seconds == 12.5
+    assert rerun.simulation.grace_period_seconds == 7.5
+    assert rerun.simulation.backend_options == {"threads": 4}
+    assert rerun.result is None
+    assert rerun.logs == []
+
+
+@pytest.mark.asyncio
+async def test_stop_is_idempotent_for_terminal_tasks(simulation_root):
+    for index, status in enumerate(("completed", "failed", "cancelled")):
+        task = task_record(simulation_root, f"1234abc{index}", status)
+        await save_task(task)
+        await stop_task(task.id)
+        loaded = await load_task(task.id)
+        assert loaded.status == status
+
+
+def test_simulation_config_backend_options_are_immutable():
+    config = SimulationConfig(
+        backend="aiperf",
+        backend_options={"nested": {"percentiles": [90, 99]}},
+        duration_seconds=60,
+        num_requests=None,
+        stream=True,
+        warmup_enabled=False,
+        grace_period_seconds=30,
+    )
+
+    with pytest.raises(TypeError, match="cannot be modified"):
+        config.backend_options["threads"] = 4
+    with pytest.raises(TypeError, match="cannot be modified"):
+        config.backend_options["nested"]["threads"] = 4
+    with pytest.raises(TypeError):
+        config.backend_options["nested"]["percentiles"][0] = 50
+    assert config.model_dump(mode="json")["backend_options"] == {"nested": {"percentiles": [90, 99]}}
 
 
 @pytest.mark.asyncio
@@ -372,10 +704,10 @@ async def test_queued_tasks_run_in_creation_order(simulation_root, monkeypatch):
     second_release = asyncio.Event()
 
     async def fake_run(task):
-        task["status"] = "running"
-        started.append(task["id"])
-        await (first_release if task["id"] == first["id"] else second_release).wait()
-        task["status"] = "completed"
+        task.status = "running"
+        started.append(task.id)
+        await (first_release if task.id == first.id else second_release).wait()
+        task.status = "completed"
 
     monkeypatch.setattr(simulation_service, "_run_task", fake_run)
     simulation_service._schedule_task(first)
@@ -383,7 +715,7 @@ async def test_queued_tasks_run_in_creation_order(simulation_root, monkeypatch):
     scheduled = list(simulation_service.runners.values())
     await asyncio.sleep(0.05)
     assert started == ["11111111"]
-    assert second["status"] == "queued"
+    assert second.status == "queued"
 
     first_release.set()
     for _ in range(20):
@@ -402,11 +734,11 @@ async def test_managed_tokenizer_uses_model_cache(simulation_root, monkeypatch):
         "SIMULATION_TOKENIZER_CACHE_DIR",
         str(simulation_root / "tokenizers"),
     )
-    cached = model_cache_path("organization/model")
+    cached = TraceReplayerBackend.tokenizer_cache_path("organization/model")
     cached.mkdir(parents=True)
     (cached / "tokenizer.json").write_text('{"version":"1"}\n', encoding="utf-8")
     (cached / "tokenizer_config.json").write_text('{"model_max_length":4096}\n', encoding="utf-8")
-    tokenizer, config = await ensure_tokenizer("organization/model")
+    tokenizer, config = await TraceReplayerBackend.ensure_tokenizer("organization/model")
     assert tokenizer == cached / "tokenizer.json"
     assert config == cached / "tokenizer_config.json"
 
@@ -415,35 +747,32 @@ async def test_managed_tokenizer_uses_model_cache(simulation_root, monkeypatch):
 async def test_backend_scenario_dataset_file_binding(simulation_root):
     trace = simulation_root / "traces" / "qwen_coder_blksz_16.jsonl"
     trace.write_text("{}\n", encoding="utf-8")
-    request = {
-        "name": "mismatch",
-        "description": "",
-        "scenario": "chat",
-        "backend": "aiperf",
-        "endpoint_url": "http://127.0.0.1:8000",
-        "model_name": "model",
-        "trace_dataset": "bailian-coder",
-        "trace_path": trace.name,
-        "tokenizer": None,
-        "duration_seconds": 60,
-        "scale_factor": 1,
-        "trace_timeout_seconds": 3600,
-        "fixed_schedule": True,
-        "stream": True,
-        "backend_options": {},
-    }
+    request = SimulationTaskCreateRequest(
+        name="mismatch",
+        description="",
+        scenario="chat",
+        backend="aiperf",
+        endpoint_url="http://127.0.0.1:8000",
+        model_name="model",
+        trace_dataset="bailian-coder",
+        trace_path=trace.name,
+        duration_seconds=60,
+        scale_factor=1,
+        trace_timeout_seconds=3600,
+        fixed_schedule=True,
+        stream=True,
+        backend_options={},
+    )
     with pytest.raises(SimulationConfigurationError, match="belongs to scenario 'coding'"):
         await create_task(request)
-    request["scenario"] = "coding"
-    request["trace_path"] = "other.jsonl"
+    request = request.model_copy(update={"scenario": "coding", "trace_path": "other.jsonl"})
     with pytest.raises(SimulationConfigurationError, match="does not match"):
         await create_task(request)
-    request["trace_path"] = trace.name
-    request["scale_factor"] = 2
+    request = request.model_copy(update={"trace_path": trace.name, "scale_factor": 2})
     with pytest.raises(SimulationConfigurationError, match="does not support scale_factor"):
         await create_task(request)
-    request.update(
-        {
+    request = request.model_copy(
+        update={
             "backend": "trace-replayer",
             "scale_factor": 1,
             "trace_start_seconds": 1,
@@ -458,8 +787,7 @@ async def test_backend_scenario_dataset_file_binding(simulation_root):
 @pytest.mark.asyncio
 async def test_backends_validate_error_rate_slo(simulation_root, backend):
     task = task_record(simulation_root, "1234abcd")
-    task["simulation"]["backend"] = backend.name
-    task["simulation"]["backend_options"] = {"error_rate_slo": 101}
+    update_simulation(task, backend=backend.name, backend_options={"error_rate_slo": 101})
     with pytest.raises(
         SimulationConfigurationError,
         match="error_rate_slo must be a percentage from 0 to 100",
@@ -470,30 +798,32 @@ async def test_backends_validate_error_rate_slo(simulation_root, backend):
 @pytest.mark.asyncio
 async def test_persistence_listing_recovery_and_safe_deletion(simulation_root):
     completed = task_record(simulation_root, "11111111")
-    completed["created_at"] = "2026-01-01T00:00:00.000Z"
+    completed.created_at = "2026-01-01T00:00:00.000Z"
     interrupted = task_record(simulation_root, "22222222", "running")
-    interrupted["created_at"] = "2026-01-02T00:00:00.000Z"
-    interrupted["model_name"] = "other-model"
-    interrupted["endpoint_url"] = "http://inference.example/v1"
-    interrupted["prompt"]["dataset"]["name"] = "other-dataset"
+    interrupted.created_at = "2026-01-02T00:00:00.000Z"
+    interrupted.model_name = "other-model"
+    interrupted.endpoint_url = "http://inference.example/v1"
+    update_dataset(interrupted, name="other-dataset")
     await asyncio.gather(save_task(completed), save_task(interrupted))
     listed = await list_tasks(limit=100)
-    assert [task["id"] for task in listed["tasks"]] == ["22222222", "11111111"]
-    assert listed["tasks"][0]["logs"] == []
-    assert listed["facets"]["models"] == ["model", "other-model"]
+    assert isinstance(listed, SimulationTaskListPage)
+    assert [task.id for task in listed.tasks] == ["22222222", "11111111"]
+    assert listed.tasks[0].logs == []
+    assert listed.facets["models"] == ["model", "other-model"]
     second_page = await list_tasks(offset=1, limit=1)
-    assert second_page["offset"] == 1
-    assert second_page["limit"] == 1
-    assert [task["id"] for task in second_page["tasks"]] == ["11111111"]
-    assert (await list_tasks(model="other-model", limit=1))["total"] == 1
-    assert (await list_tasks(dataset="other-dataset", limit=1))["total"] == 1
-    assert (await list_tasks(endpoint="INFERENCE.EXAMPLE", limit=1))["total"] == 1
-    assert (await list_tasks(created_after="2026-01-01T12:00:00+00:00", limit=1))["total"] == 1
+    assert second_page.offset == 1
+    assert second_page.limit == 1
+    assert [task.id for task in second_page.tasks] == ["11111111"]
+    assert (await list_tasks(model="other-model", limit=1)).total == 1
+    assert (await list_tasks(dataset="other-dataset", limit=1)).total == 1
+    assert (await list_tasks(endpoint="INFERENCE.EXAMPLE", limit=1)).total == 1
+    assert (await list_tasks(created_after="2026-01-01T12:00:00+00:00", limit=1)).total == 1
     recovered = await load_task("22222222")
-    assert recovered["status"] == "failed"
-    assert recovered["progress_message"] == "Simulation interrupted by service restart"
+    assert recovered is not None
+    assert recovered.status == "failed"
+    assert recovered.progress_message == "Simulation interrupted by service restart"
     await delete_task("11111111")
-    assert not Path(completed["task_dir"]).exists()
+    assert not Path(completed.task_dir).exists()
 
 
 def test_trace_path_and_format_validation(simulation_root):
@@ -502,19 +832,26 @@ def test_trace_path_and_format_validation(simulation_root):
         '{"timestamp": 1, "input_length": 2, "output_length": 3}\n',
         encoding="utf-8",
     )
-    validate_trace(trace, "mooncake_trace")
-    assert resolve_trace_path(trace.name) == trace
+    MooncakeTrace(trace).validate()
+    assert isinstance(trace_registry.resolve(trace.name, "mooncake_trace"), MooncakeTrace)
+    assert isinstance(trace_registry.resolve(trace.name, "bailian_trace"), BailianTrace)
+    assert isinstance(trace_registry.resolve(trace.name, "baseten_trace"), BasetenTrace)
+    assert isinstance(trace_registry.resolve(trace.name, "burst_gpt_trace"), BurstGPTTrace)
+    assert isinstance(
+        trace_registry.resolve("semianalysis_cc_traces_weka_no_subagents", "weka_public_dataset"),
+        WekaPublicDatasetTrace,
+    )
     outside = simulation_root / "outside.jsonl"
     outside.write_text("{}\n", encoding="utf-8")
     with pytest.raises(SimulationConfigurationError, match="inside"):
-        resolve_trace_path("../outside.jsonl")
+        trace_registry.resolve("../outside.jsonl", "mooncake_trace")
     lfs = simulation_root / "traces" / "lfs.jsonl"
     lfs.write_text("version https://git-lfs.github.com/spec/v1\n", encoding="utf-8")
     with pytest.raises(ValueError, match="Git LFS pointer"):
-        validate_trace(lfs, "mooncake_trace")
+        MooncakeTrace(lfs).validate()
 
 
-def test_timeline_index_and_range_materialization(simulation_root):
+def test_timeline_index(simulation_root):
     trace = simulation_root / "traces" / "mooncake_trace.jsonl"
     trace.write_text(
         "\n".join(
@@ -531,28 +868,10 @@ def test_timeline_index_and_range_materialization(simulation_root):
         + "\n",
         encoding="utf-8",
     )
-    index = build_timeline_index(trace, "mooncake_trace")
-    timeline = timeline_response(index, 3)
+    timeline = MooncakeTrace(trace).timeline(3)
     assert timeline["duration_seconds"] == 2
     assert timeline["request_count"] == 5
     assert sum(item["request_count"] for item in timeline["bins"]) == 5
-
-    aiperf_slice = simulation_root / "aiperf-slice.jsonl"
-    assert materialize_trace_range(trace, aiperf_slice, 0.5, 1.5, "mooncake_trace") == 3
-    aiperf_records = [json.loads(line) for line in aiperf_slice.read_text(encoding="utf-8").splitlines()]
-    assert [record["timestamp"] for record in aiperf_records] == [0, 500, 1000]
-
-    replayer_slice = simulation_root / "replayer-slice.jsonl"
-    materialize_trace_range(
-        trace,
-        replayer_slice,
-        0.5,
-        1.5,
-        "mooncake_trace",
-        timestamps_in_seconds=True,
-    )
-    replayer_records = [json.loads(line) for line in replayer_slice.read_text(encoding="utf-8").splitlines()]
-    assert [record["timestamp"] for record in replayer_records] == [0, 0.5, 1]
 
     with TestClient(app) as client:
         response = client.get("/api/simulation/trace-datasets/mooncake-arxiv/timeline?bins=50")
@@ -561,45 +880,35 @@ def test_timeline_index_and_range_materialization(simulation_root):
 
 
 @pytest.mark.asyncio
-async def test_baseten_preset_is_generated_and_materialized(simulation_root):
-    result = await download_trace_preset("baseten-synthetic")
+async def test_baseten_dataset_uses_native_range_with_replay_speedup(simulation_root):
+    result = await BaseTrace.download("baseten-synthetic")
     source = Path(result["path"])
-    index = build_timeline_index(source, "baseten_trace")
+    index = BasetenTrace(source).build_timeline_index()
     assert index["request_count"] == 600
     assert index["duration_seconds"] == 599
 
-    selected = simulation_root / "selected.parquet"
-    assert (
-        materialize_trace_range(
-            source,
-            selected,
-            10,
-            20,
-            "baseten_trace",
-        )
-        == 11
-    )
-
     task = task_record(simulation_root, "1234abcd")
-    task["prompt"]["trace"].update(
-        {
-            "path": source.name,
-            "format": "baseten_trace",
-            "start_seconds": 10,
-            "end_seconds": 20,
-            "synthesis_speedup_ratio": 2,
-        }
+    update_trace(
+        task,
+        path=source.name,
+        format="baseten_trace",
+        start_seconds=10,
+        end_seconds=20,
+        synthesis_speedup_ratio=2,
     )
-    args, _timeout = await AIPerfBackend().command(task)
+    command = await AIPerfBackend().command(task)
+    assert isinstance(command, BackendCommand)
+    args = command.args
     assert args[args.index("--custom-dataset-type") + 1] == "baseten_trace"
-    assert args[args.index("--replay-speedup") + 1] == "2"
+    assert args[args.index("--replay-speedup") + 1] == "2.0"
     assert "--synthesis-speedup-ratio" not in args
-    assert "--fixed-schedule-start-offset" not in args
-    assert "--fixed-schedule-end-offset" not in args
-    assert Path(args[args.index("--input-file") + 1]).is_relative_to(Path(task["task_dir"]))
+    assert Path(args[args.index("--input-file") + 1]) == source
+    assert args[args.index("--fixed-schedule-start-offset") + 1] == "10000"
+    assert args[args.index("--fixed-schedule-end-offset") + 1] == "20000"
 
-    task["prompt"]["trace"]["synthesis_speedup_ratio"] = 1
-    native_args, _timeout = await AIPerfBackend().command(task)
+    update_trace(task, synthesis_speedup_ratio=1)
+    native_command = await AIPerfBackend().command(task)
+    native_args = native_command.args
     assert Path(native_args[native_args.index("--input-file") + 1]) == source
     assert native_args[native_args.index("--fixed-schedule-start-offset") + 1] == "10000"
     assert native_args[native_args.index("--fixed-schedule-end-offset") + 1] == "20000"
@@ -608,34 +917,31 @@ async def test_baseten_preset_is_generated_and_materialized(simulation_root):
 @pytest.mark.asyncio
 async def test_aiperf_weka_public_dataset_command(simulation_root):
     task = task_record(simulation_root, "1234abcd")
-    task["scenario"] = "coding"
-    task["prompt"]["dataset"].update(
-        {
-            "name": "weka-claude-code",
-            "scenario": "coding",
-        }
+    task.scenario = "coding"
+    update_dataset(task, name="weka-claude-code", scenario="coding")
+    update_trace(
+        task,
+        path="semianalysis_cc_traces_weka_no_subagents",
+        format="weka_public_dataset",
+        fixed_schedule=False,
     )
-    task["prompt"]["trace"].update(
-        {
-            "path": "semianalysis_cc_traces_weka_no_subagents",
-            "format": "weka_public_dataset",
-            "fixed_schedule": False,
-        }
+    update_simulation(
+        task,
+        backend_options={
+            "random_seed": 42,
+            "num_profile_runs": 2,
+            "profile_run_cooldown_seconds": 3,
+            "concurrency": 4,
+            "max_context_length": 262144,
+            "trace_idle_gap_cap_seconds": 10,
+            "ttft_slo": 0.5,
+            "tpot_slo": 0.05,
+            "error_rate_slo": 1.5,
+        },
     )
-    task["simulation"]["backend_options"] = {
-        "random_seed": 42,
-        "num_profile_runs": 2,
-        "profile_run_cooldown_seconds": 3,
-        "concurrency": 4,
-        "max_context_length": 262144,
-        "trace_idle_gap_cap_seconds": 10,
-        "ttft_slo": 0.5,
-        "tpot_slo": 0.05,
-        "error_rate_slo": 1.5,
-    }
     backend = AIPerfBackend()
     await backend.validate(task)
-    args, _timeout = await backend.command(task)
+    args = (await backend.command(task)).args
     assert args[args.index("--public-dataset") + 1] == ("semianalysis_cc_traces_weka_no_subagents")
     assert args[args.index("--concurrency") + 1] == "4"
     assert args[args.index("--max-context-length") + 1] == "262144"
@@ -661,23 +967,22 @@ async def test_burstgpt_filter_timeline_and_aiperf_command(simulation_root):
         encoding="utf-8",
     )
     selected = simulation_root / "traces" / "burstgpt_conversation.csv"
-    _transform_downloaded_trace(source, selected, TRACE_PRESETS["burstgpt-conversation"])
-    validate_trace(selected, "burst_gpt_trace")
-    index = build_timeline_index(selected, "burst_gpt_trace")
+    trace_registry.get_variant("burstgpt-conversation").transform_download(
+        source,
+        selected,
+    )
+    trace = BurstGPTTrace(selected)
+    trace.validate()
+    index = trace.build_timeline_index()
     assert index["request_count"] == 2
     assert index["duration_seconds"] == 10
     assert "API log" not in selected.read_text(encoding="utf-8")
 
     task = task_record(simulation_root, "1234abcd")
-    task["prompt"]["trace"].update(
-        {
-            "path": selected.name,
-            "format": "burst_gpt_trace",
-        }
-    )
+    update_trace(task, path=selected.name, format="burst_gpt_trace")
     backend = AIPerfBackend()
     await backend.validate(task)
-    args, _timeout = await backend.command(task)
+    args = (await backend.command(task)).args
     assert args[args.index("--custom-dataset-type") + 1] == "burst_gpt_trace"
     assert args[args.index("--input-file") + 1] == str(selected)
 
@@ -701,30 +1006,29 @@ async def test_task_range_is_persisted_and_drives_duration(simulation_root):
         encoding="utf-8",
     )
     task = await create_task(
-        {
-            "name": "range",
-            "description": "",
-            "scenario": "chat",
-            "backend": "aiperf",
-            "endpoint_url": "http://127.0.0.1:8000",
-            "model_name": "model",
-            "trace_dataset": "mooncake-arxiv",
-            "trace_path": trace.name,
-            "tokenizer": None,
-            "duration_seconds": 99,
-            "scale_factor": 1,
-            "trace_start_seconds": 0.5,
-            "trace_end_seconds": 2.5,
-            "trace_timeout_seconds": 3600,
-            "fixed_schedule": True,
-            "stream": True,
-            "backend_options": {},
-        }
+        SimulationTaskCreateRequest(
+            name="range",
+            description="",
+            scenario="chat",
+            backend="aiperf",
+            endpoint_url="http://127.0.0.1:8000",
+            model_name="model",
+            trace_dataset="mooncake-arxiv",
+            trace_path=trace.name,
+            duration_seconds=99,
+            scale_factor=1,
+            trace_start_seconds=0.5,
+            trace_end_seconds=2.5,
+            trace_timeout_seconds=3600,
+            fixed_schedule=True,
+            stream=True,
+            backend_options={},
+        )
     )
-    task["status"] = "cancelled"
-    assert task["simulation"]["duration_seconds"] == 2
-    assert task["prompt"]["trace"]["start_seconds"] == 0.5
-    assert task["prompt"]["trace"]["end_seconds"] == 2.5
+    task.status = "cancelled"
+    assert task.simulation.duration_seconds == 2
+    assert task.prompt.trace.start_seconds == 0.5
+    assert task.prompt.trace.end_seconds == 2.5
 
 
 @pytest.mark.asyncio
@@ -746,21 +1050,24 @@ async def test_aiperf_command_uses_native_range_offsets(simulation_root):
         encoding="utf-8",
     )
     task = task_record(simulation_root, "1234abcd")
-    task["simulation"]["backend_options"] = {
-        "num_profile_runs": 1,
-        "profile_run_cooldown_seconds": 0,
-    }
-    task["prompt"]["trace"].update({"path": trace.name, "start_seconds": 0.5, "end_seconds": 1.5})
-    args, _timeout = await AIPerfBackend().command(task)
+    update_simulation(
+        task,
+        backend_options={
+            "num_profile_runs": 1,
+            "profile_run_cooldown_seconds": 0,
+        },
+    )
+    update_trace(task, path=trace.name, start_seconds=0.5, end_seconds=1.5)
+    args = (await AIPerfBackend().command(task)).args
     assert Path(args[args.index("--input-file") + 1]) == trace
     assert args[args.index("--fixed-schedule-start-offset") + 1] == "500"
     assert args[args.index("--fixed-schedule-end-offset") + 1] == "1500"
-    assert not (Path(task["task_dir"]) / "artifacts" / "aiperf").exists()
+    assert not (Path(task.task_dir) / "artifacts" / "aiperf").exists()
     assert "--profile-run-cooldown-seconds" not in args
 
 
 @pytest.mark.asyncio
-async def test_trace_replayer_normalizes_full_mooncake_trace(simulation_root):
+async def test_trace_replayer_normalizes_mooncake_trace(simulation_root):
     trace = simulation_root / "traces" / "mooncake_trace.jsonl"
     trace.write_text(
         "\n".join(
@@ -778,14 +1085,36 @@ async def test_trace_replayer_normalizes_full_mooncake_trace(simulation_root):
         encoding="utf-8",
     )
     task = task_record(simulation_root, "1234abcd")
-    task["prompt"]["trace"].update({"path": trace.name, "start_seconds": 0, "end_seconds": None})
-    selected = await _execution_trace_path(task, "trace-replayer", mooncake_timestamps_in_seconds=True)
+    update_trace(task, path=trace.name, start_seconds=0, end_seconds=None)
+    selected = await TraceReplayerBackend()._trace_path(task)
     records = [json.loads(line) for line in selected.read_text(encoding="utf-8").splitlines()]
     assert [record["timestamp"] for record in records] == [0, 0.5, 1]
 
 
 @pytest.mark.asyncio
-async def test_trace_replayer_materializes_end_only_range(simulation_root):
+async def test_trace_replayer_command_uses_producer_defaults(simulation_root, monkeypatch):
+    task = task_record(simulation_root, "1234abcd")
+    update_simulation(task, backend="trace-replayer")
+    backend = TraceReplayerBackend()
+
+    async def tokenizer_paths(_task):
+        return Path("/tokenizer.json"), Path("/tokenizer_config.json")
+
+    async def trace_path(_task):
+        return Path("/trace.jsonl")
+
+    monkeypatch.setattr(backend, "_tokenizer_paths", tokenizer_paths)
+    monkeypatch.setattr(backend, "_trace_path", trace_path)
+
+    args = (await backend.command(task)).args
+
+    assert args[args.index("--num-producer") + 1] == "16"
+    assert args[args.index("--channel-capacity") + 1] == "32"
+    assert args[args.index("--threads") + 1] == "32"
+
+
+@pytest.mark.asyncio
+async def test_trace_replayer_duration_does_not_slice_trace(simulation_root):
     trace = simulation_root / "traces" / "mooncake_trace.jsonl"
     trace.write_text(
         "\n".join(
@@ -803,11 +1132,31 @@ async def test_trace_replayer_materializes_end_only_range(simulation_root):
         encoding="utf-8",
     )
     task = task_record(simulation_root, "1234abcd")
-    task["simulation"]["backend"] = "trace-replayer"
-    task["prompt"]["trace"].update({"path": trace.name, "start_seconds": 0, "end_seconds": 1.5})
-    selected = await _execution_trace_path(task, "trace-replayer", mooncake_timestamps_in_seconds=True)
+    update_simulation(task, backend="trace-replayer")
+    update_trace(task, path=trace.name, start_seconds=0, end_seconds=1.5)
+    selected = await TraceReplayerBackend()._trace_path(task)
     records = [json.loads(line) for line in selected.read_text(encoding="utf-8").splitlines()]
-    assert [record["timestamp"] for record in records] == [0, 0.5, 1, 1.5]
+    assert [record["timestamp"] for record in records] == [0, 0.5, 1, 1.5, 2]
+
+
+def test_backend_expected_request_counts_follow_end_boundary_semantics(simulation_root):
+    trace = simulation_root / "traces" / "mooncake_trace.jsonl"
+    trace.write_text(
+        "\n".join(
+            json.dumps({"timestamp": timestamp, "input_length": 8, "output_length": 2})
+            for timestamp in (1000, 2000, 3000)
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    task = task_record(simulation_root, "1234abcd")
+    update_trace(task, path=trace.name, start_seconds=0, end_seconds=2)
+
+    update_simulation(task, backend="aiperf", backend_options={"num_profile_runs": 2})
+    assert AIPerfBackend().expected_request_count(task) == 4
+
+    update_simulation(task, backend="trace-replayer", backend_options={})
+    assert TraceReplayerBackend().expected_request_count(task) == 3
 
 
 @pytest.mark.asyncio
@@ -855,14 +1204,45 @@ async def test_process_cancellation_and_runner_cancellation_terminate_child(simu
 
 
 @pytest.mark.asyncio
+async def test_process_reports_progress_without_expected_request_count(simulation_root):
+    updates = []
+    context = RunContext(
+        cancel_event=asyncio.Event(),
+        log=lambda _message: None,
+        progress=lambda percent, message: updates.append((percent, message)),
+    )
+
+    await execute_command(
+        sys.executable,
+        ["-c", "import time; time.sleep(0.1)"],
+        simulation_root / "unknown-request-count",
+        10,
+        context,
+        progress_request_counts=lambda: (7, None),
+    )
+
+    assert updates
+    assert updates[0][0] == 0
+    assert "7 requests completed" in updates[0][1]
+
+
+@pytest.mark.asyncio
 async def test_trace_replayer_schedule_drift_statistics(simulation_root):
     task = task_record(simulation_root, "1234abcd")
-    task["simulation"]["backend"] = "trace-replayer"
-    artifacts = Path(task["task_dir"]) / "artifacts" / "trace-replayer"
+    update_simulation(
+        task,
+        backend="trace-replayer",
+        backend_options={"ttft_slo": 0.075, "tpot_slo": 0.015},
+    )
+    artifacts = Path(task.task_dir) / "artifacts" / "trace-replayer"
     artifacts.mkdir(parents=True)
     stdout = artifacts / "stdout.log"
     stderr = artifacts / "stderr.log"
-    stdout.write_text("", encoding="utf-8")
+    stdout.write_text(
+        "2026-08-12T00:00:01Z ERROR Request#3::(64|8) error: "
+        "error sending request for url (http://endpoint/v1/chat/completions)\n",
+        encoding="utf-8",
+    )
     stderr.write_text("", encoding="utf-8")
     (artifacts / "summary.json").write_text(
         json.dumps(
@@ -886,38 +1266,61 @@ async def test_trace_replayer_schedule_drift_statistics(simulation_root):
         CommandResult(0, now, now, stdout, stderr),
         "test",
     )
-    assert result["summary"]["total_input_tokens"] == 384
-    assert result["summary"]["failed_requests"] == 1
-    assert result["summary"]["drift"]["mean_ms"] == 2.5
-    assert result["summary"]["drift"]["p95_ms"] == 3.5
-    assert sum(item["arrived_requests"] for item in result["summary"]["completion_timeline"]) == 2
-    assert sum(item["completed_requests"] for item in result["summary"]["completion_timeline"]) == 2
-    assert sum(item["successful_requests"] for item in result["summary"]["completion_timeline"]) == 1
-    assert sum(item["failed_requests"] for item in result["summary"]["completion_timeline"]) == 1
-    assert result["summary"]["status_code_breakdown"] == [{"status_code": 500, "count": 1, "percentage": 100}]
-    assert result["summary"]["completion_timeline"][-1]["cumulative_arrived"] == 2
-    assert result["summary"]["completion_timeline"][-1]["cumulative_completed"] == 2
-    latency_timeline = result["summary"]["latency_timeline"]
+    assert isinstance(result, SimulationResult)
+    assert all(isinstance(artifact, SimulationArtifact) for artifact in result.artifacts)
+    assert result.summary["total_input_tokens"] == 384
+    assert result.summary["total_requests"] == 3
+    assert result.summary["failed_requests"] == 2
+    assert result.summary["client_error_requests"] == 1
+    assert result.summary["drift"]["mean_ms"] == 2.5
+    assert result.summary["drift"]["p95_ms"] == 3.5
+    assert sum(item["arrived_requests"] for item in result.summary["completion_timeline"]) == 2
+    assert sum(item["completed_requests"] for item in result.summary["completion_timeline"]) == 2
+    assert sum(item["successful_requests"] for item in result.summary["completion_timeline"]) == 1
+    assert sum(item["failed_requests"] for item in result.summary["completion_timeline"]) == 1
+    assert result.summary["status_code_breakdown"] == [
+        {"status_code": 500, "count": 1, "percentage": 50},
+        {"status_code": None, "count": 1, "percentage": 50},
+    ]
+    assert len(TraceReplayerBackend().artifact_records(task)) == 3
+    assert result.summary["completion_timeline"][-1]["cumulative_arrived"] == 2
+    assert result.summary["completion_timeline"][-1]["cumulative_completed"] == 2
+    latency_timeline = result.summary["latency_timeline"]
     assert sum(item["request_count"] for item in latency_timeline) == 2
     assert [item["average_latency_ms"] for item in latency_timeline if item["request_count"]] == [
         400,
         750,
     ]
-    assert sum(item["request_count"] for item in result["summary"]["ttft_timeline"]) == 2
-    assert sum(item["request_count"] for item in result["summary"]["tpot_timeline"]) == 2
-    throughput_timeline = result["summary"]["throughput_timeline"]
+    assert sum(item["request_count"] for item in result.summary["ttft_timeline"]) == 2
+    assert sum(item["request_count"] for item in result.summary["tpot_timeline"]) == 2
+    ttft_heatmap = result.summary["ttft_heatmap"]
+    assert ttft_heatmap["metric"] == "ttft"
+    assert ttft_heatmap["sequence_length"] == "input"
+    assert ttft_heatmap["sequence_length_source"] == "observed"
+    assert sum(item["request_count"] for item in ttft_heatmap["cells"]) == 2
+    assert {item["sequence_length_start"] for item in ttft_heatmap["cells"]} == {128, 192}
+    tpot_heatmap = result.summary["tpot_heatmap"]
+    assert tpot_heatmap["metric"] == "tpot"
+    assert tpot_heatmap["sequence_length"] == "output"
+    assert tpot_heatmap["sequence_length_source"] == "requested"
+    assert sum(item["request_count"] for item in tpot_heatmap["cells"]) == 2
+    assert {item["sequence_length_start"] for item in tpot_heatmap["cells"]} == {32, 48}
+    throughput_timeline = result.summary["throughput_timeline"]
     assert sum(item["arrived_requests"] for item in throughput_timeline) == 2
     assert sum(item["completed_requests"] for item in throughput_timeline) == 2
     assert sum(item["output_tokens"] for item in throughput_timeline) == 96
-    error_timeline = result["summary"]["error_timeline"]
+    goodput_timeline = result.summary["goodput_timeline"]
+    assert sum(item["completed_requests"] for item in goodput_timeline) == 2
+    assert sum(item["good_requests"] for item in goodput_timeline) == 1
+    error_timeline = result.summary["error_timeline"]
     assert sum(item["failed_requests"] for item in error_timeline) == 1
     assert error_timeline[-1]["cumulative_failures"] == 1
 
 
 @pytest.mark.asyncio
 async def test_aiperf_parser_preserves_streaming_metrics_and_ignores_warmup(simulation_root):
-    task = task_record(simulation_root, "aiperf01")
-    artifacts = Path(task["task_dir"]) / "artifacts" / "aiperf"
+    task = task_record(simulation_root, "a1e0f001")
+    artifacts = Path(task.task_dir) / "artifacts" / "aiperf"
     artifacts.mkdir(parents=True)
     stdout = artifacts / "stdout.log"
     stderr = artifacts / "stderr.log"
@@ -973,6 +1376,7 @@ async def test_aiperf_parser_preserves_streaming_metrics_and_ignores_warmup(simu
                 "inter_token_latency": {"value": 8, "unit": "ms"},
                 "input_sequence_length": {"value": 20, "unit": "tokens"},
                 "output_sequence_length": {"value": 10, "unit": "tokens"},
+                "osl_mismatch_diff_pct": {"value": -90, "unit": "%"},
             },
         },
         {
@@ -1008,7 +1412,9 @@ async def test_aiperf_parser_preserves_streaming_metrics_and_ignores_warmup(simu
         CommandResult(0, now, now, stdout, stderr),
         "0.12.0",
     )
-    summary = result["summary"]
+    assert isinstance(result, SimulationResult)
+    assert all(isinstance(artifact, SimulationArtifact) for artifact in result.artifacts)
+    summary = result.summary
     assert summary["total_requests"] == 2
     assert summary["successful_requests"] == 1
     assert summary["failed_requests"] == 1
@@ -1022,14 +1428,17 @@ async def test_aiperf_parser_preserves_streaming_metrics_and_ignores_warmup(simu
     assert summary["effective_concurrency"] == 1.5
     assert summary["drift"] == {"p50_ms": 2, "p90_ms": 4, "p99_ms": 6}
     assert sum(item["arrived_requests"] for item in summary["completion_timeline"]) == 2
-    assert result["warnings"] == []
+    assert summary["tpot_heatmap"]["sequence_length_source"] == "requested"
+    assert summary["tpot_heatmap"]["cells"][0]["sequence_length_start"] == 100
+    assert summary["tpot_heatmap"]["cells"][0]["sequence_length_end"] == 101
+    assert result.warnings == []
 
 
 @pytest.mark.asyncio
 async def test_aiperf_parser_reports_non_streaming_metrics_as_unavailable(simulation_root):
-    task = task_record(simulation_root, "aiperf02")
-    task["simulation"]["stream"] = False
-    artifacts = Path(task["task_dir"]) / "artifacts" / "aiperf"
+    task = task_record(simulation_root, "a1e0f002")
+    update_simulation(task, stream=False)
+    artifacts = Path(task.task_dir) / "artifacts" / "aiperf"
     artifacts.mkdir(parents=True)
     stdout = artifacts / "stdout.log"
     stderr = artifacts / "stderr.log"
@@ -1055,7 +1464,7 @@ async def test_aiperf_parser_reports_non_streaming_metrics_as_unavailable(simula
         CommandResult(0, now, now, stdout, stderr),
         "0.12.0",
     )
-    summary = result["summary"]
+    summary = result.summary
     assert summary["total_requests"] == 9
     assert summary["successful_requests"] == 7
     assert summary["failed_requests"] == 2
@@ -1063,13 +1472,41 @@ async def test_aiperf_parser_reports_non_streaming_metrics_as_unavailable(simula
     assert summary["total_output_tokens"] == 21
     assert summary["ttft"] is None
     assert summary["tpot"] is None
-    assert "non-streaming responses" in result["warnings"][0]
+    assert "non-streaming responses" in result.warnings[0]
+
+
+def test_aiperf_timeout_record_is_reported_as_failure(simulation_root):
+    task = task_record(simulation_root, "a1e0f003")
+    artifacts = Path(task.task_dir) / "artifacts" / "aiperf"
+    artifacts.mkdir(parents=True)
+    (artifacts / "profile_export.jsonl").write_text(
+        json.dumps(
+            {
+                "metadata": {
+                    "benchmark_phase": "profiling",
+                    "request_start_ns": 1_000_000_000,
+                    "request_end_ns": 2_000_000_000,
+                },
+                "metrics": {},
+                "timeout": True,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    records = AIPerfBackend().artifact_records(task)
+
+    assert len(records) == 1
+    assert records[0].successful is False
+    assert records[0].issue_failed is True
+    assert records[0].error == "Request timed out"
 
 
 def test_live_completion_timeline_ignores_partial_record(simulation_root):
     task = task_record(simulation_root, "1234abcd", "running")
-    task["simulation"]["backend"] = "trace-replayer"
-    artifacts = Path(task["task_dir"]) / "artifacts" / "trace-replayer"
+    update_simulation(task, backend="trace-replayer")
+    artifacts = Path(task.task_dir) / "artifacts" / "trace-replayer"
     artifacts.mkdir(parents=True)
     (artifacts / "requests.jsonl").write_text(
         '{"status":"200","s_time":"100","e_time":"500"}\n{"status":"200","s_time":"750"',
@@ -1084,8 +1521,8 @@ def test_live_completion_timeline_ignores_partial_record(simulation_root):
 
 def test_live_summary_reports_current_metrics(simulation_root):
     task = task_record(simulation_root, "1234abcd", "running")
-    task["simulation"]["backend"] = "trace-replayer"
-    artifacts = Path(task["task_dir"]) / "artifacts" / "trace-replayer"
+    update_simulation(task, backend="trace-replayer")
+    artifacts = Path(task.task_dir) / "artifacts" / "trace-replayer"
     artifacts.mkdir(parents=True)
     (artifacts / "requests.jsonl").write_text(
         '{"input_length":"128","output_length":"20","status":"200","s_time":"0",'
@@ -1107,10 +1544,36 @@ def test_live_summary_reports_current_metrics(simulation_root):
     assert summary["tpot"]["mean_ms"] == 20
 
 
+def test_aiperf_live_summary_counts_partial_error_output_tokens(simulation_root):
+    task = task_record(simulation_root, "1234abcd", "running")
+    artifacts = Path(task.task_dir) / "artifacts" / "aiperf"
+    artifacts.mkdir(parents=True)
+    (artifacts / "profile_export.jsonl").write_text(
+        json.dumps(
+            {
+                "metadata": {
+                    "benchmark_phase": "profiling",
+                    "request_start_ns": 1_000_000_000,
+                    "request_end_ns": 2_000_000_000,
+                },
+                "metrics": {"output_sequence_length": {"value": 7}},
+                "error": {"code": 500, "message": "partial response"},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    summary = live_summary_from_artifacts(task)
+
+    assert summary["failed_requests"] == 1
+    assert summary["throughput_tps"] == 7
+
+
 def test_live_summary_derives_trace_tpot_from_total_time(simulation_root):
     task = task_record(simulation_root, "1234abcd", "running")
-    task["simulation"]["backend"] = "trace-replayer"
-    artifacts = Path(task["task_dir"]) / "artifacts" / "trace-replayer"
+    update_simulation(task, backend="trace-replayer")
+    artifacts = Path(task.task_dir) / "artifacts" / "trace-replayer"
     artifacts.mkdir(parents=True)
     (artifacts / "requests.jsonl").write_text(
         '{"output_length":"20","status":"200","s_time":"0","e_time":"1000",'
@@ -1125,8 +1588,8 @@ def test_live_summary_derives_trace_tpot_from_total_time(simulation_root):
 
 def test_live_summary_reports_error_timeline(simulation_root):
     task = task_record(simulation_root, "1234abcd", "running")
-    task["simulation"]["backend"] = "trace-replayer"
-    artifacts = Path(task["task_dir"]) / "artifacts" / "trace-replayer"
+    update_simulation(task, backend="trace-replayer")
+    artifacts = Path(task.task_dir) / "artifacts" / "trace-replayer"
     artifacts.mkdir(parents=True)
     (artifacts / "requests.jsonl").write_text(
         '{"output_length":"20","status":"200","s_time":"0","e_time":"1000"}\n'
@@ -1144,8 +1607,8 @@ def test_live_summary_reports_error_timeline(simulation_root):
 
 def test_status_code_breakdown_supports_arbitrary_codes(simulation_root):
     task = task_record(simulation_root, "1234abcd", "completed")
-    task["simulation"]["backend"] = "trace-replayer"
-    artifacts = Path(task["task_dir"]) / "artifacts" / "trace-replayer"
+    update_simulation(task, backend="trace-replayer")
+    artifacts = Path(task.task_dir) / "artifacts" / "trace-replayer"
     artifacts.mkdir(parents=True)
     (artifacts / "requests.jsonl").write_text(
         '{"status":"200"}\n'
@@ -1160,26 +1623,58 @@ def test_status_code_breakdown_supports_arbitrary_codes(simulation_root):
     )
 
     breakdown = status_code_breakdown_from_artifacts(task)
+    records = TraceReplayerBackend().artifact_records(task)
 
+    assert all(isinstance(record, ArtifactRecord) for record in records)
+    assert records[2].status_code == 418
+    assert records[2].error == "teapot rejected request"
     assert [item["status_code"] for item in breakdown] == [401, 418, 429, 500, 503, None]
     assert all(item["count"] == 1 for item in breakdown)
     assert sum(item["percentage"] for item in breakdown) == pytest.approx(100)
-    assert response_code_issues_from_artifacts(task, 418) == {
-        "total": 1,
+    issues = response_code_issues_from_artifacts(task, 418)
+    assert issues.total == 1
+    assert issues.items[0].model_dump(mode="json") == {
+        "request_number": 3,
+        "request_id": None,
+        "status_code": 418,
+        "error": "teapot rejected request",
+        "started_at_seconds": 1,
+        "latency_ms": 250,
+        "input_tokens": 12,
+        "output_tokens": 0,
+    }
+    assert response_code_issues_from_artifacts(task, 418, offset=1, limit=1).items == []
+
+    page = SimulationResponseCodeIssuePage(
+        task_id=task.id,
+        status_code=418,
+        items=issues.items,
+        total=issues.total,
+        offset=0,
+        limit=100,
+    )
+    assert page.model_dump(mode="json", by_alias=True)["issues"][0]["status_code"] == 418
+
+    asyncio.run(save_task(task))
+    with TestClient(app) as client:
+        response = client.get(f"/api/simulation/tasks/{task.id}/response-code-issues?status_code=418")
+    assert response.status_code == 200
+    assert response.json() == {
+        "task_id": task.id,
+        "status_code": 418,
         "issues": [
             {
                 "request_number": 3,
                 "request_id": None,
                 "status_code": 418,
                 "error": "teapot rejected request",
-                "started_at_seconds": 1,
-                "latency_ms": 250,
-                "input_tokens": 12,
-                "output_tokens": 0,
+                "started_at_seconds": 1.0,
+                "latency_ms": 250.0,
+                "input_tokens": 12.0,
+                "output_tokens": 0.0,
             }
         ],
-    }
-    assert response_code_issues_from_artifacts(task, 418, offset=1, limit=1) == {
         "total": 1,
-        "issues": [],
+        "offset": 0,
+        "limit": 100,
     }
