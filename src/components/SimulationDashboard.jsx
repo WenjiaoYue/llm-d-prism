@@ -252,16 +252,16 @@ function formatDurationSeconds(value) {
     return remainingMinutes ? `${hours} h ${remainingMinutes} min` : `${hours} h`;
 }
 
-function formatDuration(task, summary) {
-    if (String(task?.status || '').toLowerCase() === 'running') {
+function formatDuration(task, summary, nowMs = Date.now()) {
+    if (RUNNING_STATUSES.has(String(task?.status || '').toLowerCase())) {
         const elapsed = String(task?.progress_message || '').match(
-            /Simulation running\s*·\s*([\d.]+)s/
+            /Simulation running\s*·\s*([\d.]+)s elapsed/
         );
         if (elapsed) return formatDurationSeconds(Number(elapsed[1]));
     }
     if (task?.started_at) {
         const start = new Date(task.started_at);
-        const end = task.completed_at ? new Date(task.completed_at) : new Date();
+        const end = task.completed_at ? new Date(task.completed_at) : new Date(nowMs);
         const elapsedSeconds = (end.getTime() - start.getTime()) / 1000;
         if (Number.isFinite(elapsedSeconds) && elapsedSeconds >= 0) {
             return formatDurationSeconds(elapsedSeconds);
@@ -399,13 +399,115 @@ function LatencyMetricTimeline({ title, metric, data, color }) {
                                     contentStyle={{ background: '#020617', border: '1px solid #334155', borderRadius: 8, fontSize: 11 }}
                                 />
                                 <Area yAxisId="pressure" type="monotone" dataKey="request_arrival_rps" name="Request arrival rate" stroke="#60a5fa" strokeWidth={2} fill="#60a5fa" fillOpacity={0.14} dot={false} isAnimationActive={false} />
-                                <Area yAxisId="metric" type="monotone" dataKey="average_latency_ms" name={`Average ${metric}`} stroke={color} strokeWidth={2} fill={color} fillOpacity={0.14} connectNulls={false} dot={false} isAnimationActive={false} />
-                                <Line yAxisId="metric" type="monotone" dataKey="p95_latency_ms" name={`P95 ${metric}`} stroke={color} strokeWidth={2} strokeDasharray="5 3" connectNulls={false} dot={false} isAnimationActive={false} />
+                                <Area yAxisId="metric" type="monotone" dataKey="average_latency_ms" name={`Average ${metric}`} stroke={color} strokeWidth={2} fill={color} fillOpacity={0.14} connectNulls dot={false} isAnimationActive={false} />
+                                <Line yAxisId="metric" type="monotone" dataKey="p95_latency_ms" name={`P95 ${metric}`} stroke={color} strokeWidth={2} strokeDasharray="5 3" connectNulls dot={false} isAnimationActive={false} />
                             </ComposedChart>
                         </ResponsiveContainer>
                     </div>
                 </>
             ) : <p className="py-12 text-center text-xs text-slate-500">No per-request {metric} timestamps are available.</p>}
+        </Panel>
+    );
+}
+
+const HEATMAP_COLORS = ['#a78bfa', '#60a5fa', '#34d399', '#fb7185'];
+
+function heatmapColor(value) {
+    const position = Math.max(0, Math.min(1, value)) * (HEATMAP_COLORS.length - 1);
+    const startIndex = Math.min(Math.floor(position), HEATMAP_COLORS.length - 2);
+    const progress = position - startIndex;
+    const channels = HEATMAP_COLORS.slice(startIndex, startIndex + 2).map((color) => (
+        [1, 3, 5].map((offset) => Number.parseInt(color.slice(offset, offset + 2), 16))
+    ));
+    return `rgb(${channels[0].map((channel, index) => (
+        Math.round(channel + (channels[1][index] - channel) * progress)
+    )).join(' ')})`;
+}
+
+function LatencyHeatmap({ title, metric, data }) {
+    const cells = Array.isArray(data?.cells) ? data.cells : [];
+    if (!cells.length) {
+        return (
+            <Panel title={title}>
+                <p className="py-12 text-center text-xs text-slate-500">
+                    No per-request {metric} and sequence-length data are available.
+                </p>
+            </Panel>
+        );
+    }
+
+    const width = 800;
+    const height = 256;
+    const margin = { top: 12, right: 24, bottom: 48, left: 76 };
+    const plotWidth = width - margin.left - margin.right;
+    const plotHeight = height - margin.top - margin.bottom;
+    const maximumTime = Math.max(...cells.map((cell) => Number(cell.end_seconds)));
+    const minimumSequence = Math.min(...cells.map((cell) => Number(cell.sequence_length_start)));
+    const maximumSequence = Math.max(...cells.map((cell) => Number(cell.sequence_length_end)));
+    const sequenceRange = Math.max(1, maximumSequence - minimumSequence);
+    const minimumMetric = Number(data.minimum_metric_ms);
+    const maximumMetric = Number(data.maximum_metric_ms);
+    const metricRange = Math.max(0.001, maximumMetric - minimumMetric);
+    const x = (value) => margin.left + (Number(value) / Math.max(0.001, maximumTime)) * plotWidth;
+    const y = (value) => margin.top + ((maximumSequence - Number(value)) / sequenceRange) * plotHeight;
+    const xTicks = Array.from({ length: 5 }, (_, index) => maximumTime * index / 4);
+    const yTicks = Array.from({ length: 5 }, (_, index) => minimumSequence + sequenceRange * index / 4);
+    const sequenceLabel = data.sequence_length === 'input'
+        ? 'Input sequence length'
+        : `${data.sequence_length_source === 'requested' ? 'Requested ' : ''}output sequence length`;
+
+    return (
+        <Panel title={title}>
+            <div className="w-full overflow-x-auto">
+                <svg viewBox={`0 0 ${width} ${height}`} className="h-64 min-w-[640px] w-full" role="img" aria-label={`${metric} heatmap by time and ${sequenceLabel.toLowerCase()}`}>
+                    <rect x={margin.left} y={margin.top} width={plotWidth} height={plotHeight} fill="#020617" stroke="#334155" />
+                    {xTicks.map((tick) => (
+                        <g key={`x-${tick}`}>
+                            <line x1={x(tick)} x2={x(tick)} y1={margin.top} y2={margin.top + plotHeight} stroke="#1e293b" strokeDasharray="3 3" />
+                            <text x={x(tick)} y={height - 25} textAnchor="middle" fill="#64748b" fontSize="11">{formatNumber(tick)}s</text>
+                        </g>
+                    ))}
+                    {yTicks.map((tick) => (
+                        <g key={`y-${tick}`}>
+                            <line x1={margin.left} x2={margin.left + plotWidth} y1={y(tick)} y2={y(tick)} stroke="#1e293b" strokeDasharray="3 3" />
+                            <text x={margin.left - 9} y={y(tick) + 4} textAnchor="end" fill="#64748b" fontSize="11">{formatNumber(tick)}</text>
+                        </g>
+                    ))}
+                    {cells.map((cell) => {
+                        const normalized = (Number(cell.average_metric_ms) - minimumMetric) / metricRange;
+                        const cellX = x(cell.start_seconds);
+                        const cellY = y(cell.sequence_length_end);
+                        const cellWidth = Math.max(1, x(cell.end_seconds) - cellX);
+                        const cellHeight = Math.max(1, y(cell.sequence_length_start) - cellY);
+                        return (
+                            <rect
+                                key={`${cell.start_seconds}-${cell.sequence_length_start}`}
+                                x={cellX}
+                                y={cellY}
+                                width={cellWidth}
+                                height={cellHeight}
+                                fill={heatmapColor(normalized)}
+                                stroke="#020617"
+                                strokeWidth="0.5"
+                            >
+                                <title>
+                                    {`Time ${formatNumber(cell.start_seconds)}–${formatNumber(cell.end_seconds)}s\n${sequenceLabel} ${formatNumber(cell.sequence_length_start)}–${formatNumber(cell.sequence_length_end)} tokens\nAverage ${metric} ${formatNumber(cell.average_metric_ms)} ms\n${formatCount(cell.request_count)} requests`}
+                                </title>
+                            </rect>
+                        );
+                    })}
+                    <text x={margin.left + plotWidth / 2} y={height - 5} textAnchor="middle" fill="#94a3b8" fontSize="11">Elapsed time</text>
+                    <text transform={`translate(16 ${margin.top + plotHeight / 2}) rotate(-90)`} textAnchor="middle" fill="#94a3b8" fontSize="11">{sequenceLabel} (tokens)</text>
+                </svg>
+            </div>
+            <div className="mt-2 flex items-center justify-end gap-2 text-[10px] text-slate-500">
+                <span>{formatNumber(minimumMetric)} ms</span>
+                <span
+                    className="h-2.5 w-28 rounded-sm"
+                    style={{ background: `linear-gradient(90deg, ${HEATMAP_COLORS.join(', ')})` }}
+                />
+                <span>{formatNumber(maximumMetric)} ms</span>
+            </div>
         </Panel>
     );
 }
@@ -505,6 +607,7 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
     const [responseCodeIssuesError, setResponseCodeIssuesError] = useState('');
     const selectedTaskIdRef = useRef(null);
     const modelDiscoveryRequestRef = useRef(0);
+    const taskLogRef = useRef(null);
     const [form, setForm] = useState({
         scenario: 'chat',
         backend: 'trace-replayer',
@@ -523,10 +626,9 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
         traceStartSeconds: '0',
         traceEndSeconds: '',
         traceTimeoutSeconds: '3600',
-        stream: true,
-        numProducer: '1',
-        channelCapacity: '128',
-        threads: '55',
+        numProducer: '16',
+        channelCapacity: '32',
+        threads: '32',
         ttftSlo: '',
         tpotSlo: '',
         errorRateSlo: '',
@@ -806,7 +908,7 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
             messages.push(`Scenarios: ${results[1].reason.message}`);
         }
         if (results[2].status === 'fulfilled') {
-            setDatasets(arrayFrom(results[2].value, ['presets', 'datasets', 'items', 'data']));
+            setDatasets(arrayFrom(results[2].value, ['datasets', 'items', 'data']));
         } else {
             messages.push(`Trace datasets: ${results[2].reason.message}`);
         }
@@ -832,8 +934,28 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
 
     const taskId = task?.id || task?.task_id;
     const taskStatus = String(task?.status || '').toLowerCase();
+    const taskStartedAt = task?.started_at;
+    const taskLogs = Array.isArray(task?.logs) ? task.logs : [];
+    const [durationClockMs, setDurationClockMs] = useState(Date.now);
     const hasActiveTasks = counts.queued > 0 || counts.running > 0
         || tasks.some((item) => RUNNING_STATUSES.has(String(item.status || '').toLowerCase()));
+
+    useEffect(() => {
+        if (!taskStartedAt || !RUNNING_STATUSES.has(taskStatus)) return undefined;
+        setDurationClockMs(Date.now());
+        const interval = window.setInterval(() => setDurationClockMs(Date.now()), 1000);
+        return () => window.clearInterval(interval);
+    }, [taskStartedAt, taskStatus]);
+
+    useEffect(() => {
+        if (taskStatus !== 'running' || detailTab !== 'errors' || !taskLogs.length) return undefined;
+        const frame = window.requestAnimationFrame(() => {
+            if (taskLogRef.current) {
+                taskLogRef.current.scrollTop = taskLogRef.current.scrollHeight;
+            }
+        });
+        return () => window.cancelAnimationFrame(frame);
+    }, [detailTab, taskLogs, taskStatus]);
 
     const openResponseCodeIssues = async (statusCode, page = 0) => {
         if (!taskId) return;
@@ -908,7 +1030,7 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
     const scaleFactorTraceFormats = selectedBackend?.capabilities?.scale_factor_trace_formats || [];
     const supportsScaleFactor = traceFormatCapabilities.supports_scale_factor
         ?? scaleFactorTraceFormats.includes(form.traceFormat);
-    const isPublicDataset = selectedDataset?.source_type === 'aiperf_public_dataset';
+    const isPublicDataset = selectedDataset?.source_type === 'external_dataset';
     const aiperfAdvancedOptions = (
         selectedBackend?.capabilities?.advanced_options || []
     ).filter((option) => (
@@ -929,6 +1051,14 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
         ...bin,
         time_seconds: (bin.start_seconds + bin.end_seconds) / 2,
     })), [timeline]);
+    const timelineChartPoints = useMemo(() => (
+        usesDurationRange
+            ? timelinePoints.slice(0, timelineSelection.endIndex + 1)
+            : timelinePoints
+    ), [timelinePoints, timelineSelection.endIndex, usesDurationRange]);
+    const timelineChartEnd = usesDurationRange && Number(form.traceEndSeconds) > 0
+        ? Number(form.traceEndSeconds)
+        : null;
     const selectedTimelineRequests = useMemo(() => (
         timelinePoints
             .slice(timelineSelection.startIndex, timelineSelection.endIndex + 1)
@@ -1131,7 +1261,7 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
             const payload = await requestJson('/api/simulation/trace-datasets/download', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ preset: form.dataset, force: selectedDataset?.downloaded === true }),
+                body: JSON.stringify({ dataset: form.dataset, force: selectedDataset?.downloaded === true }),
             });
             const result = payload?.dataset || payload?.data || payload;
             setForm((current) => ({
@@ -1254,7 +1384,7 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                     ? `The endpoint is ${form.endpointService} in namespace ${form.endpointNamespace}.`
                     : 'The endpoint is external.',
                 supportsTraceRange
-                    ? `Replay source seconds ${Number(form.traceStartSeconds).toFixed(1)}–${Number(form.traceEndSeconds).toFixed(1)} with ${displayName(form.backend)} for ${form.durationSeconds}s at ${form.scaleFactor}x scale.`
+                    ? `Replay source seconds ${Math.round(Number(form.traceStartSeconds))}–${Math.round(Number(form.traceEndSeconds))} with ${displayName(form.backend)} for ${form.durationSeconds}s at ${form.scaleFactor}x scale.`
                     : `Replay with ${displayName(form.backend)} for ${form.durationSeconds}s at ${form.scaleFactor}x scale.`,
                 sla.length ? `${sla.join(' and ')}.` : '',
             ].filter(Boolean).join(' '),
@@ -1312,7 +1442,7 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
             trace_end_seconds: supportsTraceRange ? Number(form.traceEndSeconds) : null,
             trace_timeout_seconds: Number(form.traceTimeoutSeconds),
             fixed_schedule: true,
-            stream: form.stream,
+            stream: true,
             backend_options: backendOptions,
         };
         try {
@@ -1564,6 +1694,8 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
             ? summary.tpot_timeline.map((point) => ({ ...point, time_seconds: point.end_seconds }))
             : []
     ), [summary?.tpot_timeline]);
+    const ttftHeatmap = summary?.ttft_heatmap;
+    const tpotHeatmap = summary?.tpot_heatmap;
     const throughputTimeline = useMemo(() => (
         Array.isArray(summary?.throughput_timeline)
             ? summary.throughput_timeline.map((point) => ({
@@ -1572,6 +1704,14 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
             }))
             : []
     ), [summary?.throughput_timeline]);
+    const goodputTimeline = useMemo(() => (
+        Array.isArray(summary?.goodput_timeline)
+            ? summary.goodput_timeline.map((point) => ({
+                ...point,
+                time_seconds: point.end_seconds,
+            }))
+            : []
+    ), [summary?.goodput_timeline]);
     const errorTimeline = useMemo(() => (
         Array.isArray(summary?.error_timeline)
             ? summary.error_timeline.map((point) => ({
@@ -2388,24 +2528,32 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                                                     <Label htmlFor={`simulation-${key}`}>{label}</Label>
                                                     <Input id={`simulation-${key}`} type="number" min={min} value={form[key]} onChange={(event) => update(key, event.target.value)} />
                                                 </div>
-                                            )) : aiperfAdvancedOptions.map((option) => {
-                                                const formKey = AIPERF_OPTION_FORM_KEYS[option.name];
-                                                return (
-                                                    <div key={option.name}>
-                                                        <Label htmlFor={`simulation-${formKey}`}>{option.label}</Label>
-                                                        <Input
-                                                            id={`simulation-${formKey}`}
-                                                            type="number"
-                                                            min={option.minimum}
-                                                            max={option.maximum}
-                                                            step="1"
-                                                            placeholder={option.default === undefined ? 'Optional' : undefined}
-                                                            value={form[formKey]}
-                                                            onChange={(event) => update(formKey, event.target.value)}
-                                                        />
+                                            )) : (
+                                                <>
+                                                    <div>
+                                                        <Label htmlFor="simulation-timeout">Prism execution timeout (seconds)</Label>
+                                                        <Input id="simulation-timeout" type="number" min="1" value={form.traceTimeoutSeconds} onChange={(event) => update('traceTimeoutSeconds', event.target.value)} />
                                                     </div>
-                                                );
-                                            })}
+                                                    {aiperfAdvancedOptions.map((option) => {
+                                                        const formKey = AIPERF_OPTION_FORM_KEYS[option.name];
+                                                        return (
+                                                            <div key={option.name}>
+                                                                <Label htmlFor={`simulation-${formKey}`}>{option.label}</Label>
+                                                                <Input
+                                                                    id={`simulation-${formKey}`}
+                                                                    type="number"
+                                                                    min={option.minimum}
+                                                                    max={option.maximum}
+                                                                    step="1"
+                                                                    placeholder={option.default === undefined ? 'Optional' : undefined}
+                                                                    value={form[formKey]}
+                                                                    onChange={(event) => update(formKey, event.target.value)}
+                                                                />
+                                                            </div>
+                                                        );
+                                                    })}
+                                                </>
+                                            )}
                                         </div>
                                     </details>
                                 </div>
@@ -2627,7 +2775,7 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                                                     </div>
                                                     {!isPublicDataset && <Button className="w-full sm:w-auto" onClick={downloadDataset} isLoading={downloading} variant={selectedDataset.downloaded ? 'secondary' : 'primary'}>
                                                         <Download className="h-3.5 w-3.5" />
-                                                        {selectedDataset.downloaded ? 'Download again' : 'Download preset'}
+                                                        {selectedDataset.downloaded ? 'Download again' : 'Download dataset'}
                                                     </Button>}
                                                 </div>
                                             </div>
@@ -2680,7 +2828,7 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                                                     <>
                                                         <div className="h-72 w-full">
                                                             <ResponsiveContainer width="100%" height="100%">
-                                                                <AreaChart data={timelinePoints} margin={{ top: 8, right: 12, left: 0, bottom: 4 }}>
+                                                                <AreaChart data={timelineChartPoints} margin={{ top: 8, right: 12, left: 0, bottom: 4 }}>
                                                                     <defs>
                                                                         <linearGradient id="simulationRequestDensity" x1="0" y1="0" x2="0" y2="1">
                                                                             <stop offset="5%" stopColor="#22d3ee" stopOpacity={0.55} />
@@ -2691,7 +2839,9 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                                                                     <XAxis
                                                                         dataKey="time_seconds"
                                                                         type="number"
-                                                                        domain={['dataMin', 'dataMax']}
+                                                                        domain={timelineChartEnd === null
+                                                                            ? ['dataMin', 'dataMax']
+                                                                            : [0, timelineChartEnd]}
                                                                         tickFormatter={(value) => `${formatNumber(value)}s`}
                                                                         tick={{ fill: '#64748b', fontSize: 10 }}
                                                                         stroke="#334155"
@@ -2733,7 +2883,7 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                                                             <div className="mt-3 rounded-lg border border-slate-700/70 bg-slate-950/70 px-3 py-3">
                                                                 <div className="mb-2 flex items-center justify-between text-[11px] text-slate-400">
                                                                     <span>Fixed start: 0s</span>
-                                                                    <span>End: {String(Number(form.traceEndSeconds))}s</span>
+                                                                    <span>End: {Math.round(Number(form.traceEndSeconds))}s</span>
                                                                 </div>
                                                                 <input
                                                                     aria-label="Replay end time"
@@ -2754,13 +2904,13 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                                                             {supportsTraceRange && <div>
                                                                 <div className="text-xs font-medium text-slate-400">Replay start (seconds)</div>
                                                                 <div className="mt-2 font-mono text-lg font-semibold text-cyan-300">
-                                                                    {String(Number(form.traceStartSeconds))}
+                                                                    {Math.round(Number(form.traceStartSeconds))}
                                                                 </div>
                                                             </div>}
                                                             {supportsTraceRange && <div>
                                                                 <div className="text-xs font-medium text-slate-400">Replay end (seconds)</div>
                                                                 <div className="mt-2 font-mono text-lg font-semibold text-cyan-300">
-                                                                    {String(Number(form.traceEndSeconds))}
+                                                                    {Math.round(Number(form.traceEndSeconds))}
                                                                 </div>
                                                             </div>}
                                                             <div>
@@ -2784,6 +2934,22 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                                                                 <Label htmlFor="simulation-duration">Duration (seconds)</Label>
                                                                 <Input id="simulation-duration" type="number" min="1" step="1" value={form.durationSeconds} onChange={(event) => updateDuration(event.target.value)} />
                                                             </div>
+                                                            {form.backend === 'trace-replayer' && (
+                                                                <div className="flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-xs leading-relaxed text-amber-100 sm:col-span-2 lg:col-span-4">
+                                                                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-300" />
+                                                                    <p>
+                                                                        Trace-Replayer uses an internal warmup to pre-generate and cache local prompt text for the token lengths in the trace; it does not send warmup requests to the model server. This preparation is included in the duration, so the effective request-issuance window may be shorter and the executed requests can differ from the selected Request Timeline.
+                                                                    </p>
+                                                                </div>
+                                                            )}
+                                                            {form.backend === 'aiperf' && supportsTraceRange && (
+                                                                <div className="flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-xs leading-relaxed text-amber-100 sm:col-span-2 lg:col-span-4">
+                                                                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-300" />
+                                                                    <p>
+                                                                        AIPerf uses a half-open replay range: start is included, but end is excluded. Requests exactly at the selected end time are not sent, so the executed request count can be lower than the Request Timeline selection.
+                                                                    </p>
+                                                                </div>
+                                                            )}
                                                         </div>
                                                     </>
                                                 ) : null}
@@ -2812,12 +2978,8 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                                 <div className="rounded-lg border border-amber-500/20 bg-amber-500/5 p-4">
                                     <h3 className="mb-3 text-sm font-semibold text-amber-300">Replay Parameters</h3>
                                     <div className="grid gap-4 sm:grid-cols-2">
-                                        <div>
-                                            <Label htmlFor="simulation-timeout">Trace timeout (seconds)</Label>
-                                            <Input id="simulation-timeout" type="number" min="1" value={form.traceTimeoutSeconds} onChange={(event) => update('traceTimeoutSeconds', event.target.value)} />
-                                        </div>
-                                        <label className="flex min-h-10 cursor-pointer items-center gap-2 text-sm text-slate-300 sm:col-span-2">
-                                            <input type="checkbox" checked={form.stream} onChange={(event) => update('stream', event.target.checked)} className="h-4 w-4 accent-emerald-500" />
+                                        <label className="flex min-h-10 cursor-not-allowed items-center gap-2 text-sm text-slate-300 sm:col-span-2">
+                                            <input type="checkbox" checked disabled readOnly className="h-4 w-4 accent-emerald-500" />
                                             Stream responses
                                         </label>
                                     </div>
@@ -3002,7 +3164,7 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                         )}
 
                         {detailTab === 'summary' && <section className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4" aria-label="Task overview">
-                            <DetailCard label="Duration" value={formatDuration(task, summary)} />
+                            <DetailCard label="Duration" value={formatDuration(task, summary, durationClockMs)} />
                             <DetailCard
                                 label="Error Rate"
                                 value={formatNumber(errorRate, '%')}
@@ -3169,6 +3331,38 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                             ) : <p className="py-12 text-center text-xs text-slate-500">No per-request throughput timestamps are available.</p>}
                         </Panel>}
 
+                        {detailTab === 'throughput' && <Panel title="Goodput over Time">
+                            {goodputTimeline.length > 0 ? (
+                                <>
+                                    <div className="mb-3 flex flex-wrap gap-4 text-[10px] text-slate-400">
+                                        <span className="flex items-center gap-1.5"><span className="h-2.5 w-3 border-t-2 border-cyan-400 bg-cyan-400/20" />Request completion throughput</span>
+                                        <span className="flex items-center gap-1.5"><span className="h-2.5 w-3 border-t-2 border-emerald-400 bg-emerald-400/20" />Goodput</span>
+                                        <span>
+                                            Successful requests
+                                            {ttftSloMs !== null ? ` · TTFT ≤ ${formatNumber(ttftSloMs)} ms` : ''}
+                                            {tpotSloMs !== null ? ` · TPOT ≤ ${formatNumber(tpotSloMs)} ms` : ''}
+                                        </span>
+                                    </div>
+                                    <div className="h-72 w-full">
+                                        <ResponsiveContainer width="100%" height="100%">
+                                            <ComposedChart data={goodputTimeline} margin={{ top: 8, right: 20, left: 0, bottom: 4 }}>
+                                                <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" vertical={false} />
+                                                <XAxis dataKey="time_seconds" type="number" domain={['dataMin', 'dataMax']} tickFormatter={(value) => `${formatNumber(value)}s`} tick={{ fill: '#64748b', fontSize: 10 }} stroke="#334155" />
+                                                <YAxis width={56} tick={{ fill: '#64748b', fontSize: 10 }} stroke="#334155" label={{ value: 'req/s', angle: -90, position: 'insideLeft', fill: '#64748b', fontSize: 10 }} />
+                                                <Tooltip
+                                                    labelFormatter={(value) => `Elapsed ${formatNumber(value)}s`}
+                                                    formatter={(value, name) => [formatNumber(value, ' req/s'), name]}
+                                                    contentStyle={{ background: '#020617', border: '1px solid #334155', borderRadius: 8, fontSize: 11 }}
+                                                />
+                                                <Area type="monotone" dataKey="request_throughput_rps" name="Request completion throughput" stroke="#22d3ee" strokeWidth={2} fill="#22d3ee" fillOpacity={0.1} dot={false} isAnimationActive={false} />
+                                                <Area type="monotone" dataKey="goodput_rps" name="Goodput" stroke="#34d399" strokeWidth={2} fill="#34d399" fillOpacity={0.2} dot={false} isAnimationActive={false} />
+                                            </ComposedChart>
+                                        </ResponsiveContainer>
+                                    </div>
+                                </>
+                            ) : <p className="py-12 text-center text-xs text-slate-500">No per-request goodput timestamps are available.</p>}
+                        </Panel>}
+
                         {detailTab === 'latency' && <section className="grid gap-3 md:grid-cols-2" aria-label="Latency highlights">
                             <div className="rounded-xl border border-violet-400/20 bg-gradient-to-br from-violet-500/80 to-violet-700/80 p-5 text-white shadow-lg">
                                 <div className="flex items-center justify-between text-xs text-violet-100"><span>Avg TTFT</span><Clock3 className="h-5 w-5" /></div>
@@ -3241,7 +3435,7 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                                                     strokeWidth={2}
                                                     fill="#fbbf24"
                                                     fillOpacity={0.14}
-                                                    connectNulls={false}
+                                                    connectNulls
                                                     dot={false}
                                                     isAnimationActive={false}
                                                 />
@@ -3252,7 +3446,7 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                                                     name="P95 latency"
                                                     stroke="#fb7185"
                                                     strokeWidth={2}
-                                                    connectNulls={false}
+                                                    connectNulls
                                                     dot={false}
                                                     isAnimationActive={false}
                                                 />
@@ -3271,6 +3465,12 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                             <section className="grid gap-5 xl:grid-cols-2">
                                 <LatencyMetricTimeline title="TTFT over Time" metric="TTFT" data={ttftTimeline} color="#a78bfa" />
                                 <LatencyMetricTimeline title="TPOT over Time" metric="TPOT" data={tpotTimeline} color="#34d399" />
+                                <div className="xl:col-span-2">
+                                    <LatencyHeatmap title="TTFT by Time and Input Sequence Length" metric="TTFT" data={ttftHeatmap} />
+                                </div>
+                                <div className="xl:col-span-2">
+                                    <LatencyHeatmap title="TPOT by Time and Output Sequence Length" metric="TPOT" data={tpotHeatmap} />
+                                </div>
                             </section>
                         )}
 
@@ -3436,7 +3636,7 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                         )}
 
                         {detailTab === 'errors' && (
-                            <Panel title="Errors by Response Code">
+                            <Panel title="Errors by Type">
                                 {statusCodeBreakdown.length > 0 ? (
                                     <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
                                         {statusCodeBreakdown.map((item) => {
@@ -3451,7 +3651,7 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                                                     <div className="flex items-start justify-between gap-4">
                                                         <div>
                                                             <div className="font-mono text-sm font-bold text-rose-300">
-                                                                {statusCode === null ? 'Unknown' : `HTTP ${statusCode}`}
+                                                                {statusCode === null ? 'Client / transport' : `HTTP ${statusCode}`}
                                                             </div>
                                                             <div className="mt-1 text-[10px] text-slate-500">
                                                                 {formatCount(item.count)} requests · {formatNumber(item.percentage, '%')} of errors
@@ -3473,16 +3673,16 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                                     </div>
                                 ) : (
                                     <p className="text-xs text-slate-500">
-                                        No failed response status codes are available.
+                                        No failed request details are available.
                                     </p>
                                 )}
                             </Panel>
                         )}
 
                         {detailTab === 'errors' && <Panel title="Task Log">
-                            {Array.isArray(task.logs) && task.logs.length > 0 ? (
-                                <div className="max-h-72 overflow-auto rounded-lg border border-slate-800 bg-slate-950/70 p-3 font-mono text-[10px] leading-relaxed text-slate-400">
-                                    {task.logs.map((line, index) => <div key={`${index}-${typeof line === 'string' ? line : JSON.stringify(line)}`}>{typeof line === 'string' ? line : JSON.stringify(line)}</div>)}
+                            {taskLogs.length > 0 ? (
+                                <div ref={taskLogRef} className="max-h-72 overflow-auto rounded-lg border border-slate-800 bg-slate-950/70 p-3 font-mono text-[10px] leading-relaxed text-slate-400">
+                                    {taskLogs.map((line, index) => <div key={`${index}-${typeof line === 'string' ? line : JSON.stringify(line)}`}>{typeof line === 'string' ? line : JSON.stringify(line)}</div>)}
                                 </div>
                             ) : <p className="text-xs text-slate-500">No task log entries are available yet.</p>}
                         </Panel>}
@@ -3512,7 +3712,7 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav 
                         isOpen={selectedResponseCode !== undefined}
                         onClose={closeResponseCodeIssues}
                         title={selectedResponseCode === null
-                            ? 'Unknown response issues'
+                            ? 'Client / transport request issues'
                             : `HTTP ${selectedResponseCode} request issues`}
                         subtitle={`${formatCount(responseCodeIssueTotal)} matching failed requests`}
                         size="xl"
