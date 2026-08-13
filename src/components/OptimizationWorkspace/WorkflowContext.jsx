@@ -645,6 +645,12 @@ export function WorkflowProvider({ children }) {
                 replicas: Number(configuration.replicas),
                 tensorParallelSize: Number(configuration.tensorParallelSize),
             }));
+            if (!plans.length) {
+                throw new Error('Select at least one provided configuration before deployment');
+            }
+            if (plans.some((configuration) => configuration.sourceMode === 'existing-file' || (configuration.sourceMode === 'upload-file' && !configuration.sourceFileName))) {
+                throw new Error('Select a provided configuration or upload a local configuration file before deployment');
+            }
             if (plans.some((configuration) => !configuration.guide.trim() || !configuration.model.trim() || !Number.isInteger(configuration.replicas) || configuration.replicas < 1 || !Number.isInteger(configuration.tensorParallelSize) || configuration.tensorParallelSize < 1)) {
                 throw new Error('Every configuration requires a guide, model, replicas, and TP greater than zero');
             }
@@ -770,7 +776,7 @@ export function WorkflowProvider({ children }) {
         candidateSupport, candidateSupportError, checkingCandidateSupport, handleCheckCandidateSupport,
         sourceConfigurations, updateSourceConfiguration, configurationPhase,
         candidates, selectedCandidateIds, setSelectedCandidateIds,
-        deployConfig, setDeployConfig, deploymentConfigurations, addDeploymentConfiguration, updateDeploymentConfiguration, removeDeploymentConfiguration,
+        deployConfig, setDeployConfig, deploymentConfigurations, setDeploymentConfigurations, addDeploymentConfiguration, updateDeploymentConfiguration, removeDeploymentConfiguration,
         remoteTarget, setRemoteTarget, deploymentEnvironment, setDeploymentEnvironment,
         deployments, activeDeploymentId, setActiveDeploymentId, deploymentError, localDeploymentRun,
         benchmarkRuns, simulationRuns, selectedBenchmarkIds, setSelectedBenchmarkIds, tco, rec,

@@ -125,9 +125,9 @@ class DeploymentRunWorker:
         run, case, execution = self._case_execution(run_id, case_id)
         cleaned = await self._service.clean(execution)
         self._store.save_execution(cleaned)
-        if case.status == DeploymentCaseStatus.READY and cleaned.status == DeploymentStatus.CLEANED:
+        if cleaned.status == DeploymentStatus.CLEANED:
             case.status = DeploymentCaseStatus.CLEANED
-        self._store.save_run(run)
+        self._aggregate(run)
         return case, cleaned
 
     async def restart_case(self, run_id: str, case_id: str):
@@ -243,7 +243,9 @@ class DeploymentRunWorker:
 
     def _aggregate(self, run) -> None:
         cases = self._latest_cases(run)
-        if all(case.status == DeploymentCaseStatus.READY for case in cases):
+        if all(case.status in {DeploymentCaseStatus.CLEANED, DeploymentCaseStatus.CLEANED_UP} for case in cases):
+            run.status = DeploymentRunStatus.CLEANED
+        elif all(case.status == DeploymentCaseStatus.READY for case in cases):
             run.status = DeploymentRunStatus.SUCCEEDED
         elif any(case.status == DeploymentCaseStatus.READY for case in cases):
             run.status = DeploymentRunStatus.PARTIALLY_SUCCEEDED

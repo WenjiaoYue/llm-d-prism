@@ -38,6 +38,7 @@ class DeploymentRunStatus(str, Enum):
     SUCCEEDED = "succeeded"
     PARTIALLY_SUCCEEDED = "partially_succeeded"
     FAILED = "failed"
+    CLEANED = "cleaned"
     CANCELLING = "cancelling"
     CANCELLED = "cancelled"
 

@@ -258,7 +258,7 @@ class GuideAdapterDeploymentService:
         cleanup = await adapter.cleanup(provider_execution, artifact, force=True)
         status = (
             DeploymentStatus.CLEANED
-            if execution.status == DeploymentStatus.READY and cleanup.get("cleaned_up", False)
+            if cleanup.get("cleaned_up", False)
             else execution.status
         )
         self._provider_executions.pop(execution.execution_id, None)
@@ -318,7 +318,7 @@ class GuideAdapterDeploymentService:
             if endpoint_url:
                 endpoint = DeploymentEndpoint(url=endpoint_url)
                 status = DeploymentStatus.READY
-        elif execution.status == DeploymentStatus.READY and self._namespace_was_deleted(readiness.reasons):
+        elif self._namespace_was_deleted(readiness.reasons):
             status = DeploymentStatus.CLEANED
         elif execution.status != DeploymentStatus.CLEANED_UP:
             status = DeploymentStatus.FAILED
