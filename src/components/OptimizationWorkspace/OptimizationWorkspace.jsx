@@ -18,19 +18,47 @@
 // WorkflowContext; missing backends are mocked (see mockBackend.js).
 
 import React from 'react';
+import yaml from 'js-yaml';
 import {
     Target, Search, FlaskConical, Repeat, DollarSign, Sparkles, Rocket,
     CheckCircle2, Circle, Loader2, ArrowRight, ArrowLeft, Cpu, ChevronRight, ChevronDown,
     Database, WandSparkles, History, Upload, FileText, Code2, Pencil, Eye, Copy, Check,
     KeyRound, Network, ShieldCheck,
+    RefreshCw, X,
 } from 'lucide-react';
 import { WellLitHeader, Panel, Button, Badge, StatusChip, Input, Select, Label } from '../ui';
 import { cn } from '../../utils/cn';
 import { MOCK_MODELS, MOCK_ACCELERATORS, MOCK_MACHINE_TYPES, MOCK_REGISTRY, CANDIDATE_SOURCES } from './mockBackend';
 import { useWorkflow, STAGES, stageByView } from './workflowStore';
 import RemoteDeploymentTarget from './RemoteDeploymentTarget';
-import { fetchHostFingerprint } from './remoteDeployBackend';
+import { cleanLocalDeploymentCase, fetchHostFingerprint, getLocalDeploymentCase, getLocalDeploymentRun, refreshLocalDeploymentCase, restartLocalDeploymentCase, searchLocalDeploymentRuns, stopLocalDeploymentCase } from './remoteDeployBackend';
 import SimulationDashboard from '../SimulationDashboard';
+
+const PROVIDED_SERVICE_CONFIGURATIONS = [
+    { id: 'optimized-baseline-replica-1-tp-1', guide: 'optimized-baseline', model: 'Qwen/Qwen3-0.6B', replicas: 1, tensorParallelSize: 1 },
+    { id: 'optimized-baseline-replica-2-tp-2', guide: 'optimized-baseline', model: 'Qwen/Qwen3-0.6B', replicas: 2, tensorParallelSize: 2 },
+];
+
+function deploymentConfigurationFromFile(fileName, text) {
+    const document = yaml.load(text);
+    const configuration = document?.deployable_configuration || document;
+    const content = configuration?.content || configuration;
+    const model = typeof content?.model === 'string' ? content.model : content?.model?.name;
+    const decode = content?.decode || content?.serving;
+    const replicas = Number(decode?.replicaCount ?? decode?.replicas);
+    const tensorParallelSize = Number(decode?.tensorParallelSize ?? decode?.tensor_parallel_size ?? decode?.tp);
+    if (!model || !Number.isInteger(replicas) || replicas < 1 || !Number.isInteger(tensorParallelSize) || tensorParallelSize < 1) {
+        throw new Error('The file must define model and decode replicas/TP values');
+    }
+    return {
+        guide: configuration?.provider_ref || configuration?.type || 'optimized-baseline',
+        model,
+        replicas,
+        tensorParallelSize,
+        sourceMode: 'upload-file',
+        sourceFileName: fileName,
+    };
+}
 
 const STAGE_ICON = {
     'define-workload': Target,
@@ -182,6 +210,145 @@ function ProfileCard({ title, badge, children }) {
             {children}
         </div>
     );
+}
+
+function LocalDeploymentRunStatus({ run }) {
+    if (!run) return null;
+    const [displayRun, setDisplayRun] = React.useState(run);
+    const [selectedRecordRun, setSelectedRecordRun] = React.useState(null);
+    const [selectedCase, setSelectedCase] = React.useState(null);
+    const [details, setDetails] = React.useState(null);
+    const [loading, setLoading] = React.useState(false);
+    const [error, setError] = React.useState('');
+    const [searchQuery, setSearchQuery] = React.useState('');
+    const [searchResults, setSearchResults] = React.useState([]);
+    React.useEffect(() => {
+        setDisplayRun(run);
+        setSelectedRecordRun(null);
+        setSelectedCase(null);
+        setDetails(null);
+        setError('');
+    }, [run?.id]);
+    const runStatus = ['succeeded', 'partially_succeeded'].includes(displayRun.status) ? 'ready' : displayRun.status === 'failed' ? 'failed' : displayRun.status === 'cleaned' ? 'neutral' : 'pending';
+    const updateSelectedRun = (updatedRun, { asSelectedRecord = false } = {}) => {
+        if (!asSelectedRecord && updatedRun.id === run.id) setDisplayRun(updatedRun);
+        else setSelectedRecordRun(updatedRun);
+    };
+    const selectCase = async (runId, caseId, { asSelectedRecord = false } = {}) => {
+        if (selectedCase?.runId === runId && selectedCase.caseId === caseId) {
+            setSelectedCase(null);
+            setDetails(null);
+            setError('');
+            return;
+        }
+        setSelectedCase({ runId, caseId });
+        setLoading(true);
+        setError('');
+        try {
+            const selectedRun = await getLocalDeploymentRun(runId);
+            updateSelectedRun(selectedRun, { asSelectedRecord });
+            const deploymentCase = selectedRun.cases.find((item) => item.id === caseId);
+            const detail = deploymentCase?.execution_id
+                ? await refreshLocalDeploymentCase(runId, caseId)
+                : await getLocalDeploymentCase(runId, caseId);
+            setDetails(detail);
+            updateSelectedRun(await getLocalDeploymentRun(runId), { asSelectedRecord });
+        } catch (requestError) {
+            setError(requestError instanceof Error ? requestError.message : 'Unable to load deployment details');
+        } finally {
+            setLoading(false);
+        }
+    };
+    const refresh = async () => {
+        if (!selectedCase) return;
+        setLoading(true);
+        setError('');
+        try {
+            const refreshed = await refreshLocalDeploymentCase(selectedCase.runId, selectedCase.caseId);
+            setDetails(refreshed);
+            updateSelectedRun(await getLocalDeploymentRun(selectedCase.runId), {
+                asSelectedRecord: selectedCase.runId !== run.id,
+            });
+        } catch (requestError) {
+            setError(requestError instanceof Error ? requestError.message : 'Unable to refresh deployment details');
+        } finally {
+            setLoading(false);
+        }
+    };
+    const applyAction = async (action) => {
+        if (!selectedCase) return;
+        setLoading(true);
+        setError('');
+        try {
+            const response = await action(selectedCase.runId, selectedCase.caseId);
+            setDetails(response);
+            updateSelectedRun(await getLocalDeploymentRun(selectedCase.runId), {
+                asSelectedRecord: selectedCase.runId !== run.id,
+            });
+        } catch (requestError) {
+            setError(requestError instanceof Error ? requestError.message : 'Unable to update deployment case');
+        } finally {
+            setLoading(false);
+        }
+    };
+    const searchRecords = async (query) => {
+        setSearchQuery(query);
+        if (!query.trim()) {
+            setSearchResults([]);
+            return;
+        }
+        try {
+            setSearchResults(await searchLocalDeploymentRuns(query));
+        } catch (requestError) {
+            setError(requestError instanceof Error ? requestError.message : 'Unable to search deployment records');
+        }
+    };
+    const searchedCaseLabel = (deploymentCase) => {
+        try {
+            const content = JSON.parse(deploymentCase.create_request.configuration_artifacts[0]?.content || '{}');
+            const decode = content.decode || {};
+            const replicas = decode.replicaCount || 1;
+            const tensorParallelSize = decode.tensorParallelSize || 1;
+            return `${content.model?.name || 'Unknown model'} · ${replicas} replica${replicas === 1 ? '' : 's'} · TP ${tensorParallelSize}`;
+        } catch {
+            return 'Configuration details unavailable';
+        }
+    };
+    return <div className="mb-4 rounded-lg border border-blue-500/20 bg-blue-500/5 p-4">
+        <div className="flex flex-wrap items-center gap-2">
+            <StatusChip status={runStatus} label={displayRun.status} size="sm" />
+            <span className="font-mono text-xs text-slate-200">Run {displayRun.id}</span>
+            <span className="text-[10px] text-slate-500">{displayRun.cases.length} configuration{displayRun.cases.length === 1 ? '' : 's'}</span>
+        </div>
+        <div className="mt-3 space-y-2">
+            {displayRun.cases.map((deploymentCase) => {
+                const caseStatus = deploymentCase.status === 'ready' ? 'ready' : ['failed', 'cancelled'].includes(deploymentCase.status) ? 'failed' : ['stopped', 'cleaned', 'cleaned_up'].includes(deploymentCase.status) ? 'neutral' : 'pending';
+                const content = deploymentCase.create_request.configuration_artifacts[0]?.content ? JSON.parse(deploymentCase.create_request.configuration_artifacts[0].content) : {};
+                const decode = content.decode || {};
+                const label = `${deploymentCase.provider_ref} + ${decode.replicaCount || 1} replica${decode.replicaCount === 1 ? '' : 's'} + TP ${decode.tensorParallelSize || 1}`;
+                return <button type="button" key={deploymentCase.id} onClick={() => selectCase(displayRun.id, deploymentCase.id)} className={cn('flex w-full flex-wrap items-center gap-2 rounded-md border px-3 py-2 text-left text-xs', selectedCase?.caseId === deploymentCase.id ? 'border-blue-500/50 bg-blue-500/10' : 'border-slate-800 bg-slate-950/60 hover:border-slate-700')}>
+                    <StatusChip status={caseStatus} label={deploymentCase.status} size="xs" />
+                    <span className="font-mono text-slate-300">{label}</span>
+                    <span className="text-slate-500">{content.model?.name}</span>
+                    {deploymentCase.failure?.detail && <span className="basis-full text-red-300">{deploymentCase.failure.detail}</span>}
+                </button>;
+            })}
+        </div>
+        {selectedRecordRun && selectedRecordRun.id !== run.id && <div className="mt-3 border-t border-slate-800 pt-3"><div className="mb-2 flex flex-wrap items-center gap-2"><span className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">Selected deployment record</span><StatusChip status={['succeeded', 'partially_succeeded'].includes(selectedRecordRun.status) ? 'ready' : selectedRecordRun.status === 'failed' ? 'failed' : selectedRecordRun.status === 'cleaned' ? 'neutral' : 'pending'} label={selectedRecordRun.status} size="xs" /><span className="font-mono text-[10px] text-slate-500">Run {selectedRecordRun.id}</span><button type="button" aria-label="Remove selected deployment record" title="Remove selected deployment record" onClick={() => { setSelectedRecordRun(null); setSelectedCase(null); setDetails(null); setError(''); }} className="ml-auto text-slate-500 hover:text-slate-300"><X className="h-3.5 w-3.5" /></button></div><div className="space-y-1">{selectedRecordRun.cases.map((deploymentCase) => <button type="button" key={deploymentCase.id} onClick={() => selectCase(selectedRecordRun.id, deploymentCase.id, { asSelectedRecord: true })} className={cn('flex w-full flex-wrap items-center gap-2 rounded-md border px-3 py-2 text-left text-xs', selectedCase?.runId === selectedRecordRun.id && selectedCase.caseId === deploymentCase.id ? 'border-blue-500/50 bg-blue-500/10' : 'border-slate-800 bg-slate-950/60 hover:border-slate-700')}><StatusChip status={deploymentCase.status === 'ready' ? 'ready' : ['failed', 'cancelled'].includes(deploymentCase.status) ? 'failed' : ['stopped', 'cleaned', 'cleaned_up'].includes(deploymentCase.status) ? 'neutral' : 'pending'} label={deploymentCase.status} size="xs" /><span className="font-mono text-slate-300">{searchedCaseLabel(deploymentCase)}</span></button>)}</div></div>}
+        {selectedCase && <div className="mt-3 rounded-md border border-slate-800 bg-slate-950/60 p-3 text-xs"><div className="mb-3 flex flex-wrap items-center justify-between gap-3"><span className="font-semibold text-slate-300">Kubernetes deployment snapshot</span><div className="flex flex-wrap gap-2"><Button type="button" size="sm" variant="secondary" disabled={loading} isLoading={loading} onClick={refresh}><RefreshCw className="h-3.5 w-3.5" />Refresh</Button><Button type="button" size="sm" variant="secondary" disabled={loading || details?.case?.status !== 'ready'} onClick={() => applyAction(stopLocalDeploymentCase)}>Stop</Button><Button type="button" size="sm" variant="secondary" disabled={loading || !['stopped', 'failed'].includes(details?.case?.status)} onClick={() => applyAction(restartLocalDeploymentCase)}>Restart</Button><Button type="button" size="sm" variant="danger" disabled={loading || ['cleaned', 'cleaned_up'].includes(details?.case?.status)} onClick={() => applyAction(cleanLocalDeploymentCase)}>Clean</Button><Button type="button" size="sm" variant="secondary" aria-label="Close deployment details" title="Close deployment details" onClick={() => { setSelectedCase(null); setDetails(null); setError(''); }}><X className="h-3.5 w-3.5" /></Button></div></div>{error && <p className="mb-3 text-red-300">{error}</p>}{loading && !details ? <p className="text-slate-500">Loading deployment details...</p> : details && <CaseDeploymentDetails details={details} />}</div>}
+        <div className="mt-4 border-t border-slate-800 pt-3"><Label>Search deployment records</Label><Input value={searchQuery} placeholder="Run ID, guide, or model" onChange={(event) => searchRecords(event.target.value)} />{searchResults.length > 0 && <div className="mt-2 max-h-48 space-y-1 overflow-auto">{searchResults.flatMap((record) => record.cases.map((deploymentCase) => <button type="button" key={deploymentCase.id} onClick={() => selectCase(record.id, deploymentCase.id, { asSelectedRecord: true })} className="block w-full rounded border border-slate-800 bg-slate-950/60 px-2 py-1.5 text-left text-[10px] text-slate-300 hover:border-slate-700"><span className="block">{record.created_at} · Run {record.id.slice(0, 8)} · {deploymentCase.provider_ref} · {deploymentCase.status}</span><span className="block text-slate-500">{searchedCaseLabel(deploymentCase)}</span></button>))}</div>}</div>
+    </div>;
+}
+
+function CaseDeploymentDetails({ details }) {
+    const execution = details.execution;
+    const artifact = execution?.configuration_artifacts?.[0];
+    const snapshot = execution?.diagnostics?.value?.snapshot || {};
+    return <div className="space-y-3"><div className="grid grid-cols-1 gap-2 text-slate-400 sm:grid-cols-2"><div><span className="block text-slate-600">Namespace</span><span className="font-mono break-all text-slate-300">{execution?.namespace || 'Not created yet'}</span></div><div><span className="block text-slate-600">Endpoint</span><span className="font-mono break-all text-slate-300">{execution?.endpoint?.url || 'Not ready'}</span></div></div><SnapshotSection title="Configuration" content={artifact?.content || 'Configuration is not available yet.'} /><SnapshotSection title="Pods" content={snapshot.pods || 'No pod snapshot has been captured yet.'} /><SnapshotSection title="Events" content={snapshot.events || 'No event snapshot has been captured yet.'} /><SnapshotSection title="Modelserver logs" content={snapshot.modelserver_logs || 'No modelserver log snapshot has been captured yet.'} /></div>;
+}
+
+function SnapshotSection({ title, content }) {
+    return <div><span className="mb-1 block text-slate-500">{title}</span><pre className="max-h-48 overflow-auto whitespace-pre-wrap rounded border border-slate-800 bg-slate-950 p-2 font-mono text-[10px] leading-relaxed text-slate-300">{content}</pre></div>;
 }
 
 function OfficialGuidePlanning({ ctx }) {
@@ -340,8 +507,9 @@ function StageBody({ stageId, ctx }) {
         candidateSourceIds, handleToggleCandidateSource, candidateSearchConfig, setCandidateSearchConfig, candidateSearchError,
         sourceConfigurations, updateSourceConfiguration, configurationPhase,
         candidates, selectedCandidateIds, setSelectedCandidateIds,
-        deployConfig, setDeployConfig, remoteTarget, setRemoteTarget,
-        deployments, activeDeploymentId, setActiveDeploymentId, deployProgress,
+        deployConfig, setDeployConfig, deploymentConfigurations, setDeploymentConfigurations, updateDeploymentConfiguration,
+        remoteTarget, setRemoteTarget, deploymentEnvironment, setDeploymentEnvironment,
+        deployments, activeDeploymentId, setActiveDeploymentId, deploymentError, localDeploymentRun,
         benchmarkRuns, simulationRuns, selectedBenchmarkIds, setSelectedBenchmarkIds, tco, rec,
         handleLoadConfigurations, handleGenerateConfigurations, handleDeploy, handleBenchmark, handleSimulation, handleAnalyze,
         refreshRemoteDeployment, loadRemoteDeploymentLogs, teardownRemote,
@@ -349,6 +517,44 @@ function StageBody({ stageId, ctx }) {
     const running = (id) => st(id) === 'running';
     const toggle = (items, value, setter) => setter(items.includes(value) ? items.filter((item) => item !== value) : [...items, value]);
     const activeDeployment = deployments.find((deployment) => deployment.id === activeDeploymentId);
+    const deploymentConfiguration = deploymentConfigurations[0];
+    const configurationSourceMode = deploymentConfiguration?.sourceMode || 'provided-config';
+    const selectedProvidedIds = new Set(deploymentConfigurations
+        .filter((configuration) => configuration.sourceMode === 'provided-config' || PROVIDED_SERVICE_CONFIGURATIONS.some((item) => item.id === configuration.id))
+        .map((configuration) => configuration.id));
+    const [uploadError, setUploadError] = React.useState('');
+    const selectConfigurationSource = (sourceMode) => {
+        setUploadError('');
+        if (sourceMode === 'provided-config') {
+            const provided = PROVIDED_SERVICE_CONFIGURATIONS[0];
+            setDeploymentConfigurations((current) => current.some((configuration) => selectedProvidedIds.has(configuration.id))
+                ? current.map((configuration) => ({ ...configuration, sourceMode: 'provided-config', sourceFileName: '' }))
+                : [{ ...provided, sourceMode, sourceFileName: '' }]);
+            return;
+        }
+        setDeploymentConfigurations([{ ...(deploymentConfiguration || PROVIDED_SERVICE_CONFIGURATIONS[0]), sourceMode, sourceFileName: '' }]);
+    };
+    const toggleProvidedConfiguration = (selectedId) => {
+        const provided = PROVIDED_SERVICE_CONFIGURATIONS.find((item) => item.id === selectedId);
+        if (!provided) return;
+        setDeploymentConfigurations((current) => {
+            const selected = current.filter((configuration) => PROVIDED_SERVICE_CONFIGURATIONS.some((item) => item.id === configuration.id));
+            return selectedProvidedIds.has(selectedId)
+                ? selected.filter((configuration) => configuration.id !== selectedId)
+                : [...selected, { ...provided, sourceMode: 'provided-config', sourceFileName: '' }];
+        });
+    };
+    const uploadDeploymentConfiguration = async (event) => {
+        const file = event.target.files?.[0];
+        event.target.value = '';
+        if (!file) return;
+        setUploadError('');
+        try {
+            setDeploymentConfigurations([{ ...deploymentConfigurationFromFile(file.name, await file.text()), id: `uploaded-configuration-${Date.now()}` }]);
+        } catch (error) {
+            setUploadError(error instanceof Error ? error.message : 'Unable to read the configuration file');
+        }
+    };
 
     switch (stageId) {
         case 'define-workload':
@@ -511,35 +717,62 @@ function StageBody({ stageId, ctx }) {
         case 'deployment':
             return (
                 <>
-                    <p className="text-sm text-slate-400 mb-4">Select one or more candidate configurations, choose the exact machine and XPU target, then deploy them as separate services. Switch between deployed services below to inspect status.</p>
+                    <p className="text-sm text-slate-400 mb-4">Define one or more service configurations, choose the exact machine and XPU target, then deploy each configuration as a separate service. Switch between deployed services below to inspect status.</p>
 
                     <div className="rounded-xl border border-slate-800 bg-slate-950/40 p-4 mb-4">
-                        <div className="flex items-center justify-between gap-3 mb-3"><div><h3 className="text-sm font-semibold text-slate-200">1. Select configurations</h3><p className="text-[10px] text-slate-500 mt-0.5">Each selected configuration becomes its own service on the same hardware target.</p></div><Badge tone="info" size="xs">{selectedCandidateIds.length} selected</Badge></div>
-                        {candidates?.length ? <div className="grid grid-cols-1 md:grid-cols-2 gap-2">{candidates.map((candidate) => <label key={candidate.id} className={cn('rounded-lg border px-3 py-2 cursor-pointer transition-colors', selectedCandidateIds.includes(candidate.id) ? 'border-cyan-500/40 bg-cyan-500/10' : 'border-slate-800 hover:border-slate-700')}><div className="flex items-center gap-2"><input type="checkbox" className="accent-cyan-500" checked={selectedCandidateIds.includes(candidate.id)} onChange={() => toggle(selectedCandidateIds, candidate.id, setSelectedCandidateIds)} /><span className="font-mono text-xs text-slate-200">{candidate.name}</span><Badge tone="neutral" size="xs" className="ml-auto">{candidate.sourceLabel}</Badge></div><p className="text-[10px] text-slate-500 mt-1 ml-5">Topology requires {candidate.totalGpus} cards</p></label>)}</div> : <p className="text-xs text-slate-500">No candidates yet. Continue with a standalone service or generate candidates first.</p>}
+                        <div className="mb-3"><h3 className="text-sm font-semibold text-slate-200">1. Configure services</h3><p className="mt-0.5 text-[10px] text-slate-500">Choose the source for one deployable service configuration.</p></div>
+                        <div className="grid grid-cols-1 gap-2 md:grid-cols-3">
+                            {[
+                                ['provided-config', 'Select provided config', 'Mock Configuration API results'],
+                                ['existing-file', 'Select from existing files', 'Configuration YAML files'],
+                                ['upload-file', 'Upload file', 'Local YAML or JSON'],
+                            ].map(([mode, label, description]) => <button key={mode} type="button" onClick={() => selectConfigurationSource(mode)} className={cn('border p-3 text-left transition-colors', configurationSourceMode === mode ? 'border-cyan-500/50 bg-cyan-500/10' : 'border-slate-800 bg-slate-900/30 hover:border-slate-700')}>
+                                <span className="block text-xs font-semibold text-slate-200">{label}</span><span className="mt-1 block text-[10px] text-slate-500">{description}</span>
+                            </button>)}
+                        </div>
+                        {configurationSourceMode === 'provided-config' && <div className="mt-3 space-y-2">{PROVIDED_SERVICE_CONFIGURATIONS.map((configuration) => <label key={configuration.id} className={cn('flex cursor-pointer items-center gap-3 border px-3 py-2 text-xs', selectedProvidedIds.has(configuration.id) ? 'border-cyan-500/40 bg-cyan-500/5 text-slate-200' : 'border-slate-800 bg-slate-900/30 text-slate-400')}><input type="checkbox" checked={selectedProvidedIds.has(configuration.id)} onChange={() => toggleProvidedConfiguration(configuration.id)} className="accent-cyan-500" /><span className="font-mono">{configuration.id}</span><span className="ml-auto text-[10px] text-slate-500">{configuration.model} · {configuration.replicas} replica · TP {configuration.tensorParallelSize}</span></label>)}</div>}
+                        {configurationSourceMode === 'existing-file' && <div className="mt-3 rounded-lg border border-dashed border-slate-700 bg-slate-900/30 px-3 py-4 text-xs text-slate-500">Selecting Configuration-generated YAML files is not supported yet.</div>}
+                        {configurationSourceMode === 'upload-file' && <div className="mt-3"><label className="flex cursor-pointer items-center justify-center gap-2 border border-dashed border-cyan-500/40 bg-cyan-500/5 px-4 py-4 text-xs text-cyan-200 hover:border-cyan-400"><Upload className="h-4 w-4" />{deploymentConfiguration?.sourceFileName ? `Replace ${deploymentConfiguration.sourceFileName}` : 'Upload local YAML or JSON'}<input type="file" accept=".yaml,.yml,.json,text/yaml,application/yaml,application/json" className="hidden" onChange={uploadDeploymentConfiguration} /></label>{uploadError && <p role="alert" className="mt-2 text-xs text-red-300">{uploadError}</p>}</div>}
                     </div>
 
                     <div className="rounded-xl border border-slate-800 bg-slate-950/40 p-4 mb-4">
-                        <h3 className="text-sm font-semibold text-slate-200 mb-3">2. Choose deployment target</h3>
-                        <div className="grid grid-cols-1 md:grid-cols-3 gap-3 mb-3"><div><Label>Service name prefix</Label><Input value={deployConfig.name} onChange={(e) => setDeployConfig({ ...deployConfig, name: e.target.value })} /></div><div><Label>Namespace</Label><Input value={deployConfig.namespace} onChange={(e) => setDeployConfig({ ...deployConfig, namespace: e.target.value })} /></div><div><Label>Deployment transport</Label><Select value="remote-ssh" disabled><option value="remote-ssh">Remote machine (real SSH)</option></Select></div></div>
-                        <div className="grid grid-cols-1 md:grid-cols-2 gap-3 mb-3"><div><Label>Machine type</Label><Select value={deployConfig.machineType} onChange={(e) => { const machine = MOCK_MACHINE_TYPES.find((item) => item.id === e.target.value); setDeployConfig({ ...deployConfig, machineType: e.target.value, gpusPerNode: Math.min(Number(deployConfig.gpusPerNode), machine?.maxCards || 8) }); }}>{MOCK_MACHINE_TYPES.map((machine) => <option key={machine.id} value={machine.id}>{machine.label} · {machine.detail}</option>)}</Select></div><div><Label>Accelerator / XPU</Label><Select value={deployConfig.accelerator} onChange={(e) => setDeployConfig({ ...deployConfig, accelerator: e.target.value })}>{MOCK_ACCELERATORS.filter((accelerator) => deployConfig.cluster !== 'remote-ssh' || /^Intel Data Center GPU/.test(accelerator)).map((accelerator) => <option key={accelerator}>{accelerator}</option>)}</Select></div></div>
-                        <div className="grid grid-cols-3 gap-3">{[['nodes', 'Machine count'], ['gpusPerNode', 'Cards / machine'], ['replicas', 'Service replicas']].map(([field, label]) => <div key={field}><Label>{label}</Label><Input type="number" min="1" disabled={deployConfig.cluster === 'remote-ssh' && field === 'nodes'} max={field === 'gpusPerNode' ? MOCK_MACHINE_TYPES.find((machine) => machine.id === deployConfig.machineType)?.maxCards : undefined} value={deployConfig[field]} onChange={(e) => setDeployConfig({ ...deployConfig, [field]: e.target.value })} /></div>)}</div>
-                        <div className="mt-3 rounded-lg border border-cyan-500/20 bg-cyan-500/5 px-3 py-2 flex flex-wrap items-center gap-2 text-xs text-slate-400"><Cpu className="w-4 h-4 text-cyan-400" /><span>{deployConfig.nodes} × {MOCK_MACHINE_TYPES.find((machine) => machine.id === deployConfig.machineType)?.label}</span><span className="text-slate-600">·</span><span>{deployConfig.gpusPerNode} × {deployConfig.accelerator} per machine</span><span className="text-slate-600">·</span><span className="text-cyan-300">{Number(deployConfig.nodes) * Number(deployConfig.gpusPerNode)} total cards per service</span></div>
+                        <h3 className="text-sm font-semibold text-slate-200 mb-3">2. Choose deployment node</h3>
                         <RemoteDeploymentTarget
                             target={remoteTarget}
                             setTarget={setRemoteTarget}
-                            onDeploy={handleDeploy}
-                            deploying={running('deployment')}
-                            serviceCount={selectedCandidateIds.length || 1}
-                            activeDeployment={activeDeployment}
-                            onRefresh={refreshRemoteDeployment}
-                            onLogs={loadRemoteDeploymentLogs}
-                            onTeardown={teardownRemote}
                         />
                     </div>
 
-                    {deployProgress && running('deployment') && <div className="rounded-xl border border-blue-500/20 bg-blue-500/5 p-4 mb-4"><div className="flex justify-between text-xs text-slate-400 mb-1"><span>{deployProgress.phase}</span><span>{deployProgress.serviceCount > 1 && `Service ${deployProgress.serviceIndex}/${deployProgress.serviceCount} · `}{deployProgress.pct}%</span></div><div className="h-1.5 rounded-full bg-slate-800 overflow-hidden"><div className="h-full bg-blue-500 transition-all" style={{ width: `${deployProgress.pct}%` }} /></div></div>}
+                    <div className="rounded-xl border border-slate-800 bg-slate-950/40 p-4 mb-4">
+                        <h3 className="text-sm font-semibold text-slate-200 mb-3">3. Deployment source and model runtime</h3>
+                        <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                            <div><Label>Repository path or GitHub URL</Label><Input value={deploymentEnvironment.repository} placeholder="/workspace/llm-d or https://github.com/llm-d/llm-d.git" onChange={(event) => setDeploymentEnvironment({ ...deploymentEnvironment, repository: event.target.value.trim() })} /></div>
+                            <div><Label>Branch</Label><Input value={deploymentEnvironment.branch} placeholder="main" onChange={(event) => setDeploymentEnvironment({ ...deploymentEnvironment, branch: event.target.value.trim() })} /></div>
+                        </div>
+                        <div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-3">
+                            <div><Label>HTTP_PROXY</Label><Input value={deploymentEnvironment.httpProxy} onChange={(event) => setDeploymentEnvironment({ ...deploymentEnvironment, httpProxy: event.target.value.trim() })} /></div>
+                            <div><Label>HTTPS_PROXY</Label><Input value={deploymentEnvironment.httpsProxy} onChange={(event) => setDeploymentEnvironment({ ...deploymentEnvironment, httpsProxy: event.target.value.trim() })} /></div>
+                            <div><Label>NO_PROXY</Label><Input value={deploymentEnvironment.noProxy} onChange={(event) => setDeploymentEnvironment({ ...deploymentEnvironment, noProxy: event.target.value.trim() })} /></div>
+                        </div>
+                        <div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-2">
+                            <div><Label>Model cache host path (optional)</Label><Input value={deploymentEnvironment.mountPath} placeholder="/data/models" onChange={(event) => setDeploymentEnvironment({ ...deploymentEnvironment, mountPath: event.target.value.trim() })} /></div>
+                            <div><Label>Mounted model name (optional)</Label><Input value={deploymentEnvironment.mountModelName} placeholder="Qwen3-0.6B" onChange={(event) => setDeploymentEnvironment({ ...deploymentEnvironment, mountModelName: event.target.value.trim() })} /></div>
+                        </div>
+                        <div className="mt-3">
+                            <Label>Model server image</Label>
+                            <div className="mt-1 inline-flex rounded-md border border-slate-800 bg-slate-950/60 p-1">
+                                <button type="button" onClick={() => setDeploymentEnvironment({ ...deploymentEnvironment, imageMode: 'use-upstream-image' })} className={cn('rounded px-3 py-1.5 text-xs', deploymentEnvironment.imageMode === 'use-upstream-image' ? 'bg-blue-500/20 text-blue-100' : 'text-slate-400 hover:text-slate-200')}>Use upstream image</button>
+                                <button type="button" onClick={() => setDeploymentEnvironment({ ...deploymentEnvironment, imageMode: 'build-from-source' })} className={cn('rounded px-3 py-1.5 text-xs', deploymentEnvironment.imageMode === 'build-from-source' ? 'bg-blue-500/20 text-blue-100' : 'text-slate-400 hover:text-slate-200')}>Build image from source</button>
+                            </div>
+                        </div>
+                        {deploymentEnvironment.imageMode === 'build-from-source' ? <div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-2"><div><Label>Source URL</Label><Input value={deploymentEnvironment.buildSourceUrl} placeholder="https://github.com/org/project.git" onChange={(event) => setDeploymentEnvironment({ ...deploymentEnvironment, buildSourceUrl: event.target.value.trim() })} /></div><div><Label>Target image name</Label><Input value={deploymentEnvironment.targetImageName} placeholder="registry.example.com/team/vllm:dev" onChange={(event) => setDeploymentEnvironment({ ...deploymentEnvironment, targetImageName: event.target.value.trim() })} /></div></div> : <div className="mt-3"><Label>Upstream image</Label><Input value={deploymentEnvironment.upstreamImage} placeholder="ghcr.io/llm-d/llm-d-xpu:v0.8.0" onChange={(event) => setDeploymentEnvironment({ ...deploymentEnvironment, upstreamImage: event.target.value.trim() })} /></div>}
+                        <p className="mt-2 text-[10px] text-slate-500">These are required deployment inputs shared by all services. When both cache fields are set, the model server uses <code className="font-mono text-slate-400">/model-cache/&lt;mounted model name&gt;</code>.</p>
+                        <div className="mt-4 flex justify-end"><Button type="button" disabled={running('deployment')} isLoading={running('deployment')} onClick={handleDeploy}><Rocket className="h-3.5 w-3.5" />Start deploy</Button></div>
+                    </div>
 
-                    <div className="border-t border-slate-800 pt-4"><div className="flex items-center gap-2 mb-3 text-sm font-semibold text-slate-300"><History className="w-4 h-4" /> Deployment status</div>{deployments.length ? <><div className="flex gap-2 overflow-x-auto pb-2 mb-3">{deployments.map((deployment) => <button key={deployment.id} onClick={() => setActiveDeploymentId(deployment.id)} className={cn('shrink-0 rounded-lg border px-3 py-2 text-left transition-colors', deployment.id === activeDeploymentId ? 'border-emerald-500/40 bg-emerald-500/10' : 'border-slate-800 bg-slate-900/30 hover:border-slate-700')}><div className="flex items-center gap-2"><span className="font-mono text-xs text-slate-200">{deployment.name}</span><StatusChip status={deployment.status === 'ready' ? 'ready' : deployment.status === 'failed' ? 'failed' : 'pending'} label={deployment.status} size="xs" /></div><p className="text-[10px] text-slate-500 mt-1">{deployment.candidateName}</p></button>)}</div>{activeDeployment && <div className="rounded-xl border border-emerald-500/20 bg-emerald-500/5 p-4 space-y-3"><div className="flex flex-wrap items-center gap-2"><StatusChip status={activeDeployment.status === 'ready' ? 'ready' : activeDeployment.status === 'failed' ? 'failed' : 'pending'} label={activeDeployment.status} size="sm" /><span className="font-mono text-sm text-slate-200">{activeDeployment.name}</span><span className="text-xs text-slate-500">{activeDeployment.candidateName}</span><span className="ml-auto text-[10px] text-slate-600">{new Date(activeDeployment.createdAt).toLocaleString()}</span></div><div className="grid grid-cols-2 md:grid-cols-4 gap-2 text-xs"><div><span className="block text-slate-600">Cluster</span><span className="text-slate-300">{activeDeployment.cluster}</span></div><div><span className="block text-slate-600">Machine</span><span className="text-slate-300">{MOCK_MACHINE_TYPES.find((machine) => machine.id === activeDeployment.machineType)?.label || activeDeployment.machineType}</span></div><div><span className="block text-slate-600">Accelerator</span><span className="text-slate-300">{activeDeployment.accelerator}</span></div><div><span className="block text-slate-600">Allocation</span><span className="text-slate-300">{activeDeployment.nodes} × {activeDeployment.gpusPerNode} cards</span></div></div><p className="font-mono text-xs text-slate-500 break-all">{activeDeployment.endpoint || 'Gateway endpoint not available yet'}</p><div className="flex flex-wrap gap-1">{(activeDeployment.pods || []).map((pod) => <Badge key={pod.name} tone={pod.ready ? 'success' : 'warning'} size="xs">{pod.name} · {pod.status}{pod.reason ? ` · ${pod.reason}` : ''}</Badge>)}</div>{activeDeployment.error && <p className="text-xs text-red-300">{activeDeployment.error}</p>}</div>}</> : <p className="text-xs text-slate-600">No deployments yet.</p>}</div>
+                    {deploymentError && <div role="alert" className="mb-4 rounded-lg border border-red-500/25 bg-red-500/5 px-4 py-3 text-xs text-red-300">{deploymentError}</div>}
+
+                    <div className="border-t border-slate-800 pt-4"><div className="flex items-center gap-2 mb-3 text-sm font-semibold text-slate-300"><History className="w-4 h-4" /> Deployment status</div><LocalDeploymentRunStatus run={localDeploymentRun} />{deployments.length ? <><div className="flex gap-2 overflow-x-auto pb-2 mb-3">{deployments.map((deployment) => <button key={deployment.id} onClick={() => setActiveDeploymentId(deployment.id)} className={cn('shrink-0 rounded-lg border px-3 py-2 text-left transition-colors', deployment.id === activeDeploymentId ? 'border-emerald-500/40 bg-emerald-500/10' : 'border-slate-800 bg-slate-900/30 hover:border-slate-700')}><div className="flex items-center gap-2"><span className="font-mono text-xs text-slate-200">{deployment.name}</span><StatusChip status={deployment.status === 'ready' ? 'ready' : deployment.status === 'failed' ? 'failed' : 'pending'} label={deployment.status} size="xs" /></div><p className="text-[10px] text-slate-500 mt-1">{deployment.candidateName}</p></button>)}</div>{activeDeployment && <div className="rounded-xl border border-emerald-500/20 bg-emerald-500/5 p-4 space-y-3"><div className="flex flex-wrap items-center gap-2"><StatusChip status={activeDeployment.status === 'ready' ? 'ready' : activeDeployment.status === 'failed' ? 'failed' : 'pending'} label={activeDeployment.status} size="sm" /><span className="font-mono text-sm text-slate-200">{activeDeployment.name}</span><span className="text-xs text-slate-500">{activeDeployment.candidateName}</span><span className="ml-auto text-[10px] text-slate-600">{new Date(activeDeployment.createdAt).toLocaleString()}</span></div><div className="grid grid-cols-2 md:grid-cols-4 gap-2 text-xs"><div><span className="block text-slate-600">Cluster</span><span className="text-slate-300">{activeDeployment.cluster}</span></div><div><span className="block text-slate-600">Machine</span><span className="text-slate-300">{MOCK_MACHINE_TYPES.find((machine) => machine.id === activeDeployment.machineType)?.label || activeDeployment.machineType}</span></div><div><span className="block text-slate-600">Accelerator</span><span className="text-slate-300">{activeDeployment.accelerator}</span></div><div><span className="block text-slate-600">Allocation</span><span className="text-slate-300">{activeDeployment.nodes} × {activeDeployment.gpusPerNode} cards</span></div></div><p className="font-mono text-xs text-slate-500 break-all">{activeDeployment.endpoint || 'Gateway endpoint not available yet'}</p><div className="flex flex-wrap gap-1">{(activeDeployment.pods || []).map((pod) => <Badge key={pod.name} tone={pod.ready ? 'success' : 'warning'} size="xs">{pod.name} · {pod.status}{pod.reason ? ` · ${pod.reason}` : ''}</Badge>)}</div>{activeDeployment.error && <p className="text-xs text-red-300">{activeDeployment.error}</p>}</div>}</> : <p className="text-xs text-slate-600">No deployments yet.</p>}</div>
                 </>
             );
 

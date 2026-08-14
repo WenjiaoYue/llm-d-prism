@@ -26,11 +26,73 @@ import { checkOptimalBenchSupport, searchOptimalBenchCandidates } from './candid
 import { renderConfiguration, resolveConfigurations, saveConfiguration } from './configurationBackend';
 import { loadGuideCatalog, planGuideDeployment } from './guidePlanningBackend';
 import {
-    deployRemote, getRemoteDeploymentStatus, getRemoteDeploymentLogs, teardownRemoteDeployment,
+    deployRemote, getLocalDeploymentRun, getRemoteDeploymentStatus, getRemoteDeploymentLogs, searchLocalDeploymentRuns, startLocalDeployment, teardownRemoteDeployment,
 } from './remoteDeployBackend';
 import { STAGES, WorkflowContext } from './workflowStore';
 
 const STORAGE_KEY = 'prism_deploy_workflow_v5';
+const DEPLOYMENT_ENVIRONMENT_DEFAULTS_VERSION = 2;
+
+function canonicalJson(value) {
+    if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+    if (value && typeof value === 'object') {
+        return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key])}`).join(',')}}`;
+    }
+    return JSON.stringify(value);
+}
+
+function sha256Hex(value) {
+    const bytes = Array.from(new TextEncoder().encode(value));
+    const bitLength = bytes.length * 8;
+    bytes.push(0x80);
+    while (bytes.length % 64 !== 56) bytes.push(0);
+    for (let shift = 56; shift >= 0; shift -= 8) bytes.push(Math.floor(bitLength / 2 ** shift) & 0xff);
+
+    const constants = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    const hash = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+    const words = new Array(64);
+
+    for (let offset = 0; offset < bytes.length; offset += 64) {
+        for (let index = 0; index < 16; index += 1) {
+            const byteOffset = offset + index * 4;
+            words[index] = (bytes[byteOffset] << 24) | (bytes[byteOffset + 1] << 16) | (bytes[byteOffset + 2] << 8) | bytes[byteOffset + 3];
+        }
+        for (let index = 16; index < 64; index += 1) {
+            const s0 = ((words[index - 15] >>> 7) | (words[index - 15] << 25)) ^ ((words[index - 15] >>> 18) | (words[index - 15] << 14)) ^ (words[index - 15] >>> 3);
+            const s1 = ((words[index - 2] >>> 17) | (words[index - 2] << 15)) ^ ((words[index - 2] >>> 19) | (words[index - 2] << 13)) ^ (words[index - 2] >>> 10);
+            words[index] = (words[index - 16] + s0 + words[index - 7] + s1) | 0;
+        }
+
+        let [a, b, c, d, e, f, g, h] = hash;
+        for (let index = 0; index < 64; index += 1) {
+            const s1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+            const choice = (e & f) ^ (~e & g);
+            const temp1 = (h + s1 + choice + constants[index] + words[index]) | 0;
+            const s0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+            const majority = (a & b) ^ (a & c) ^ (b & c);
+            const temp2 = (s0 + majority) | 0;
+            [h, g, f, e, d, c, b, a] = [g, f, e, (d + temp1) | 0, c, b, a, (temp1 + temp2) | 0];
+        }
+        hash[0] = (hash[0] + a) | 0;
+        hash[1] = (hash[1] + b) | 0;
+        hash[2] = (hash[2] + c) | 0;
+        hash[3] = (hash[3] + d) | 0;
+        hash[4] = (hash[4] + e) | 0;
+        hash[5] = (hash[5] + f) | 0;
+        hash[6] = (hash[6] + g) | 0;
+        hash[7] = (hash[7] + h) | 0;
+    }
+    return hash.map((word) => (word >>> 0).toString(16).padStart(8, '0')).join('');
+}
 
 const DEFAULT_WORKLOAD = {
     model: MOCK_MODELS[1],
@@ -40,6 +102,26 @@ const DEFAULT_WORKLOAD = {
     concurrency: 64,
     ttftMs: 500,
     tpotMs: 25,
+};
+
+const createDeploymentConfiguration = () => ({
+    id: `deployment-configuration-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    guide: 'optimized-baseline',
+    model: 'Qwen/Qwen3-0.6B',
+    replicas: 1,
+    tensorParallelSize: 1,
+});
+
+const DEFAULT_REMOTE_TARGET = {
+    host: '', port: 22, username: '', authMethod: 'agent', keyPath: '', hostFingerprint: '', cards: ['0'],
+    nodeSelection: 'current-server',
+};
+
+const DEFAULT_DEPLOYMENT_ENVIRONMENT = {
+    repository: '/root/wenxin/llm-d', branch: 'tpc-llmdbench',
+    httpProxy: 'http://proxy.ims.intel.com:911', httpsProxy: 'http://proxy.ims.intel.com:911',
+    noProxy: 'intel.com,.intel.com,localhost,127.0.0.1', mountPath: '', mountModelName: '',
+    imageMode: 'use-upstream-image', upstreamImage: 'ghcr.io/llm-d/llm-d-xpu:v0.8.0', buildSourceUrl: '', targetImageName: '',
 };
 
 const isValidWorkload = (value) => Boolean(value.model?.trim() && value.accelerator
@@ -202,8 +284,12 @@ export function WorkflowProvider({ children }) {
             ? persisted.deployConfig.accelerator
             : 'Intel Data Center GPU Max 1550',
     });
-    const [remoteTarget, setRemoteTarget] = useState(persisted.remoteTarget || {
-        host: '', port: 22, username: '', authMethod: 'agent', keyPath: '', hostFingerprint: '', cards: ['0'],
+    const [deploymentConfigurations, setDeploymentConfigurations] = useState(() => (
+        persisted.deploymentConfigurations?.length ? persisted.deploymentConfigurations : [createDeploymentConfiguration()]
+    ));
+    const [remoteTarget, setRemoteTarget] = useState({ ...DEFAULT_REMOTE_TARGET, ...(persisted.remoteTarget || {}) });
+    const [deploymentEnvironment, setDeploymentEnvironment] = useState({
+        ...DEFAULT_DEPLOYMENT_ENVIRONMENT, ...(persisted.deploymentEnvironment || {}),
     });
     const [deployments, setDeployments] = useState(persisted.deployments || []);
     const [activeDeploymentId, setActiveDeploymentId] = useState(persisted.activeDeploymentId || '');
@@ -212,25 +298,83 @@ export function WorkflowProvider({ children }) {
     const [selectedBenchmarkIds, setSelectedBenchmarkIds] = useState(persisted.selectedBenchmarkIds || []);
     const [tco, setTco] = useState(persisted.tco || null);
     const [rec, setRec] = useState(persisted.rec || null);
-    const [deployProgress, setDeployProgress] = useState(null);
+    const [deploymentError, setDeploymentError] = useState('');
+    const [localDeploymentRun, setLocalDeploymentRun] = useState(persisted.localDeploymentRun || null);
+
+    useEffect(() => {
+        let cancelled = false;
+        fetch('/api/config').then((response) => response.ok ? response.json() : Promise.reject(new Error('Configuration unavailable'))).then((config) => {
+            if (cancelled) return;
+            const defaults = config.deploymentDefaults || {};
+            setDeploymentEnvironment((current) => Object.fromEntries(Object.entries({ ...current, ...defaults })
+                .map(([field, value]) => [
+                    field,
+                    persisted.deploymentEnvironmentDefaultsVersion === DEPLOYMENT_ENVIRONMENT_DEFAULTS_VERSION
+                        || !value ? current[field] : value,
+                ])));
+        }).catch(() => {
+            // Keep built-in defaults when the general configuration service is unavailable.
+        });
+        return () => { cancelled = true; };
+    }, []);
 
     useEffect(() => {
         try {
             localStorage.setItem(STORAGE_KEY, JSON.stringify({
                 workload, status, candidateSourceIds, candidateSearchConfig, manualCandidate, sourceConfigurations, candidates, selectedCandidateIds,
                 guideSelection, planningResult,
-                deployConfig, remoteTarget, deployments, activeDeploymentId, benchmarkRuns, simulationRuns,
+                deployConfig, deploymentConfigurations, remoteTarget, deploymentEnvironment,
+                deploymentEnvironmentDefaultsVersion: DEPLOYMENT_ENVIRONMENT_DEFAULTS_VERSION,
+                deployments, activeDeploymentId, localDeploymentRun, benchmarkRuns, simulationRuns,
                 selectedBenchmarkIds, tco, rec,
             }));
         } catch {
             // Ignore quota and serialization errors.
         }
     }, [workload, status, candidateSourceIds, candidateSearchConfig, manualCandidate, sourceConfigurations, candidates, selectedCandidateIds,
-        guideSelection, planningResult,
-        deployConfig, deployments, activeDeploymentId, benchmarkRuns, simulationRuns,
-        selectedBenchmarkIds, tco, rec, remoteTarget]);
+        guideSelection, planningResult, deploymentConfigurations,
+        deployConfig, deployments, activeDeploymentId, localDeploymentRun, benchmarkRuns, simulationRuns,
+        selectedBenchmarkIds, tco, rec, remoteTarget, deploymentEnvironment]);
 
     const setStep = useCallback((id, s) => setStatus((prev) => ({ ...prev, [id]: s })), []);
+
+    useEffect(() => {
+        if (!localDeploymentRun) return undefined;
+        let cancelled = false;
+        const refresh = async () => {
+            try {
+                const run = await getLocalDeploymentRun(localDeploymentRun.id);
+                if (!cancelled) setLocalDeploymentRun(run);
+            } catch (error) {
+                if (!cancelled) setDeploymentError(error instanceof Error ? error.message : 'Unable to load deployment status');
+            }
+        };
+        refresh();
+        const timer = window.setInterval(refresh, 5 * 60 * 1000);
+        return () => {
+            cancelled = true;
+            window.clearInterval(timer);
+        };
+    }, [localDeploymentRun?.id]);
+
+    useEffect(() => {
+        let cancelled = false;
+        searchLocalDeploymentRuns('').then((runs) => {
+            if (!cancelled && runs[0]) setLocalDeploymentRun(runs[0]);
+        }).catch(() => {
+            // Keep the persisted run when the local Deploy API is unavailable.
+        });
+        return () => { cancelled = true; };
+    }, []);
+    const addDeploymentConfiguration = useCallback(() => {
+        setDeploymentConfigurations((previous) => [...previous, createDeploymentConfiguration()]);
+    }, []);
+    const updateDeploymentConfiguration = useCallback((id, updates) => {
+        setDeploymentConfigurations((previous) => previous.map((configuration) => configuration.id === id ? { ...configuration, ...updates } : configuration));
+    }, []);
+    const removeDeploymentConfiguration = useCallback((id) => {
+        setDeploymentConfigurations((previous) => previous.length > 1 ? previous.filter((configuration) => configuration.id !== id) : previous);
+    }, []);
     const setWorkload = useCallback((nextWorkload) => {
         setWorkloadState(nextWorkload);
         setStatus((previous) => ({
@@ -492,84 +636,76 @@ export function WorkflowProvider({ children }) {
         }
     }, [sourceConfigurations, setStep]);
 
-    const handleDeploy = useCallback(async (remotePassword = '') => {
+    const handleDeploy = useCallback(async () => {
+        setDeploymentError('');
         setStep('deployment', 'running');
-        setDeployProgress({ phase: 'Starting…', pct: 0 });
-        const selected = candidates?.filter((candidate) => selectedCandidateIds.includes(candidate.id)) || [];
-        const plans = selected.length ? selected : [null];
-        const results = [];
         try {
-            for (let index = 0; index < plans.length; index += 1) {
-                const candidate = plans[index];
-                const serviceName = plans.length > 1 ? `${deployConfig.name}-${candidate.source}` : deployConfig.name;
-                const plan = {
-                    ...deployConfig,
-                    name: serviceName,
-                    namespace: plans.length > 1 ? `${deployConfig.namespace}-${candidate.source}`.slice(0, 63) : deployConfig.namespace,
-                    candidateId: candidate?.id,
-                    candidateName: candidate?.name,
-                    source: candidate?.source || 'manual',
-                    model: workload.model,
-                    prefillTp: candidate?.prefillTp || 0,
-                    prefillReplicas: candidate?.prefillReplicas || 0,
-                    decodeTp: candidate?.decodeTp || 1,
-                    decodeReplicas: candidate?.decodeReplicas || Number(deployConfig.replicas) || 1,
-                };
-                let result;
-                setDeployProgress({
-                    phase: `${candidate?.name || serviceName} · Connecting and starting remote deployment`,
-                    pct: Math.round((index / plans.length) * 100),
-                    serviceIndex: index + 1,
-                    serviceCount: plans.length,
-                });
-                result = await deployRemote(plan, remoteTarget, remotePassword);
-                setDeployments((previous) => [result, ...previous.filter((item) => item.id !== result.id)]);
-                setActiveDeploymentId(result.id);
-                let consecutivePollErrors = 0;
-                for (let attempt = 0; attempt < 120; attempt += 1) {
-                    await wait(5000);
-                    let live;
-                    try {
-                        live = await getRemoteDeploymentStatus(result.namespace, remoteTarget, remotePassword);
-                        consecutivePollErrors = 0;
-                    } catch (error) {
-                        consecutivePollErrors += 1;
-                        if (consecutivePollErrors >= 3) throw error;
-                        setDeployProgress({
-                            phase: `${candidate?.name || serviceName} · status check ${consecutivePollErrors}/3 failed, retrying`,
-                            pct: Math.min(95, 10 + Math.round((attempt / 120) * 85)),
-                            serviceIndex: index + 1,
-                            serviceCount: plans.length,
-                        });
-                        continue;
-                    }
-                    result = { ...result, ...live, status: live.status, lastCheckedAt: new Date().toISOString() };
-                    setDeployments((previous) => previous.map((item) => item.id === result.id ? result : item));
-                    setDeployProgress({
-                        phase: `${candidate?.name || serviceName} · ${live.podsReady}/${live.podsTotal} pods ready${live.status === 'ready_no_endpoint' ? ' · waiting for endpoint' : ''}`,
-                        pct: Math.min(95, 10 + Math.round((attempt / 120) * 85)),
-                        serviceIndex: index + 1,
-                        serviceCount: plans.length,
-                    });
-                    if (live.status === 'ready') break;
-                    if (live.status === 'failed' || (live.status === 'not_found' && attempt >= 6)) {
-                        throw new Error(live.error || `Remote deployment ${live.status}`);
-                    }
-                    if (attempt === 119) throw new Error('Timed out waiting for pods and gateway endpoint after 10 minutes');
-                }
-                results.push(result);
+            const plans = deploymentConfigurations.map((configuration) => ({
+                ...configuration,
+                replicas: Number(configuration.replicas),
+                tensorParallelSize: Number(configuration.tensorParallelSize),
+            }));
+            if (!plans.length) {
+                throw new Error('Select at least one provided configuration before deployment');
             }
-            setDeployments((previous) => [...results.filter((result) => !previous.some((item) => item.id === result.id)), ...previous]);
-            setActiveDeploymentId(results[0].id);
-            setDeployProgress({ phase: 'Deployment started', pct: 100 });
+            if (plans.some((configuration) => configuration.sourceMode === 'existing-file' || (configuration.sourceMode === 'upload-file' && !configuration.sourceFileName))) {
+                throw new Error('Select a provided configuration or upload a local configuration file before deployment');
+            }
+            if (plans.some((configuration) => !configuration.guide.trim() || !configuration.model.trim() || !Number.isInteger(configuration.replicas) || configuration.replicas < 1 || !Number.isInteger(configuration.tensorParallelSize) || configuration.tensorParallelSize < 1)) {
+                throw new Error('Every configuration requires a guide, model, replicas, and TP greater than zero');
+            }
+            if (!deploymentEnvironment.repository || !deploymentEnvironment.branch || !deploymentEnvironment.httpProxy || !deploymentEnvironment.httpsProxy || !deploymentEnvironment.noProxy) {
+                throw new Error('Deployment source and model runtime environment are required');
+            }
+            if (Boolean(deploymentEnvironment.mountPath) !== Boolean(deploymentEnvironment.mountModelName)) {
+                throw new Error('Model cache host path and mounted model name must be provided together');
+            }
+            const image = deploymentEnvironment.imageMode === 'build-from-source'
+                ? deploymentEnvironment.targetImageName
+                : deploymentEnvironment.upstreamImage;
+            if (!image) throw new Error('Upstream image is required');
+            if (deploymentEnvironment.imageMode === 'build-from-source' && !deploymentEnvironment.buildSourceUrl) {
+                throw new Error('Build image from source requires a source URL and target image name');
+            }
+            const configurations = plans.map((configuration) => {
+                const content = {
+                    model: { name: configuration.model },
+                    decode: {
+                        replicaCount: configuration.replicas,
+                        tensorParallelSize: configuration.tensorParallelSize,
+                    },
+                    runtime: {
+                        image,
+                        imageMode: deploymentEnvironment.imageMode,
+                        mountPath: deploymentEnvironment.mountPath,
+                        mountModelName: deploymentEnvironment.mountModelName,
+                        ...(deploymentEnvironment.imageMode === 'build-from-source'
+                            ? { buildSourceUrl: deploymentEnvironment.buildSourceUrl }
+                            : {}),
+                    },
+                };
+                const canonical = canonicalJson(content);
+                return {
+                    schema_version: 'deployable-configuration.v1',
+                    type: configuration.guide,
+                    provider_ref: configuration.guide,
+                    format: 'helm',
+                    content,
+                    checksum: `sha256:${sha256Hex(canonical)}`,
+                };
+            });
+            const run = await startLocalDeployment(configurations, {
+                deployment_source: deploymentEnvironment,
+                cluster_node: remoteTarget.nodeSelection,
+            });
+            setLocalDeploymentRun(run);
             setStep('deployment', 'done');
-            return results;
+            return run;
         } catch (error) {
             setStep('deployment', 'idle');
-            setDeployProgress(null);
-            throw error;
+            setDeploymentError(error instanceof Error ? error.message : 'Unable to start deployment');
         }
-    }, [candidates, selectedCandidateIds, deployConfig, remoteTarget, workload.model, setStep]);
+    }, [deploymentConfigurations, deployConfig, deploymentEnvironment, remoteTarget, setStep]);
 
     const refreshRemoteDeployment = useCallback(async (deployment, password = '') => {
         const live = await getRemoteDeploymentStatus(deployment.namespace, remoteTarget, password);
@@ -640,8 +776,9 @@ export function WorkflowProvider({ children }) {
         candidateSupport, candidateSupportError, checkingCandidateSupport, handleCheckCandidateSupport,
         sourceConfigurations, updateSourceConfiguration, configurationPhase,
         candidates, selectedCandidateIds, setSelectedCandidateIds,
-        deployConfig, setDeployConfig, remoteTarget, setRemoteTarget,
-        deployments, activeDeploymentId, setActiveDeploymentId, deployProgress,
+        deployConfig, setDeployConfig, deploymentConfigurations, setDeploymentConfigurations, addDeploymentConfiguration, updateDeploymentConfiguration, removeDeploymentConfiguration,
+        remoteTarget, setRemoteTarget, deploymentEnvironment, setDeploymentEnvironment,
+        deployments, activeDeploymentId, setActiveDeploymentId, deploymentError, localDeploymentRun,
         benchmarkRuns, simulationRuns, selectedBenchmarkIds, setSelectedBenchmarkIds, tco, rec,
         handleLoadConfigurations, handleGenerateConfigurations, handleDeploy, handleBenchmark, handleSimulation, handleAnalyze,
         refreshRemoteDeployment, loadRemoteDeploymentLogs, teardownRemote,

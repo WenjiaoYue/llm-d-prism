@@ -5,6 +5,10 @@
 *.dylib
 bin/
 
+# Python bytecode
+__pycache__/
+*.py[cod]
+
 # Test
 *.test
 *.out
@@ -36,6 +40,7 @@ Thumbs.db
 # Environment
 .env
 .envrc
+.venv/
 .secrets.env
 .deploy_config
 vendor/
@@ -46,6 +51,12 @@ data/traces/
 zipline-upload.zip
 llm-d-prism.code-workspace
 private/
+var/
+.llm_d_bench/run_store/
+docs/
+tests/fixtures/
+scripts/
+tests/
 
 # Python
 __pycache__

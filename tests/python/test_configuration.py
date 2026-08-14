@@ -115,6 +115,7 @@ def test_render_and_save_preserve_deployment_type(monkeypatch, tmp_path):
     )
 
     assert rendered.deployable_configuration.type == "pd"
+    assert rendered.deployable_configuration.provider_ref == "pd-disaggregation"
     assert rendered.deployable_configuration.content["prefill"]["tensorParallelSize"] == 4
     assert rendered.deployable_configuration.content["network"]["inference_pool"]["target_port_number"] == 8080
     assert rendered.deployable_configuration.content["network"]["http_route"]["path_prefix"] == "/v1"
@@ -122,4 +123,5 @@ def test_render_and_save_preserve_deployment_type(monkeypatch, tmp_path):
     assert saved.configuration_file.file_name == "pd-example.yaml"
     stored = yaml.safe_load((tmp_path / "pd-example.yaml").read_text())
     assert stored["deployable_configuration"]["type"] == "pd"
+    assert stored["deployable_configuration"]["provider_ref"] == "pd-disaggregation"
     assert len(saved.configuration_file.sha256) == 64

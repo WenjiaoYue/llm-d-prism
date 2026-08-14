@@ -43,10 +43,12 @@ async function requireSimulationOperator(req: Request, res: Response, next: Next
     }
 }
 
-simulationProxyRouter.use(['/api/simulation', '/api/cluster'], requireSimulationOperator, async (req, res) => {
-    const upstreamBase = process.env.SIMULATION_API_URL
-        || process.env.OPTIMALBENCH_URL
-        || 'http://127.0.0.1:8081';
+simulationProxyRouter.use(['/api/simulation', '/api/cluster', '/api/v1/deployments'], requireSimulationOperator, async (req, res) => {
+    const upstreamBase = req.originalUrl.startsWith('/api/v1/deployments')
+        ? process.env.LLM_D_DEPLOY_API_URL || 'http://127.0.0.1:8082'
+        : process.env.SIMULATION_API_URL
+            || process.env.OPTIMALBENCH_URL
+            || 'http://127.0.0.1:8081';
     const upstreamUrl = new URL(req.originalUrl, upstreamBase);
     const configuredTimeout = Number(process.env.SIMULATION_PROXY_TIMEOUT_MS || 3_600_000);
     const timeout = Number.isFinite(configuredTimeout) && configuredTimeout > 0 ? configuredTimeout : 3_600_000;

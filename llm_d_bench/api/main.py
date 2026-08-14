@@ -14,6 +14,7 @@ from fastapi import FastAPI
 
 from llm_d_bench.cluster.router import router as cluster_router
 from llm_d_bench.configuration import router as configuration_router
+from llm_d_bench.deploy.router import router as deploy_router
 from llm_d_bench.monitoring.cluster_stack import router as cluster_monitoring_stack_router
 from llm_d_bench.simulation import router as simulation_router
 
@@ -28,6 +29,7 @@ app = FastAPI(
 app.include_router(simulation_router)
 app.include_router(cluster_router)
 app.include_router(configuration_router)
+app.include_router(deploy_router)
 app.include_router(cluster_monitoring_stack_router)
 
 
