@@ -1,0 +1,277 @@
+"""Tests for cluster monitoring stack discovery and API contracts."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from llm_d_bench.api.main import app
+from llm_d_bench.monitoring.cluster_stack.discovery import discover_cluster_stack
+from llm_d_bench.monitoring.cluster_stack.models import ClusterStackInstallRequest
+from llm_d_bench.monitoring.cluster_stack.service import validate_namespace
+from llm_d_bench.monitoring.kubernetes import CommandResult
+
+
+def _result(argv: list[str], stdout: str = "", stderr: str = "", returncode: int = 0) -> CommandResult:
+    return CommandResult(tuple(argv), returncode, stdout, stderr)
+
+
+class FakeRunner:
+    def __init__(self, *, installed: bool, include_pods: bool = False) -> None:
+        self.installed = installed
+        self.include_pods = include_pods
+
+    def executable(self, name: str) -> str | None:
+        return f"/usr/bin/{name}"
+
+    async def run(self, argv: list[str], timeout: float = 10) -> CommandResult:
+        del timeout
+        command = " ".join(argv)
+        if command == "kubectl config current-context":
+            return _result(argv, "kind-test\n")
+        if command == "kubectl cluster-info":
+            return _result(argv, "Kubernetes control plane is running")
+        if command.startswith("kubectl get clusterversion"):
+            return _result(argv, stderr="not found", returncode=1)
+        if command.startswith("helm status"):
+            if not self.installed:
+                return _result(argv, stderr="Error: release: not found", returncode=1)
+            return _result(
+                argv,
+                json.dumps(
+                    {
+                        "version": 2,
+                        "info": {"status": "deployed"},
+                        "chart": "kube-prometheus-stack-72.0.0",
+                    }
+                ),
+            )
+        if command.startswith("helm list"):
+            return _result(argv, json.dumps([{"chart": "kube-prometheus-stack-72.0.0"}]))
+        if "app.kubernetes.io/instance=llmd" in command:
+            items = []
+            if self.installed:
+                if self.include_pods:
+                    items = [self._pod("llmd-grafana-85c664997b-s6gxk", 3, 3)]
+                else:
+                    items = [
+                        self._deployment("llmd-kube-prometheus-stack-prometheus"),
+                        self._deployment("llmd-grafana"),
+                    ]
+            return _result(argv, json.dumps({"items": items}))
+        if "app.kubernetes.io/name in (prometheus,alertmanager)" in command:
+            items = []
+            if self.installed:
+                if self.include_pods:
+                    items = [
+                        self._pod("prometheus-llmd-kube-prometheus-stack-prometheus-0", 2, 2, "prometheus"),
+                        self._pod("alertmanager-llmd-kube-prometheus-stack-alertmanager-0", 2, 2, "alertmanager"),
+                    ]
+                else:
+                    items = [
+                        self._statefulset("prometheus-llmd-kube-prometheus-stack-prometheus", "prometheus"),
+                        self._statefulset("alertmanager-llmd-kube-prometheus-stack-alertmanager", "alertmanager"),
+                    ]
+            return _result(argv, json.dumps({"items": items}))
+        if "app.kubernetes.io/name=prometheus-operator" in command:
+            items = [self._deployment("shared-prometheus-operator")] if self.installed else []
+            return _result(argv, json.dumps({"items": items}))
+        if "grafana_dashboard=1" in command:
+            items = [{"kind": "ConfigMap", "metadata": {"name": "llm-d-dashboard"}}] if self.installed else []
+            return _result(argv, json.dumps({"items": items}))
+        if command.startswith("kubectl get crd"):
+            return _result(argv, "customresourcedefinition") if self.installed else _result(argv, returncode=1)
+        raise AssertionError(f"Unexpected command: {command}")
+
+    @staticmethod
+    def _deployment(name: str) -> dict:
+        return {
+            "kind": "Deployment",
+            "metadata": {"name": name},
+            "spec": {"replicas": 1},
+            "status": {"replicas": 1, "readyReplicas": 1},
+        }
+
+    @staticmethod
+    def _statefulset(name: str, label: str) -> dict:
+        return {
+            "kind": "StatefulSet",
+            "metadata": {"name": name, "labels": {"app.kubernetes.io/name": label}},
+            "spec": {"replicas": 1},
+            "status": {"replicas": 1, "readyReplicas": 1},
+        }
+
+    @staticmethod
+    def _pod(name: str, ready: int, total: int, label: str | None = None) -> dict:
+        metadata: dict = {"name": name}
+        if label:
+            metadata["labels"] = {"app.kubernetes.io/name": label}
+        return {
+            "kind": "Pod",
+            "metadata": metadata,
+            "spec": {"containers": [{"name": f"container-{i}"} for i in range(total)]},
+            "status": {
+                "containerStatuses": [
+                    {"name": f"container-{i}", "ready": i < ready} for i in range(total)
+                ]
+            },
+        }
+
+
+@pytest.mark.asyncio
+async def test_discovery_reports_absent_stack():
+    status = await discover_cluster_stack("llm-d-monitoring", FakeRunner(installed=False))
+
+    assert status.status == "absent"
+    assert status.cluster.context == "kind-test"
+    assert status.release.name == "llmd"
+
+
+@pytest.mark.asyncio
+async def test_discovery_reports_ready_with_external_operator():
+    status = await discover_cluster_stack("llm-d-monitoring", FakeRunner(installed=True))
+
+    assert status.status == "ready"
+    components = {component.name: component for component in status.components}
+    assert components["prometheus"].status == "ready"
+    assert components["grafana"].status == "ready"
+    assert components["prometheus_operator"].status == "external"
+    assert components["alertmanager"].status == "ready"
+    assert components["monitoring_crds"].ready == 3
+
+
+@pytest.mark.asyncio
+async def test_discovery_reports_pod_container_counts():
+    status = await discover_cluster_stack(
+        "llm-d-monitoring", FakeRunner(installed=True, include_pods=True)
+    )
+    components = {component.name: component for component in status.components}
+    assert components["prometheus"].status == "ready"
+    assert (components["prometheus"].ready, components["prometheus"].desired) == (2, 2)
+    assert (components["alertmanager"].ready, components["alertmanager"].desired) == (2, 2)
+    assert (components["grafana"].ready, components["grafana"].desired) == (3, 3)
+
+
+@pytest.mark.asyncio
+async def test_discovery_reports_expected_dashboard_counts():
+    runner = FakeRunner(installed=True)
+
+    ready_status = await discover_cluster_stack(
+        "llm-d-monitoring", runner, expected_dashboards=["llm-d-dashboard"]
+    )
+    ready_components = {component.name: component for component in ready_status.components}
+    assert ready_components["llm_d_dashboards"].status == "ready"
+    assert ready_components["llm_d_dashboards"].ready == 1
+    assert ready_components["llm_d_dashboards"].desired == 1
+    assert ready_status.status == "ready"
+
+    missing_status = await discover_cluster_stack(
+        "llm-d-monitoring",
+        runner,
+        expected_dashboards=["llm-d-vllm-overview", "llm-d-sglang-overview"],
+    )
+    missing_components = {component.name: component for component in missing_status.components}
+    assert missing_components["llm_d_dashboards"].status == "missing"
+    assert missing_components["llm_d_dashboards"].ready == 0
+    assert missing_components["llm_d_dashboards"].desired == 2
+    assert missing_status.status == "degraded"
+
+
+def test_install_request_forbids_unknown_fields_and_validates_namespace():
+    with pytest.raises(ValueError):
+        ClusterStackInstallRequest.model_validate({"namespace": "Invalid_Name"})
+    with pytest.raises(ValueError):
+        ClusterStackInstallRequest.model_validate({"unexpected": True})
+    assert validate_namespace("llm-d-monitoring") == "llm-d-monitoring"
+
+
+def test_shared_api_registers_scoped_monitoring_routes():
+    client = TestClient(app)
+    paths = client.get("/api/simulation/openapi.json").json()["paths"]
+
+    assert "/api/monitoring/cluster-stack/status" in paths
+    assert "/api/monitoring/cluster-stack/installations" in paths
+    assert "/api/monitoring/cluster-stack/operations/{operation_id}" in paths
+
+
+def test_operation_path_cannot_escape_store(tmp_path: Path):
+    from llm_d_bench.monitoring.cluster_stack.models import ClusterStackOperationResponse
+    from llm_d_bench.monitoring.cluster_stack.operations import (
+        ClusterStackOperationManager,
+        OperationStore,
+    )
+
+    store = OperationStore(tmp_path)
+    assert store.load("../../etc/passwd") is None
+
+    manager = ClusterStackOperationManager(store)
+    operation = ClusterStackOperationResponse(
+        operation_id="a" * 32,
+        status="running",
+        phase="installing_chart",
+        namespace="llm-d-monitoring",
+    )
+    manager._append(operation, "\x1b[32mGrafana admin password: admin\x1b[0m")
+    assert operation.logs[0].message == "Grafana admin password: [REDACTED]"
+
+    store.save(operation)
+    recovered_manager = ClusterStackOperationManager(store)
+    recovered = recovered_manager.get(operation.operation_id)
+    assert recovered is not None
+    assert recovered.status == "failed"
+    assert recovered.error is not None
+    assert recovered.error.code == "SERVICE_RESTARTED"
+
+
+@pytest.mark.asyncio
+async def test_install_operation_requires_ready_verification(tmp_path: Path):
+    import asyncio
+    from datetime import UTC, datetime
+
+    from llm_d_bench.monitoring.cluster_stack.models import (
+        ClusterStackStatusResponse,
+        ClusterSummary,
+        HelmReleaseSummary,
+    )
+    from llm_d_bench.monitoring.cluster_stack.operations import ClusterStackOperationManager, OperationStore
+
+    script = tmp_path / "install.sh"
+    script.write_text(
+        "#!/bin/sh\necho 'Installing Prometheus stack'\necho 'Grafana admin password: admin'\n",
+        encoding="utf-8",
+    )
+    script.chmod(script.stat().st_mode | 0o100)
+    manager = ClusterStackOperationManager(OperationStore(tmp_path / "operations"))
+
+    async def verify(namespace: str) -> ClusterStackStatusResponse:
+        return ClusterStackStatusResponse(
+            cluster=ClusterSummary(context="kind-test", reachable=True, platform="kubernetes"),
+            namespace=namespace,
+            release=HelmReleaseSummary(status="deployed"),
+            status="ready",
+            message="ready",
+            observed_at=datetime.now(UTC),
+        )
+
+    created = await manager.create(
+        ClusterStackInstallRequest(),
+        context="kind-test",
+        script=script,
+        verifier=verify,
+        idempotency_key="request-1",
+    )
+    for _ in range(50):
+        completed = manager.get(created.operation_id)
+        if completed and completed.status in {"succeeded", "failed"}:
+            break
+        await asyncio.sleep(0.01)
+
+    assert completed is not None
+    assert completed.status == "succeeded"
+    assert completed.phase == "completed"
+    assert all("admin" not in entry.message.rsplit(":", 1)[-1].strip() for entry in completed.logs)
+    assert os.path.isfile(tmp_path / "operations" / f"{created.operation_id}.json")

@@ -12,6 +12,7 @@ dependencies = [
     "fastapi>=0.115",
     "pydantic>=2.8",
     "pyarrow>=14",
+    "PyYAML>=6",
     "uvicorn>=0.30",
 ]
 

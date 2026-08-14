@@ -1,0 +1,95 @@
+// Copyright 2026 Google LLC
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://www.apache.org/licenses/LICENSE-2.0
+
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { getClusterStackStatus } from './clusterMonitoringStackBackend';
+
+const RETRY_DELAYS = [5000, 10000, 20000, 30000];
+
+export function useClusterMonitoringStackStatus(namespace) {
+    const [data, setData] = useState(null);
+    const [error, setError] = useState(null);
+    const [loading, setLoading] = useState(true);
+    const [stale, setStale] = useState(false);
+    const [lastUpdated, setLastUpdated] = useState(null);
+    const controllerRef = useRef(null);
+    const failureCountRef = useRef(0);
+    const hasDataRef = useRef(false);
+
+    const refresh = useCallback(async () => {
+        controllerRef.current?.abort();
+        const controller = new AbortController();
+        controllerRef.current = controller;
+        if (!hasDataRef.current) setLoading(true);
+
+        try {
+            const snapshot = await getClusterStackStatus(namespace, { signal: controller.signal });
+            if (controller.signal.aborted) return null;
+            failureCountRef.current = 0;
+            hasDataRef.current = true;
+            setData(snapshot);
+            setError(null);
+            setStale(Boolean(snapshot?.stale));
+            setLastUpdated(new Date());
+            return snapshot;
+        } catch (requestError) {
+            if (requestError.name === 'AbortError') return null;
+            failureCountRef.current += 1;
+            setError(requestError);
+            setStale(true);
+            return null;
+        } finally {
+            if (!controller.signal.aborted) setLoading(false);
+        }
+    }, [namespace]);
+
+    useEffect(() => {
+        setData(null);
+        setError(null);
+        setStale(false);
+        setLoading(true);
+        failureCountRef.current = 0;
+        hasDataRef.current = false;
+    }, [namespace]);
+
+    useEffect(() => {
+        let cancelled = false;
+        let timer = null;
+
+        const schedule = () => {
+            if (cancelled || document.hidden) return;
+            const failures = failureCountRef.current;
+            const delay = failures
+                ? RETRY_DELAYS[Math.min(failures - 1, RETRY_DELAYS.length - 1)]
+                : RETRY_DELAYS[0];
+            timer = window.setTimeout(run, delay);
+        };
+
+        const run = async () => {
+            await refresh();
+            schedule();
+        };
+
+        const onVisibilityChange = () => {
+            window.clearTimeout(timer);
+            if (!document.hidden) run();
+            else controllerRef.current?.abort();
+        };
+
+        if (!document.hidden) run();
+        document.addEventListener('visibilitychange', onVisibilityChange);
+        return () => {
+            cancelled = true;
+            window.clearTimeout(timer);
+            controllerRef.current?.abort();
+            document.removeEventListener('visibilitychange', onVisibilityChange);
+        };
+    }, [refresh]);
+
+    return { data, error, loading, stale, lastUpdated, refresh };
+}
