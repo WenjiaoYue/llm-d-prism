@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { 
     Home, 
     BarChart2, 
@@ -54,18 +54,6 @@ const MENU_GROUPS = [
             { id: 'schema-browser', label: 'Schema explorer', icon: FileCode, view: 'schema-explorer', disabled: false },
             { id: 'cluster-monitoring-stack', label: 'Observability', icon: Webcam, view: 'cluster-monitoring-stack' },
             { id: 'value-analysis', label: 'Value analysis', icon: TrendingUp, view: 'value-analysis', disabled: true }
-        ]
-    },
-    {
-        title: "Optimization",
-        items: [
-            { id: 'optimization-workspace', label: 'Deploy workflow', icon: LayoutGrid, view: 'optimization-workspace' },
-            { id: 'opt-define', label: 'Define workload', icon: Target, view: 'opt-define' },
-            { id: 'opt-search', label: 'Plan deployment', icon: Search, view: 'opt-search' },
-            { id: 'opt-deploy', label: 'Deployment', icon: Rocket, view: 'opt-deploy' },
-            { id: 'opt-benchmark', label: 'Benchmark · independent', icon: FlaskConical, view: 'opt-benchmark' },
-            { id: 'opt-simulation', label: 'Simulation · independent', icon: Repeat, view: 'opt-simulation' },
-            { id: 'opt-performance', label: 'Performance & TCO', icon: DollarSign, view: 'opt-performance' }
         ]
     },
     {
@@ -141,6 +129,7 @@ const ITEM_THEMES = {
 };
 
 export default function LeftNavigation({ currentView, onNavigate, isMobileOpen }) {
+    const sidebarRef = useRef(null);
     const [isExpanded, setIsExpanded] = useState(() => {
         const saved = localStorage.getItem('prism_sidebar_expanded');
         return saved !== null ? saved === 'true' : false;
@@ -148,6 +137,19 @@ export default function LeftNavigation({ currentView, onNavigate, isMobileOpen }
 
     useEffect(() => {
         localStorage.setItem('prism_sidebar_expanded', isExpanded);
+    }, [isExpanded]);
+
+    useEffect(() => {
+        if (!isExpanded) return undefined;
+
+        const collapseOnOutsideClick = (event) => {
+            if (sidebarRef.current && !sidebarRef.current.contains(event.target)) {
+                setIsExpanded(false);
+            }
+        };
+
+        document.addEventListener('pointerdown', collapseOnOutsideClick);
+        return () => document.removeEventListener('pointerdown', collapseOnOutsideClick);
     }, [isExpanded]);
 
     const handleItemClick = (view, disabled) => {
@@ -162,7 +164,7 @@ export default function LeftNavigation({ currentView, onNavigate, isMobileOpen }
     })).filter(group => group.items.length > 0);
 
     return (
-        <aside className={cn(
+        <aside ref={sidebarRef} className={cn(
             'fixed top-20 left-4 h-[calc(100vh-6rem)]',
             isMobileOpen ? 'flex' : 'hidden md:flex',
             'flex-col border border-slate-900/65 bg-slate-950/50 backdrop-blur-xl rounded-3xl transition-all duration-300 z-50 shadow-[0_20px_50px_rgba(0,0,0,0.5)]',
