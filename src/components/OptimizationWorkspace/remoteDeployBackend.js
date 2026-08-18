@@ -8,14 +8,14 @@ async function post(path, body) {
         body: JSON.stringify(body),
     });
     const payload = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(payload.error || `Request failed (${response.status})`);
+    if (!response.ok) throw new Error(payload.detail || payload.error || `Request failed (${response.status})`);
     return payload;
 }
 
 export async function getRemoteDeploymentDefaults() {
     const response = await fetch('/api/remote-deploy/defaults');
     const payload = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(payload.error || `Request failed (${response.status})`);
+    if (!response.ok) throw new Error(payload.detail || payload.error || `Request failed (${response.status})`);
     return payload;
 }
 
@@ -52,14 +52,17 @@ export async function restartLocalDeploymentCase(runId, caseId) {
     return post(`/api/v1/deployments/runs/${encodeURIComponent(runId)}/cases/${encodeURIComponent(caseId)}/restart`, {});
 }
 
-export async function cleanLocalDeploymentCase(runId, caseId) {
-    return post(`/api/v1/deployments/runs/${encodeURIComponent(runId)}/cases/${encodeURIComponent(caseId)}/clean`, {});
+export async function cleanLocalDeploymentCase(runId, caseId, preserveRenderedOverlay = false) {
+    return post(`/api/v1/deployments/runs/${encodeURIComponent(runId)}/cases/${encodeURIComponent(caseId)}/clean`, {
+        preserve_rendered_overlay: preserveRenderedOverlay,
+    });
 }
 
 export async function searchLocalDeploymentRuns(query) {
     const response = await fetch(`/api/v1/deployments/runs?query=${encodeURIComponent(query)}`);
     const payload = await response.json().catch(() => []);
     if (!response.ok) throw new Error(payload.detail || `Request failed (${response.status})`);
+    if (!Array.isArray(payload)) throw new Error('Deployment run list response is invalid');
     return payload;
 }
 

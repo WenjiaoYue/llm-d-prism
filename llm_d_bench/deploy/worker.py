@@ -103,8 +103,13 @@ class DeploymentRunWorker:
         if status == DeploymentStatus.READY:
             case.status = DeploymentCaseStatus.READY
             case.failure = None
+        elif status == DeploymentStatus.DEPLOYING:
+            case.status = DeploymentCaseStatus.DEPLOYING
+            case.failure = None
         elif status == DeploymentStatus.CLEANED:
             case.status = DeploymentCaseStatus.CLEANED
+        elif status == DeploymentStatus.CLEANED_UP:
+            case.status = DeploymentCaseStatus.CLEANED_UP
         elif case.status not in {
             DeploymentCaseStatus.STOPPED,
             DeploymentCaseStatus.CANCELLED,
@@ -121,12 +126,16 @@ class DeploymentRunWorker:
         self._store.save_run(run)
         return case, stopped
 
-    async def clean_case(self, run_id: str, case_id: str):
+    async def clean_case(self, run_id: str, case_id: str, *, preserve_rendered_overlay: bool = False):
         run, case, execution = self._case_execution(run_id, case_id)
-        cleaned = await self._service.clean(execution)
+        if case.status in {DeploymentCaseStatus.CLEANED, DeploymentCaseStatus.CLEANED_UP}:
+            raise ValueError("deployment case is already cleaned")
+        cleaned = await self._service.clean(execution, preserve_rendered_overlay=preserve_rendered_overlay)
         self._store.save_execution(cleaned)
         if cleaned.status == DeploymentStatus.CLEANED:
             case.status = DeploymentCaseStatus.CLEANED
+        elif cleaned.status == DeploymentStatus.CLEANED_UP:
+            case.status = DeploymentCaseStatus.CLEANED_UP
         self._aggregate(run)
         return case, cleaned
 
@@ -201,6 +210,8 @@ class DeploymentRunWorker:
             case.execution_id = execution.execution_id
             if execution.status == DeploymentStatus.READY:
                 case.status = DeploymentCaseStatus.READY
+            elif execution.status == DeploymentStatus.DEPLOYING:
+                case.status = DeploymentCaseStatus.DEPLOYING
             else:
                 case.status = DeploymentCaseStatus.FAILED
                 case.failure = ProblemDetails(
@@ -245,6 +256,11 @@ class DeploymentRunWorker:
         cases = self._latest_cases(run)
         if all(case.status in {DeploymentCaseStatus.CLEANED, DeploymentCaseStatus.CLEANED_UP} for case in cases):
             run.status = DeploymentRunStatus.CLEANED
+        elif any(case.status in {DeploymentCaseStatus.QUEUED, DeploymentCaseStatus.RENDERING, DeploymentCaseStatus.DEPLOYING} for case in cases):
+            run.status = DeploymentRunStatus.RUNNING
+            run.finished_at = None
+            self._store.save_run(run)
+            return
         elif all(case.status == DeploymentCaseStatus.READY for case in cases):
             run.status = DeploymentRunStatus.SUCCEEDED
         elif any(case.status == DeploymentCaseStatus.READY for case in cases):

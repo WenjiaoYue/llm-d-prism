@@ -6,6 +6,7 @@ import asyncio
 import json
 
 from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel
 
 from llm_d_bench.deploy.contracts import DeploymentRunCreateRequest
 from llm_d_bench.deploy.plan_service import DeploymentPlanService
@@ -21,6 +22,10 @@ router = APIRouter(prefix="/api/v1/deployments", tags=["deployments"])
 _store = JsonDeploymentRunStore()
 _worker: DeploymentRunWorker | None = None
 _refresh_task: asyncio.Task[None] | None = None
+
+
+class CleanCaseRequest(BaseModel):
+    preserve_rendered_overlay: bool = False
 
 
 def _deployment_worker(run=None) -> DeploymentRunWorker:
@@ -88,8 +93,7 @@ async def create_run(request: DeploymentRunCreateRequest):
     return run
 
 
-@router.get("/runs")
-async def list_runs(query: str = ""):
+def _list_runs(query: str = ""):
     needle = query.lower().strip()
     runs = list(reversed(_store.list_runs()))
     if not needle:
@@ -99,9 +103,21 @@ async def list_runs(query: str = ""):
         if needle in run.id.lower() or any(
             needle in case.provider_ref.lower()
             or needle in str(case.create_request.deployment_policy.value.get("deployment_name", "")).lower()
+            or needle in str(_store.get_execution(case.execution_id).namespace if case.execution_id and _store.get_execution(case.execution_id) else "").lower()
             for case in run.cases
         )
     ]
+
+
+@router.get("")
+async def list_deployments(query: str = ""):
+    """List deployment runs for clients that use the collection root."""
+    return _list_runs(query)
+
+
+@router.get("/runs")
+async def list_runs(query: str = ""):
+    return _list_runs(query)
 
 
 @router.get("/runs/{run_id}")
@@ -149,9 +165,11 @@ async def restart_case(run_id: str, case_id: str):
 
 
 @router.post("/runs/{run_id}/cases/{case_id}/clean")
-async def clean_case(run_id: str, case_id: str):
+async def clean_case(run_id: str, case_id: str, request: CleanCaseRequest):
     try:
-        case, execution = await _worker_for_run(run_id).clean_case(run_id, case_id)
+        case, execution = await _worker_for_run(run_id).clean_case(
+            run_id, case_id, preserve_rendered_overlay=request.preserve_rendered_overlay
+        )
     except ValueError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
     return _case_response(case, execution)

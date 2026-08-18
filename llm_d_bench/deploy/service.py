@@ -29,6 +29,16 @@ from llm_d_bench.deploy.providers.guide_catalog import GuideCatalog
 NamespaceFactory = Callable[[DeploymentCreateRequest], str]
 
 
+def _readiness_is_transient(reasons: list[str]) -> bool:
+    """Return true only for bounded command waits that can be retried safely."""
+    timeout_markers = (
+        "kubectl command timed out",
+        "helm command timed out",
+        "endpoint smoke test timed out",
+    )
+    return any(any(marker in reason.lower() for marker in timeout_markers) for reason in reasons)
+
+
 class DeploymentService(Protocol):
     """Public deploy command and observation boundary."""
 
@@ -117,10 +127,11 @@ class GuideAdapterDeploymentService:
             readiness = await adapter.readiness(provider_execution)
             if not readiness.accepted:
                 diagnostics = await adapter.diagnostics(provider_execution)
-                cleanup = await adapter.cleanup(provider_execution, provider_artifact)
+                still_deploying = _readiness_is_transient(readiness.reasons)
+                cleanup = None if still_deploying else await adapter.cleanup(provider_execution, provider_artifact)
                 execution = DeploymentExecution(
                     request_id=request.request_id,
-                    status=DeploymentStatus.FAILED,
+                    status=DeploymentStatus.DEPLOYING if still_deploying else DeploymentStatus.FAILED,
                     artifact=artifact,
                     namespace=namespace,
                     configuration_artifacts=request.configuration_artifacts,
@@ -248,7 +259,7 @@ class GuideAdapterDeploymentService:
             )
         )
 
-    async def clean(self, execution: DeploymentExecution) -> DeploymentExecution:
+    async def clean(self, execution: DeploymentExecution, *, preserve_rendered_overlay: bool = False) -> DeploymentExecution:
         provider_state = self._provider_executions.get(execution.execution_id)
         if provider_state is None:
             adapter, artifact, provider_execution = self._restored_provider_state(execution)
@@ -256,6 +267,13 @@ class GuideAdapterDeploymentService:
             adapter, artifact, provider_execution = provider_state
         diagnostics = await adapter.diagnostics(provider_execution)
         cleanup = await adapter.cleanup(provider_execution, artifact, force=True)
+        overlay_removed = False
+        if cleanup.get("cleaned_up", False) and not preserve_rendered_overlay:
+            remove_overlay = getattr(adapter, "remove_rendered_overlay", None)
+            if callable(remove_overlay):
+                overlay_removed = bool(remove_overlay(artifact))
+        cleanup["rendered_overlay_preserved"] = preserve_rendered_overlay
+        cleanup["rendered_overlay_removed"] = overlay_removed
         status = (
             DeploymentStatus.CLEANED
             if cleanup.get("cleaned_up", False)
@@ -320,7 +338,9 @@ class GuideAdapterDeploymentService:
                 status = DeploymentStatus.READY
         elif self._namespace_was_deleted(readiness.reasons):
             status = DeploymentStatus.CLEANED
-        elif execution.status != DeploymentStatus.CLEANED_UP:
+        elif _readiness_is_transient(readiness.reasons):
+            status = DeploymentStatus.DEPLOYING
+        elif execution.status not in {DeploymentStatus.CLEANED, DeploymentStatus.CLEANED_UP}:
             status = DeploymentStatus.FAILED
         return self._store(
             execution.model_copy(
