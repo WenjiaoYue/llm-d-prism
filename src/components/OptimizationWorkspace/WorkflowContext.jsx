@@ -26,7 +26,7 @@ import { checkOptimalBenchSupport, searchOptimalBenchCandidates } from './candid
 import { renderConfiguration, resolveConfigurations, saveConfiguration } from './configurationBackend';
 import { loadGuideCatalog, planGuideDeployment } from './guidePlanningBackend';
 import {
-    deployRemote, getLocalDeploymentRun, getRemoteDeploymentStatus, getRemoteDeploymentLogs, searchLocalDeploymentRuns, startLocalDeployment, teardownRemoteDeployment,
+    deployRemote, getLocalDeploymentRun, getLocalEvaluationRun, getRemoteDeploymentStatus, getRemoteDeploymentLogs, searchLocalDeploymentRuns, startLocalDeployment, startLocalEvaluation, teardownRemoteDeployment,
 } from './remoteDeployBackend';
 import { STAGES, WorkflowContext } from './workflowStore';
 
@@ -312,6 +312,7 @@ export function WorkflowProvider({ children }) {
     const [rec, setRec] = useState(persisted.rec || null);
     const [deploymentError, setDeploymentError] = useState('');
     const [localDeploymentRun, setLocalDeploymentRun] = useState(persisted.localDeploymentRun || null);
+    const setStep = useCallback((id, s) => setStatus((prev) => ({ ...prev, [id]: s })), []);
 
     useEffect(() => {
         let cancelled = false;
@@ -331,6 +332,40 @@ export function WorkflowProvider({ children }) {
     }, []);
 
     useEffect(() => {
+        const activeRuns = benchmarkRuns.filter((run) => ['queued', 'running'].includes(run.status));
+        if (!activeRuns.length) return undefined;
+        let cancelled = false;
+        const refresh = async () => {
+            const updates = await Promise.all(activeRuns.map(async (run) => {
+                try {
+                    const evaluation = await getLocalEvaluationRun(run.id);
+                    const metrics = evaluation.metrics || {};
+                    return {
+                        ...run,
+                        status: evaluation.status,
+                        output: evaluation.output,
+                        measured: {
+                            ttftMs: metrics.ttft_ms,
+                            tpotMs: metrics.tpot_ms,
+                            throughputTps: metrics.throughput_tps,
+                            errorRate: evaluation.status === 'failed' ? 100 : 0,
+                        },
+                    };
+                } catch {
+                    return run;
+                }
+            }));
+            if (!cancelled) {
+                setBenchmarkRuns((current) => current.map((run) => updates.find((update) => update.id === run.id) || run));
+                if (updates.some((run) => run.status === 'succeeded')) setStep('benchmark', 'done');
+            }
+        };
+        refresh();
+        const timer = window.setInterval(refresh, 5_000);
+        return () => { cancelled = true; window.clearInterval(timer); };
+    }, [benchmarkRuns, setStep]);
+
+    useEffect(() => {
         try {
             localStorage.setItem(STORAGE_KEY, JSON.stringify({
                 workload, status, candidateSourceIds, candidateSearchConfig, manualCandidate, sourceConfigurations, candidates, selectedCandidateIds,
@@ -347,8 +382,6 @@ export function WorkflowProvider({ children }) {
         guideSelection, planningResult, deploymentConfigurations,
         deployConfig, deployments, activeDeploymentId, localDeploymentRun, benchmarkRuns, simulationRuns,
         selectedBenchmarkIds, tco, rec, remoteTarget, deploymentEnvironment]);
-
-    const setStep = useCallback((id, s) => setStatus((prev) => ({ ...prev, [id]: s })), []);
 
     useEffect(() => {
         if (!localDeploymentRun) return undefined;
@@ -726,6 +759,7 @@ export function WorkflowProvider({ children }) {
             const run = await startLocalDeployment(configurations, {
                 deployment_source: deploymentEnvironment,
                 cluster_node: remoteTarget.nodeSelection,
+                cluster_session_id: sessionStorage.getItem('prism_cluster_session_id') || undefined,
             });
             setLocalDeploymentRun(run);
             setStep('deployment', 'done');
@@ -757,6 +791,31 @@ export function WorkflowProvider({ children }) {
     }, [remoteTarget]);
 
     const handleBenchmark = useCallback(async () => {
+        const readyCase = localDeploymentRun?.cases?.find((item) => item.status === 'ready' && item.execution_id);
+        if (readyCase) {
+            setStep('benchmark', 'running');
+            try {
+                const evaluation = await startLocalEvaluation(readyCase.execution_id);
+                const result = {
+                    id: evaluation.id,
+                    name: `llm-d-benchmark ${evaluation.workload}`,
+                    deploymentId: readyCase.execution_id,
+                    deploymentName: evaluation.deployment_execution_id,
+                    createdAt: evaluation.created_at,
+                    measured: {},
+                    totalGpus: 0,
+                    status: evaluation.status,
+                    output: null,
+                };
+                setBenchmarkRuns((previous) => [result, ...previous]);
+                setSelectedBenchmarkIds([result.id]);
+                return;
+            } catch (error) {
+                setStep('benchmark', 'idle');
+                setDeploymentError(error instanceof Error ? error.message : 'Unable to run benchmark');
+                return;
+            }
+        }
         const deployment = deployments.find((item) => item.id === activeDeploymentId);
         if (!deployment) return;
         setStep('benchmark', 'running');
@@ -774,7 +833,7 @@ export function WorkflowProvider({ children }) {
         setBenchmarkRuns((previous) => [...results, ...previous]);
         setSelectedBenchmarkIds(results.map((result) => result.id));
         setStep('benchmark', 'done');
-    }, [deployments, activeDeploymentId, candidates, setStep]);
+    }, [localDeploymentRun, deployments, activeDeploymentId, candidates, setStep]);
 
     const handleSimulation = useCallback(async () => {
         const deployment = deployments.find((item) => item.id === activeDeploymentId);

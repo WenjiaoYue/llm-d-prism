@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import threading
 from collections.abc import Callable
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Protocol
+from uuid import uuid4
 
 from llm_d_bench.common.hashing import stable_hash
 from llm_d_bench.deploy.contracts import (
@@ -27,6 +31,86 @@ from llm_d_bench.deploy.providers.guide_catalog import GuideCatalog
 
 
 NamespaceFactory = Callable[[DeploymentCreateRequest], str]
+
+
+class ExecutionLogArchive:
+    """Append-only deployment diagnostics retained independently of Kubernetes."""
+
+    def __init__(self, base_dir: str | Path | None = None) -> None:
+        base = Path(base_dir) if base_dir is not None else Path.home() / ".llm-d-bench" / "deploy"
+        self._logs_dir = base / "logs"
+        self._logs_dir.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+
+    def append_snapshot(self, execution_id: str, phase: str, snapshot: dict[str, Any]) -> None:
+        entries = {
+            "workload": snapshot.get("modelserver_logs"),
+            "events": snapshot.get("events"),
+        }
+        timestamp = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            archive = self._archive_path(execution_id)
+            archive.parent.mkdir(parents=True, exist_ok=True)
+            existing = self._recorded_messages(archive)
+            with archive.open("a", encoding="utf-8") as handle:
+                for source, message in entries.items():
+                    if not message:
+                        continue
+                    rendered_message = str(message)
+                    if (source, rendered_message) in existing:
+                        continue
+                    record = {
+                        "timestamp": timestamp,
+                        "phase": phase,
+                        "source": source,
+                        "message": rendered_message,
+                    }
+                    handle.write(json.dumps(record, ensure_ascii=True, separators=(",", ":")) + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+
+    def read_entries(self, execution_id: str) -> list[DeploymentLogEntry]:
+        archive = self._archive_path(execution_id)
+        if not archive.is_file():
+            return []
+        entries: list[DeploymentLogEntry] = []
+        for line in archive.read_text(encoding="utf-8").splitlines():
+            try:
+                record = json.loads(line)
+                entries.append(
+                    DeploymentLogEntry(
+                        timestamp=datetime.fromisoformat(record["timestamp"]),
+                        source=str(record["source"]),
+                        message=str(record["message"]),
+                    )
+                )
+            except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+                continue
+        return entries
+
+    def has_entries(self, execution_id: str) -> bool:
+        archive = self._archive_path(execution_id)
+        return archive.is_file() and archive.stat().st_size > 0
+
+    @staticmethod
+    def evidence_ref(execution_id: str) -> str:
+        return f"deployment-log://{execution_id}/archive"
+
+    def _archive_path(self, execution_id: str) -> Path:
+        return self._logs_dir / execution_id / "entries.jsonl"
+
+    @staticmethod
+    def _recorded_messages(archive: Path) -> set[tuple[str, str]]:
+        if not archive.is_file():
+            return set()
+        records = set()
+        for line in archive.read_text(encoding="utf-8").splitlines():
+            try:
+                record = json.loads(line)
+                records.add((str(record["source"]), str(record["message"])))
+            except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+                continue
+        return records
 
 
 def _readiness_is_transient(reasons: list[str]) -> bool:
@@ -52,6 +136,8 @@ class DeploymentService(Protocol):
 
     async def get(self, execution_id: str) -> DeploymentExecution: ...
 
+    def restore_execution(self, execution: DeploymentExecution) -> None: ...
+
     async def get_logs(self, request: DeploymentLogRequest) -> DeploymentLogPage: ...
 
     async def refresh_diagnostics(self, execution: DeploymentExecution) -> DeploymentExecution: ...
@@ -72,19 +158,27 @@ class DeploymentCreationCancelled(asyncio.CancelledError):
 class GuideAdapterDeploymentService:
     """Compatibility service that delegates deployment lifecycle to GuideAdapter."""
 
-    def __init__(self, catalog: GuideCatalog, namespace_factory: NamespaceFactory) -> None:
+    def __init__(
+        self,
+        catalog: GuideCatalog,
+        namespace_factory: NamespaceFactory,
+        log_archive: ExecutionLogArchive | None = None,
+    ) -> None:
         self._catalog = catalog
         self._namespace_factory = namespace_factory
+        self._log_archive = log_archive or ExecutionLogArchive()
         self._executions: dict[str, DeploymentExecution] = {}
         self._provider_executions: dict[str, tuple[GuideAdapter, GuideDeploymentArtifact, dict[str, Any]]] = {}
 
     async def create(self, request: DeploymentCreateRequest) -> DeploymentExecution:
+        execution_id = str(uuid4())
         artifact_input = self._single_provider_artifact(request.configuration_artifacts)
         adapter = self._catalog.get_adapter(artifact_input.provider_ref)
         artifact = self._deployment_artifact(request, artifact_input)
         if adapter is None:
             return self._store(
                 DeploymentExecution(
+                    execution_id=execution_id,
                     request_id=request.request_id,
                     status=DeploymentStatus.FAILED,
                     artifact=artifact,
@@ -104,6 +198,7 @@ class GuideAdapterDeploymentService:
         if not validation.accepted:
             return self._store(
                 DeploymentExecution(
+                    execution_id=execution_id,
                     request_id=request.request_id,
                     status=DeploymentStatus.FAILED,
                     artifact=artifact,
@@ -124,12 +219,16 @@ class GuideAdapterDeploymentService:
             artifact = self._deployment_artifact(request, artifact_input, provider_artifact)
             namespace = self._namespace_factory(request)
             provider_execution = await adapter.deploy(provider_artifact, {"namespace": namespace})
+            deployment_snapshot = await adapter.diagnostics(provider_execution)
+            self._log_archive.append_snapshot(execution_id, "deployed", deployment_snapshot)
             readiness = await adapter.readiness(provider_execution)
             if not readiness.accepted:
                 diagnostics = await adapter.diagnostics(provider_execution)
+                self._log_archive.append_snapshot(execution_id, "readiness_failed", diagnostics)
                 still_deploying = _readiness_is_transient(readiness.reasons)
                 cleanup = None if still_deploying else await adapter.cleanup(provider_execution, provider_artifact)
                 execution = DeploymentExecution(
+                    execution_id=execution_id,
                     request_id=request.request_id,
                     status=DeploymentStatus.DEPLOYING if still_deploying else DeploymentStatus.FAILED,
                     artifact=artifact,
@@ -147,10 +246,13 @@ class GuideAdapterDeploymentService:
                     ),
                 )
             else:
+                diagnostics = await adapter.diagnostics(provider_execution)
+                self._log_archive.append_snapshot(execution_id, "ready", diagnostics)
                 endpoint_url = str(provider_execution.get("endpoint_url") or "")
                 if not endpoint_url:
                     raise RuntimeError("provider readiness completed without an endpoint")
                 execution = DeploymentExecution(
+                    execution_id=execution_id,
                     request_id=request.request_id,
                     status=DeploymentStatus.READY,
                     artifact=artifact,
@@ -169,11 +271,13 @@ class GuideAdapterDeploymentService:
             if provider_artifact is not None and provider_execution is not None:
                 try:
                     diagnostics = await adapter.diagnostics(provider_execution)
+                    self._log_archive.append_snapshot(execution_id, "create_failed", diagnostics)
                     cleanup = await adapter.cleanup(provider_execution, provider_artifact)
                 except Exception as cleanup_error:
                     cleanup = {"cleaned_up": False, "error": str(cleanup_error)}
             failed = self._store(
                 DeploymentExecution(
+                    execution_id=execution_id,
                     request_id=request.request_id,
                     status=DeploymentStatus.FAILED,
                     artifact=artifact,
@@ -206,6 +310,7 @@ class GuideAdapterDeploymentService:
         diagnostics: dict[str, Any] | None = None
         try:
             diagnostics = await adapter.diagnostics(provider_execution)
+            self._archive_snapshot(execution.execution_id, "killed", diagnostics)
             cleanup = await adapter.cleanup(provider_execution, provider_artifact)
         except Exception as error:
             return self._store(
@@ -245,6 +350,7 @@ class GuideAdapterDeploymentService:
         else:
             adapter, artifact, provider_execution = provider_state
         diagnostics = await adapter.diagnostics(provider_execution)
+        self._archive_snapshot(execution.execution_id, "stopped", diagnostics)
         stopped = await adapter.stop(provider_execution, artifact)
         return self._store(
             execution.model_copy(
@@ -266,6 +372,7 @@ class GuideAdapterDeploymentService:
         else:
             adapter, artifact, provider_execution = provider_state
         diagnostics = await adapter.diagnostics(provider_execution)
+        self._archive_snapshot(execution.execution_id, "cleanup", diagnostics)
         cleanup = await adapter.cleanup(provider_execution, artifact, force=True)
         overlay_removed = False
         if cleanup.get("cleaned_up", False) and not preserve_rendered_overlay:
@@ -299,6 +406,10 @@ class GuideAdapterDeploymentService:
         except KeyError as error:
             raise KeyError(f"unknown deployment execution: {execution_id}") from error
 
+    def restore_execution(self, execution: DeploymentExecution) -> None:
+        """Restore durable execution state needed for post-restart log reads."""
+        self._executions[execution.execution_id] = execution
+
     def _restored_provider_state(
         self, execution: DeploymentExecution
     ) -> tuple[GuideAdapter, GuideDeploymentArtifact, dict[str, Any]]:
@@ -328,6 +439,7 @@ class GuideAdapterDeploymentService:
         else:
             adapter, _artifact, provider_execution = provider_state
         diagnostics = await adapter.diagnostics(provider_execution)
+        self._archive_snapshot(execution.execution_id, "refreshed", diagnostics)
         readiness = await adapter.readiness(provider_execution)
         endpoint = execution.endpoint
         status = execution.status
@@ -358,17 +470,36 @@ class GuideAdapterDeploymentService:
 
     async def get_logs(self, request: DeploymentLogRequest) -> DeploymentLogPage:
         execution = await self.get(request.execution_id)
+        archived_entries = self._log_archive.read_entries(execution.execution_id)
+        if archived_entries:
+            return self._log_page(execution, request, archived_entries)
         diagnostics = execution.diagnostics.value if execution.diagnostics else {}
         snapshot = diagnostics.get("snapshot") if isinstance(diagnostics, dict) else None
         snapshot = snapshot if isinstance(snapshot, dict) else {}
+        if not snapshot:
+            provider_state = self._provider_executions.get(execution.execution_id)
+            if provider_state is None:
+                adapter, _artifact, provider_execution = self._restored_provider_state(execution)
+            else:
+                adapter, _artifact, provider_execution = provider_state
+            snapshot = await adapter.diagnostics(provider_execution)
+            self._archive_snapshot(execution.execution_id, "queried", snapshot)
+            execution = self._store(
+                execution.model_copy(
+                    update={
+                        "diagnostics": VersionedPayload(
+                            schema_version="deploy-diagnostics.v1",
+                            value={"snapshot": snapshot},
+                        ),
+                        "updated_at": datetime.now(timezone.utc),
+                    }
+                )
+            )
         source_map = {
             "workload": snapshot.get("modelserver_logs"),
             "events": snapshot.get("events"),
         }
         sources = request.sources or list(source_map)
-        unsupported = [source for source in sources if source not in source_map]
-        if unsupported:
-            raise ValueError(f"unsupported deployment log sources: {', '.join(unsupported)}")
         entries = [
             DeploymentLogEntry(
                 timestamp=datetime.now(timezone.utc),
@@ -378,11 +509,27 @@ class GuideAdapterDeploymentService:
             for source in sources
             if source_map[source]
         ]
+        return self._log_page(execution, request, entries)
+
+    def _log_page(
+        self,
+        execution: DeploymentExecution,
+        request: DeploymentLogRequest,
+        entries: list[DeploymentLogEntry],
+    ) -> DeploymentLogPage:
+        sources = request.sources or ["workload", "events"]
+        unsupported = [source for source in sources if source not in {"workload", "events"}]
+        if unsupported:
+            raise ValueError(f"unsupported deployment log sources: {', '.join(unsupported)}")
+        entries = [entry for entry in entries if entry.source in sources]
         offset = self._log_offset(request.cursor)
         page_entries = entries[offset : offset + request.limit]
         next_offset = offset + len(page_entries)
         next_cursor = str(next_offset) if next_offset < len(entries) else None
         evidence_refs = [ref for ref in execution.evidence_refs if ref.startswith("deployment-log://")]
+        archive_ref = self._log_archive.evidence_ref(execution.execution_id)
+        if self._log_archive.has_entries(execution.execution_id) and archive_ref not in evidence_refs:
+            evidence_refs.append(archive_ref)
         return DeploymentLogPage(
             execution_id=execution.execution_id,
             complete=not request.follow,
@@ -390,6 +537,10 @@ class GuideAdapterDeploymentService:
             entries=page_entries,
             next_cursor=next_cursor,
         )
+
+    def _archive_snapshot(self, execution_id: str, phase: str, snapshot: dict[str, Any] | None) -> None:
+        if snapshot:
+            self._log_archive.append_snapshot(execution_id, phase, snapshot)
 
     @staticmethod
     def _namespace_was_deleted(reasons: list[str]) -> bool:

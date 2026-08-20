@@ -74,6 +74,16 @@ class JsonDeploymentRunStore:
         path = self._execution_path(execution_id)
         return DeploymentExecution.model_validate(self._read(path)) if path.exists() else None
 
+    def delete_run(self, run_id: str) -> None:
+        with self._lock:
+            run = self.get_run(run_id)
+            if run is None:
+                raise DeploymentRunStoreError(f"deployment run not found: {run_id}")
+            self._run_path(run_id).unlink(missing_ok=True)
+            for case in run.cases:
+                if case.execution_id:
+                    self._execution_path(case.execution_id).unlink(missing_ok=True)
+
     def _run_path(self, run_id: str) -> Path:
         return self._runs_dir / f"{run_id}.json"
 

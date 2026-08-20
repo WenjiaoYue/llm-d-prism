@@ -318,7 +318,7 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
         patch = patch[:model_argument.end()] + f"\n{'\n'.join(optional_arguments)}" + patch[model_argument.end():]
         if runtime["mount_host_path"]:
             patch = self._inject_model_cache_mount(patch, runtime["mount_host_path"])
-        patch = self._inject_model_environment(patch)
+        patch = self._inject_model_environment(patch, runtime.get("environment") or {})
         patch_path.write_text(patch, encoding="utf-8")
         image_path = rendered_overlay / "kustomization.yaml"
         image_config = image_path.read_text(encoding="utf-8")
@@ -369,15 +369,10 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
         _image_parts(image)
         build_source_url = runtime.get("buildSourceUrl")
         mount_path = runtime.get("mountPath", "")
-        mount_model_name = runtime.get("mountModelName", "")
-        if not isinstance(mount_path, str) or not isinstance(mount_model_name, str):
-            raise ValueError("runtime mount values must be strings")
-        if bool(mount_path) != bool(mount_model_name):
-            raise ValueError("runtime.mountPath and runtime.mountModelName must be provided together")
+        if not isinstance(mount_path, str):
+            raise ValueError("runtime.mountPath must be a string")
         if mount_path and (not mount_path.startswith("/") or "\n" in mount_path or "\r" in mount_path):
             raise ValueError("runtime.mountPath must be an absolute host path")
-        if mount_model_name and ("/" in mount_model_name or mount_model_name in {".", ".."}):
-            raise ValueError("runtime.mountModelName must be a single directory name")
         if image_mode == "build-from-source":
             if not isinstance(build_source_url, str) or not re.fullmatch(r"https?://[^\s]+(?:\.git)?", build_source_url):
                 raise ValueError("runtime.buildSourceUrl must be an HTTP(S) Git URL")
@@ -403,8 +398,9 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
                 "image_mode": image_mode,
                 "build_source_url": build_source_url or "",
                 "mount_host_path": mount_path,
-                "mounted_model_path": f"/model-cache/{mount_model_name}" if mount_model_name else "",
+                "mounted_model_path": "/model-cache" if mount_path else "",
                 "configuration_source_document": source_document,
+                "environment": runtime.get("environment") if isinstance(runtime.get("environment"), dict) else {},
             },
         )
 
@@ -473,12 +469,14 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
             raise ValueError("deployment namespace is outside the guide execution allowlist")
         return namespace
 
-    def _inject_model_environment(self, patch: str) -> str:
-        if not self._policy.proxy_environment:
+    def _inject_model_environment(self, patch: str, runtime_environment: dict[str, Any]) -> str:
+        values = {**(self._policy.proxy_environment or {}), **runtime_environment}
+        values = {name: value for name, value in values.items() if isinstance(value, str) and value}
+        if not values:
             return patch
         environment = "\n".join(
             f"            - name: {name}\n              value: {value!r}"
-            for name, value in sorted(self._policy.proxy_environment.items())
+            for name, value in sorted(values.items())
         )
         marker = "          env:\n"
         if marker not in patch:

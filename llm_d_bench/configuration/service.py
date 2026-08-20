@@ -17,11 +17,13 @@ from typing import Any
 
 import yaml
 
+from llm_d_bench.deploy.configuration_adapter import configuration_checksum
+from llm_d_bench.deploy.contracts import DeployableConfiguration
+
 from .capability import check_capability
 from .errors import ConfigurationPersistenceError
 from .models import (
     ConfigurationFile,
-    DeployableConfiguration,
     RenderRequest,
     RenderResponse,
     ResolveRequest,
@@ -122,18 +124,22 @@ def render_configuration(request: RenderRequest) -> RenderResponse:
         content["network"] = candidate.network
     content["model"] = {key: value for key, value in content["model"].items() if value is not None}
 
+    provenance = {
+        "candidate_source": candidate.candidate_source.model_dump(mode="json"),
+        "guide_ref": request.render.guide_ref,
+        "template_ref": request.render.template_ref,
+        "renderer_version": "1.0",
+    }
     return RenderResponse(
         deployable_configuration=DeployableConfiguration(
             type=candidate.type,
             format=request.render.format,
             content=content,
             provider_ref=request.render.guide_ref,
+            checksum=configuration_checksum(content),
+            provenance=provenance,
         ),
-        metadata={
-            "guide_ref": request.render.guide_ref,
-            "template_ref": request.render.template_ref,
-            "renderer_version": "1.0",
-        },
+        metadata=provenance,
     )
 
 

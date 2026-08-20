@@ -41,7 +41,7 @@ const isOAuthConfigured = (): boolean => {
 oauthRouter.use((req: Request, res: Response, next) => {
     if (req.path.startsWith('/api/auth/github')) {
         if (!isOAuthConfigured()) {
-            if (req.path === '/api/auth/github/me') {
+            if (req.path === '/me') {
                 res.json({
                     authenticated: false,
                     configured: false,

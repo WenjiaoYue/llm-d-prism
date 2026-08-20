@@ -26,7 +26,7 @@ LLM_D_ROOT = "/root/wenxin/llm-d"
 LLM_D_BENCH_KUBECTL_PATH = "/usr/local/bin/kubectl"
 LLM_D_BENCH_HELM_PATH = "/usr/local/bin/helm"
 LLM_D_BENCH_NAMESPACE_PREFIX = "llm-d-bench-"
-LLM_D_BENCH_READINESS_TIMEOUT_SECONDS = "300"
+LLM_D_BENCH_READINESS_TIMEOUT_SECONDS = "900"
 LLM_D_BENCH_KUBECTL_TIMEOUT_SECONDS = "120"
 # Preserve failed namespaces and their Pods for troubleshooting instead of
 # deleting them after diagnostics capture.

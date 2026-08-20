@@ -12,6 +12,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from llm_d_bench.deploy.contracts import DeployableConfiguration
+
 CandidateSourceName = Literal[
     "aic",
     "baseline_search",
@@ -89,13 +91,6 @@ class RenderOptions(BaseModel):
 class RenderRequest(BaseModel):
     candidate_config: CandidateConfig
     render: RenderOptions = Field(default_factory=RenderOptions)
-
-
-class DeployableConfiguration(BaseModel):
-    type: ConfigurationType
-    format: Literal["helm", "kustomize", "manifest"]
-    content: dict[str, Any]
-    provider_ref: str | None = Field(default=None, min_length=1)
 
 
 class RenderResponse(BaseModel):

@@ -16,14 +16,19 @@ import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { NextFunction, Request, Response, Router } from 'express';
 import { validateGitHubToken } from './oauth.ts';
+import { clusterSessionKubeconfig } from './clusterOverview.ts';
 
 export const simulationProxyRouter = Router();
 const authorizationCache = new Map<string, { permission: string; expiresAt: number }>();
 
+function problem(res: Response, status: number, title: string, detail: string, code: string) {
+    return res.status(status).type('application/problem+json').json({ type: 'about:blank', status, title, detail, code });
+}
+
 async function requireSimulationOperator(req: Request, res: Response, next: NextFunction) {
     if (process.env.SIMULATION_ALLOW_UNAUTHENTICATED === 'true') return next();
     const token = req.header('X-Prism-Github-Token');
-    if (!token) return res.status(401).json({ detail: 'Simulation operator authentication is required' });
+    if (!token) return problem(res, 401, 'Authentication required', 'Simulation operator authentication is required', 'authentication_required');
     try {
         const cached = authorizationCache.get(token);
         let permission = cached?.expiresAt && cached.expiresAt > Date.now() ? cached.permission : null;
@@ -35,28 +40,40 @@ async function requireSimulationOperator(req: Request, res: Response, next: Next
             }
         }
         if (!['user', 'admin'].includes(permission)) {
-            return res.status(403).json({ detail: 'Simulation operator permission is required' });
+            return problem(res, 403, 'Permission denied', 'Simulation operator permission is required', 'permission_denied');
         }
         return next();
     } catch {
-        return res.status(401).json({ detail: 'Invalid simulation operator credentials' });
+        return problem(res, 401, 'Authentication failed', 'Invalid simulation operator credentials', 'invalid_credentials');
     }
 }
 
-simulationProxyRouter.use(['/api/simulation', '/api/cluster', '/api/v1/deployments'], requireSimulationOperator, async (req, res) => {
-    const upstreamBase = req.originalUrl.startsWith('/api/v1/deployments')
+simulationProxyRouter.use([
+    '/api/simulation', '/api/cluster',
+    '/api/v1/configurations', '/api/v1/cluster', '/api/v1/simulation', '/api/v1/deployments', '/api/v1/evaluate',
+], requireSimulationOperator, async (req, res) => {
+    const canonicalPath = req.originalUrl
+        .replace(/^\/api\/v1\/cluster(?=\/|\?|$)/, '/api/cluster')
+        .replace(/^\/api\/v1\/simulation(?=\/|\?|$)/, '/api/simulation');
+    const upstreamBase = canonicalPath.startsWith('/api/v1/')
         ? process.env.LLM_D_DEPLOY_API_URL || 'http://127.0.0.1:8082'
         : process.env.SIMULATION_API_URL
             || process.env.OPTIMALBENCH_URL
             || 'http://127.0.0.1:8081';
-    const upstreamUrl = new URL(req.originalUrl, upstreamBase);
+    const upstreamUrl = new URL(canonicalPath, upstreamBase);
     const configuredTimeout = Number(process.env.SIMULATION_PROXY_TIMEOUT_MS || 3_600_000);
     const timeout = Number.isFinite(configuredTimeout) && configuredTimeout > 0 ? configuredTimeout : 3_600_000;
     const headers = new Headers({ accept: req.header('accept') || 'application/json' });
     let body: string | undefined;
     if (!['GET', 'HEAD'].includes(req.method)) {
         headers.set('content-type', 'application/json');
-        body = JSON.stringify(req.body ?? {});
+        const requestBody = req.body ?? {};
+        if (req.originalUrl === '/api/v1/deployments/runs' && requestBody?.provenance?.cluster_session_id) {
+            if (!clusterSessionKubeconfig(requestBody.provenance.cluster_session_id)) {
+                return problem(res, 409, 'Cluster session unavailable', 'Connect the selected cluster before deploying', 'cluster_session_unavailable');
+            }
+        }
+        body = JSON.stringify(requestBody);
     }
     try {
         const upstream = await fetch(upstreamUrl, {
@@ -79,6 +96,6 @@ simulationProxyRouter.use(['/api/simulation', '/api/cluster', '/api/v1/deploymen
             res.destroy(error as Error);
             return;
         }
-        return res.status(502).json({ detail: message });
+        return problem(res, 502, 'Upstream service unavailable', message, 'upstream_unavailable');
     }
 });

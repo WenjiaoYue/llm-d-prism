@@ -1,6 +1,5 @@
 export const OPTIMIZATION_VIEWS = new Set([
   'optimization-cluster',
-  'optimization-observe',
   'optimization-evaluate',
   'optimization-explore',
   'optimization-deploy',

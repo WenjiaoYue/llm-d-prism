@@ -26,6 +26,21 @@ export async function startLocalDeployment(configurations, provenance) {
     });
 }
 
+export async function startLocalEvaluation(deploymentExecutionId, options = {}) {
+    return post('/api/v1/evaluate/runs', {
+        deployment_execution_id: deploymentExecutionId,
+        cluster_session_id: sessionStorage.getItem('prism_cluster_session_id') || undefined,
+        ...options,
+    });
+}
+
+export async function getLocalEvaluationRun(runId) {
+    const response = await fetch(`/api/v1/evaluate/runs/${encodeURIComponent(runId)}`);
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(payload.detail || `Request failed (${response.status})`);
+    return payload;
+}
+
 export async function getLocalDeploymentRun(runId) {
     const response = await fetch(`/api/v1/deployments/runs/${encodeURIComponent(runId)}`);
     const payload = await response.json().catch(() => ({}));

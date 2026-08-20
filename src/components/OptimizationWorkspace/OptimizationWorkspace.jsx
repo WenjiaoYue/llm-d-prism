@@ -20,7 +20,7 @@
 import React from 'react';
 import yaml from 'js-yaml';
 import {
-    Target, Search, FlaskConical, Repeat, DollarSign, Sparkles, Rocket,
+    Target, Search, FlaskConical, DollarSign, Sparkles, Rocket,
     CheckCircle2, Circle, Loader2, ArrowRight, ArrowLeft, Cpu, ChevronRight, ChevronDown,
     Database, WandSparkles, History, Upload, FileText, Code2, Pencil, Eye, Copy, Check,
     KeyRound, Network, ShieldCheck,
@@ -32,7 +32,6 @@ import { MOCK_MODELS, MOCK_ACCELERATORS, MOCK_MACHINE_TYPES, MOCK_REGISTRY, CAND
 import { useWorkflow, STAGES, stageByView } from './workflowStore';
 import RemoteDeploymentTarget from './RemoteDeploymentTarget';
 import { cleanLocalDeploymentCase, fetchHostFingerprint, getLocalDeploymentCase, getLocalDeploymentRun, refreshLocalDeploymentCase, restartLocalDeploymentCase, searchLocalDeploymentRuns, stopLocalDeploymentCase } from './remoteDeployBackend';
-import SimulationDashboard from '../SimulationDashboard';
 
 const PROVIDED_SERVICE_CONFIGURATIONS = [
     { id: 'optimized-baseline-replica-1-tp-1', guide: 'optimized-baseline', model: 'Qwen/Qwen3-0.6B', replicas: 1, tensorParallelSize: 1 },
@@ -69,7 +68,6 @@ const STAGE_ICON = {
     'search-candidates': Search,
     deployment: Rocket,
     benchmark: FlaskConical,
-    simulation: Repeat,
     'performance-tco': DollarSign,
 };
 
@@ -555,8 +553,8 @@ function StageBody({ stageId, ctx }) {
         deployConfig, setDeployConfig, deploymentConfigurations, setDeploymentConfigurations, updateDeploymentConfiguration,
         remoteTarget, setRemoteTarget, deploymentEnvironment, setDeploymentEnvironment,
         deployments, activeDeploymentId, setActiveDeploymentId, deploymentError, localDeploymentRun, setLocalDeploymentRun,
-        benchmarkRuns, simulationRuns, selectedBenchmarkIds, setSelectedBenchmarkIds, tco, rec,
-        handleLoadConfigurations, handleGenerateConfigurations, handleDeploy, handleBenchmark, handleSimulation, handleAnalyze,
+        benchmarkRuns, selectedBenchmarkIds, setSelectedBenchmarkIds, tco, rec,
+        handleLoadConfigurations, handleGenerateConfigurations, handleDeploy, handleBenchmark, handleAnalyze,
         refreshRemoteDeployment, loadRemoteDeploymentLogs, teardownRemote,
     } = ctx;
     const running = (id) => st(id) === 'running';
@@ -870,22 +868,6 @@ function StageBody({ stageId, ctx }) {
                 </>
             );
 
-        case 'simulation':
-            return (
-                <>
-                    <div className="rounded-lg border border-violet-500/20 bg-violet-500/5 px-4 py-3 mb-4">
-                        <div className="flex items-center gap-2 text-sm font-semibold text-violet-200"><Repeat className="w-4 h-4" /> Independent Simulation tool</div>
-                        <p className="text-xs text-slate-400 mt-1">Simulation projects behavior for a deployed service. It can run without Benchmark and is not a prerequisite for Performance & TCO.</p>
-                    </div>
-                    <div className="mb-4"><Label>Deployed service</Label><Select value={activeDeploymentId} onChange={(e) => setActiveDeploymentId(e.target.value)}><option value="">Select a ready service…</option>{deployments.map((deployment) => <option key={deployment.id} value={deployment.id}>{deployment.name} · {deployment.cluster} · {deployment.status}</option>)}</Select></div>
-                    <div className="flex justify-end mb-5">
-                        <Button variant="secondary" disabled={!activeDeploymentId || running('simulation')} isLoading={running('simulation')} onClick={handleSimulation}><Repeat className="w-3.5 h-3.5" /> Run simulation</Button>
-                    </div>
-                    <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500 mb-2">Simulation runs</h4>
-                    <div className="space-y-2">{simulationRuns.map((run) => <div key={run.id} className="rounded-lg border border-slate-800 p-3 text-xs"><div className="flex justify-between"><span className="font-mono text-slate-200">{run.deploymentName}</span><span className="text-slate-600">{new Date(run.createdAt).toLocaleTimeString()}</span></div><p className="text-slate-500 mt-1">{run.scenario}</p><div className="flex gap-3 mt-2 text-violet-300"><span>{run.projectedThroughputTps} tok/s projected</span><span>saturation @ {run.saturationConcurrency}</span></div></div>)}{!simulationRuns.length && <p className="text-xs text-slate-600">No simulation runs yet.</p>}</div>
-                </>
-            );
-
         case 'performance-tco':
             return (
                 <>
@@ -911,41 +893,38 @@ export default function OptimizationStage({ stageView, onNavigateBack, onNavigat
     const ctx = useWorkflow();
     const stage = stageByView(stageView) || STAGES[0];
     const idx = STAGES.findIndex((s) => s.id === stage.id);
-    const prev = stage.id === 'benchmark' || stage.id === 'simulation'
+    const prev = stage.id === 'benchmark'
         ? stageByView('opt-deploy')
         : stage.id === 'performance-tco'
             ? stageByView('opt-benchmark')
             : STAGES[idx - 1];
     const next = stage.id === 'benchmark'
         ? stageByView('opt-performance')
-        : stage.id === 'simulation'
-            ? null
-            : STAGES[idx + 1];
+        : STAGES[idx + 1];
     const status = ctx.st(stage.id);
 
     return (
         <div className="min-h-screen pt-16">
             <WellLitHeader
                 pageTitle={stage.label}
-                badgeLabel="Deploy workflow"
+                badgeLabel="Optimization"
                 onNavigateBack={onNavigateBack}
                 onToggleMobileNav={onToggleMobileNav}
                 isPrototype
             />
 
-            <div className={cn('py-8 space-y-5', stage.id === 'simulation' ? 'w-full' : 'max-w-4xl mx-auto px-4 sm:px-6')}>
+            <div className="max-w-4xl mx-auto px-4 py-8 space-y-5 sm:px-6">
                 {/* Context strip: position in the pipeline + progress + mock tag */}
                 <div className={cn(
                     'flex flex-wrap items-center justify-between gap-3',
-                    stage.id === 'simulation' && 'mx-4 sm:mx-6 lg:ml-28 lg:mr-8',
                 )}>
                     <div className="flex items-center gap-2 text-xs text-slate-400">
-                        <button onClick={() => onNavigate?.('optimization-workspace')} className="hover:text-slate-200 cursor-pointer">Deploy workflow</button>
+                        <button onClick={() => onNavigate?.('optimization-workspace')} className="hover:text-slate-200 cursor-pointer">Optimization</button>
                         <ChevronRight className="w-3 h-3 text-slate-600" />
-                        <span className="font-mono">{stage.id === 'simulation' ? 'Simulation' : stage.parallel ? 'Independent tool' : `Step ${stage.step}`}</span>
+                        <span className="font-mono">{stage.parallel ? 'Independent tool' : `Step ${stage.step}`}</span>
                         <span className="text-slate-600">·</span>
                         <span>{stage.group}</span>
-                        {stage.parallel && stage.id !== 'simulation' && <Badge tone="violet" size="xs" className="font-mono">parallel branch</Badge>}
+                        {stage.parallel && <Badge tone="violet" size="xs" className="font-mono">parallel branch</Badge>}
                         {stage.agent && <Badge tone="info" size="xs" className="font-mono ml-1">agent?</Badge>}
                         <MockChip stepId={stage.id} />
                     </div>
@@ -958,9 +937,7 @@ export default function OptimizationStage({ stageView, onNavigateBack, onNavigat
                 </div>
 
                 {/* Stage content */}
-                {stage.id === 'simulation' ? (
-                    <SimulationDashboard embedded />
-                ) : <Panel padding="none" className="overflow-hidden">
+                <Panel padding="none" className="overflow-hidden">
                     <div className="flex items-center justify-between gap-4 px-5 py-3.5 border-b border-theme-border">
                         <h2 className="text-base font-bold text-theme-text truncate">{stage.label}</h2>
                         <StatusText status={status} />
@@ -968,13 +945,12 @@ export default function OptimizationStage({ stageView, onNavigateBack, onNavigat
                     <div className="p-5">
                         <StageBody stageId={stage.id} ctx={ctx} />
                     </div>
-                </Panel>}
+                </Panel>
 
                 {/* Guidance: previous / next */}
                 <div className={cn(
                     'rounded-2xl border bg-slate-900/40 px-4 py-3 flex flex-wrap items-center justify-between gap-3',
                     stage.parallel ? 'border-violet-500/20' : 'border-slate-800',
-                    stage.id === 'simulation' && 'mx-4 sm:mx-6 lg:ml-28 lg:mr-8',
                 )}>
                     {prev ? (
                         <Button variant="secondary" onClick={() => onNavigate?.(prev.view)}>
@@ -984,16 +960,12 @@ export default function OptimizationStage({ stageView, onNavigateBack, onNavigat
                     <span className="text-xs text-slate-500">
                         {stage.id === 'deployment' ? 'Choose either independent evaluation branch'
                             : stage.id === 'benchmark' ? 'Independent branch · output can feed Performance & TCO'
-                                : stage.id === 'simulation' ? 'No required next step'
-                                    : next ? 'Next step in the flow' : 'Final step'}
+                                : next ? 'Next step in the flow' : 'Final step'}
                     </span>
                     {stage.id === 'deployment' ? (
                         <div className="flex gap-2">
                             <Button onClick={() => onNavigate?.('opt-benchmark')}><FlaskConical className="w-3.5 h-3.5" /> Benchmark</Button>
-                            <Button variant="secondary" onClick={() => onNavigate?.('opt-simulation')}><Repeat className="w-3.5 h-3.5" /> Simulation</Button>
                         </div>
-                    ) : stage.id === 'simulation' ? (
-                        <Button onClick={() => onNavigate?.('optimization-workspace')}>Back to workflow map <ChevronRight className="w-3.5 h-3.5" /></Button>
                     ) : next ? (
                         <Button onClick={() => onNavigate?.(next.view)}>
                             {stage.parallel ? 'Analyze benchmark: ' : 'Continue: '}{next.label} <ArrowRight className="w-3.5 h-3.5" />
@@ -1020,7 +992,7 @@ export function OptimizationOverview({ onNavigateBack, onNavigate, onToggleMobil
     return (
         <div className="min-h-screen pt-16">
             <WellLitHeader
-                pageTitle="Deploy Workflow"
+                pageTitle="Optimization"
                 badgeLabel="Optimization"
                 onNavigateBack={onNavigateBack}
                 onToggleMobileNav={onToggleMobileNav}
@@ -1031,7 +1003,7 @@ export function OptimizationOverview({ onNavigateBack, onNavigate, onToggleMobil
                     <div className="text-sm text-slate-300 space-y-1">
                         <p className="font-semibold text-amber-300">Prototype — backend is mocked</p>
                         <p className="text-slate-400">
-                            Define → source candidates → deploy → Benchmark / Simulation → analyze Benchmark data. Each function has its own tab.
+                            Define → source candidates → deploy → Benchmark → analyze Benchmark data. Simulation is available from Optimization / Simulate & TCO.
                             Missing backends are stubbed in <code className="text-slate-300 font-mono text-xs">mockBackend.js</code>;
                             hover a stage tag to see the real backend it stands in for.
                         </p>
@@ -1069,7 +1041,7 @@ export function OptimizationOverview({ onNavigateBack, onNavigate, onToggleMobil
                                 <div className="min-w-0 flex-1">
                                     <div className="flex items-center gap-2">
                                         <span className="text-[11px] font-mono text-slate-500">{s.parallel ? 'Independent tool' : `Step ${s.step}`}</span>
-                                        {s.parallel && s.id !== 'simulation' && <Badge tone="violet" size="xs" className="font-mono">parallel</Badge>}
+                                        {s.parallel && <Badge tone="violet" size="xs" className="font-mono">parallel</Badge>}
                                         {s.agent && <Badge tone="info" size="xs" className="font-mono">agent?</Badge>}
                                         <MockChip stepId={s.id} />
                                     </div>
