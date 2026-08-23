@@ -221,6 +221,7 @@ function LocalDeploymentRunStatus({ run }) {
     const [details, setDetails] = React.useState(null);
     const [loading, setLoading] = React.useState(false);
     const [error, setError] = React.useState('');
+    const [actionMessage, setActionMessage] = React.useState('');
     const [searchQuery, setSearchQuery] = React.useState('');
     const [searchResults, setSearchResults] = React.useState([]);
     const [searching, setSearching] = React.useState(false);
@@ -233,6 +234,7 @@ function LocalDeploymentRunStatus({ run }) {
         setSelectedCase(null);
         setDetails(null);
         setError('');
+        setActionMessage('');
     }, [run?.id]);
     const runStatus = ['succeeded', 'partially_succeeded'].includes(displayRun?.status) ? 'ready' : displayRun?.status === 'failed' ? 'failed' : displayRun?.status === 'cleaned' ? 'neutral' : 'pending';
     const updateSelectedRun = (updatedRun, { asSelectedRecord = false } = {}) => {
@@ -249,6 +251,7 @@ function LocalDeploymentRunStatus({ run }) {
         setSelectedCase({ runId, caseId });
         setLoading(true);
         setError('');
+        setActionMessage('');
         try {
             const selectedRun = await getLocalDeploymentRun(runId);
             updateSelectedRun(selectedRun, { asSelectedRecord });
@@ -280,16 +283,18 @@ function LocalDeploymentRunStatus({ run }) {
             setLoading(false);
         }
     };
-    const applyAction = async (action) => {
+    const applyAction = async (action, successMessage) => {
         if (!selectedCase) return;
         setLoading(true);
         setError('');
+        setActionMessage('');
         try {
             const response = await action(selectedCase.runId, selectedCase.caseId);
             setDetails(response);
             updateSelectedRun(await getLocalDeploymentRun(selectedCase.runId), {
                 asSelectedRecord: selectedCase.runId !== run.id,
             });
+            setActionMessage(successMessage);
         } catch (requestError) {
             setError(requestError instanceof Error ? requestError.message : 'Unable to update deployment case');
         } finally {
@@ -378,7 +383,7 @@ function LocalDeploymentRunStatus({ run }) {
             })}
         </div>
         {selectedRecordRun && selectedRecordRun.id !== run.id && <div className="mt-3 border-t border-slate-800 pt-3"><div className="mb-2 flex flex-wrap items-center gap-2"><span className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">Selected deployment record</span><StatusChip status={['succeeded', 'partially_succeeded'].includes(selectedRecordRun.status) ? 'ready' : selectedRecordRun.status === 'failed' ? 'failed' : selectedRecordRun.status === 'cleaned' ? 'neutral' : 'pending'} label={selectedRecordRun.status} size="xs" /><span className="font-mono text-[10px] text-slate-500">Run {selectedRecordRun.id}</span><button type="button" aria-label="Remove selected deployment record" title="Remove selected deployment record" onClick={() => { setSelectedRecordRun(null); setSelectedCase(null); setDetails(null); setError(''); }} className="ml-auto text-slate-500 hover:text-slate-300"><X className="h-3.5 w-3.5" /></button></div><div className="space-y-1">{selectedRecordRun.cases.map((deploymentCase) => <button type="button" key={deploymentCase.id} onClick={() => selectCase(selectedRecordRun.id, deploymentCase.id, { asSelectedRecord: true })} className={cn('flex w-full flex-wrap items-center gap-2 rounded-md border px-3 py-2 text-left text-xs', selectedCase?.runId === selectedRecordRun.id && selectedCase.caseId === deploymentCase.id ? 'border-blue-500/50 bg-blue-500/10' : 'border-slate-800 bg-slate-950/60 hover:border-slate-700')}><StatusChip status={deploymentCase.status === 'ready' ? 'ready' : ['failed', 'cancelled'].includes(deploymentCase.status) ? 'failed' : ['stopped', 'cleaned', 'cleaned_up'].includes(deploymentCase.status) ? 'neutral' : 'pending'} label={deploymentCase.status} size="xs" /><span className="font-mono text-slate-300">{searchedCaseLabel(deploymentCase)}</span></button>)}</div></div>}
-        {selectedCase && <div className="mt-3 rounded-md border border-slate-800 bg-slate-950/60 p-3 text-xs"><div className="mb-3 flex flex-wrap items-center justify-between gap-3"><span className="font-semibold text-slate-300">Kubernetes deployment snapshot</span><div className="flex flex-wrap gap-2"><Button type="button" size="sm" variant="secondary" disabled={loading} isLoading={loading} onClick={refresh}><RefreshCw className="h-3.5 w-3.5" />Refresh</Button><Button type="button" size="sm" variant="secondary" disabled={loading || details?.case?.status !== 'ready'} onClick={() => applyAction(stopLocalDeploymentCase)}>Stop</Button><Button type="button" size="sm" variant="secondary" disabled={loading || !['stopped', 'failed'].includes(details?.case?.status)} onClick={() => applyAction(restartLocalDeploymentCase)}>Restart</Button><label className="flex items-center gap-1.5 text-slate-400"><input type="checkbox" checked={preserveRenderedOverlay} onChange={(event) => setPreserveRenderedOverlay(event.target.checked)} className="accent-cyan-500" />Save deployment files</label><Button type="button" size="sm" variant="danger" disabled={loading || ['cleaned', 'cleaned_up'].includes(details?.case?.status)} onClick={() => applyAction((runId, caseId) => cleanLocalDeploymentCase(runId, caseId, preserveRenderedOverlay))}>Clean</Button><Button type="button" size="sm" variant="secondary" aria-label="Close deployment details" title="Close deployment details" onClick={() => { setSelectedCase(null); setDetails(null); setError(''); }}><X className="h-3.5 w-3.5" /></Button></div></div>{error && <p className="mb-3 text-red-300">{error}</p>}{loading && !details ? <p className="text-slate-500">Loading deployment details...</p> : details && <CaseDeploymentDetails details={details} />}</div>}
+        {selectedCase && <div className="mt-3 rounded-md border border-slate-800 bg-slate-950/60 p-3 text-xs"><div className="mb-3 flex flex-wrap items-center justify-between gap-3"><span className="font-semibold text-slate-300">Kubernetes deployment snapshot</span><div className="flex flex-wrap gap-2"><Button type="button" size="sm" variant="secondary" disabled={loading} isLoading={loading} onClick={refresh}><RefreshCw className="h-3.5 w-3.5" />Refresh</Button><Button type="button" size="sm" variant="secondary" disabled={loading || details?.case?.status !== 'ready'} onClick={() => applyAction(stopLocalDeploymentCase, 'Deployment stopped. All replicas are scaled to zero.')}>Stop</Button><Button type="button" size="sm" variant="secondary" disabled={loading || !['stopped', 'failed'].includes(details?.case?.status) && details?.execution?.status !== 'rolled_back'} onClick={() => applyAction(restartLocalDeploymentCase, 'Deployment restart has started.')}>Restart</Button><label className="flex items-center gap-1.5 text-slate-400"><input type="checkbox" checked={preserveRenderedOverlay} onChange={(event) => setPreserveRenderedOverlay(event.target.checked)} className="accent-cyan-500" />Save deployment files</label><Button type="button" size="sm" variant="danger" disabled={loading || ['cleaned', 'cleaned_up'].includes(details?.case?.status)} onClick={() => { if (window.confirm('Delete this deployment and its Kubernetes namespace? This cannot be undone.')) applyAction((runId, caseId) => cleanLocalDeploymentCase(runId, caseId, preserveRenderedOverlay), 'Deployment deleted. Kubernetes resources were cleaned up.'); }}>Delete deployment</Button><Button type="button" size="sm" variant="secondary" aria-label="Close deployment details" title="Close deployment details" onClick={() => { setSelectedCase(null); setDetails(null); setError(''); setActionMessage(''); }}><X className="h-3.5 w-3.5" /></Button></div></div>{error && <p className="mb-3 text-red-300">{error}</p>}{actionMessage && <p className="mb-3 text-emerald-300">{actionMessage}</p>}{loading && !details ? <p className="text-slate-500">Loading deployment details...</p> : details && <CaseDeploymentDetails details={details} />}</div>}
         <div className="mt-4 border-t border-slate-800 pt-3"><Label>Search deployment records</Label>{searchForm(searchResults)}</div>
     </div>;
 }

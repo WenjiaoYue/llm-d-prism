@@ -18,9 +18,15 @@ from llm_d_bench.deploy.service import DeploymentCreationCancelled, DeploymentSe
 
 
 class DeploymentRunWorker:
-    def __init__(self, store: JsonDeploymentRunStore, service: DeploymentService) -> None:
+    def __init__(
+        self,
+        store: JsonDeploymentRunStore,
+        service: DeploymentService,
+        lifecycle_error: str | None = None,
+    ) -> None:
         self._store = store
         self._service = service
+        self._lifecycle_error = lifecycle_error
         self._active_tasks: dict[str, set[asyncio.Task[object]]] = {}
         self._refresh_locks: dict[str, asyncio.Lock] = {}
 
@@ -34,8 +40,16 @@ class DeploymentRunWorker:
             task.cancel()
 
     async def get_case_logs(self, run_id: str, case_id: str, limit: int = 200):
-        _run, _case, execution = self._case_execution(run_id, case_id)
-        if execution.status not in {DeploymentStatus.CLEANED, DeploymentStatus.CLEANED_UP}:
+        _run, case, execution = self._case_execution(run_id, case_id)
+        if case.status not in {
+            DeploymentCaseStatus.STOPPED,
+            DeploymentCaseStatus.CLEANED,
+            DeploymentCaseStatus.CLEANED_UP,
+        } and execution.status not in {
+            DeploymentStatus.ROLLED_BACK,
+            DeploymentStatus.CLEANED,
+            DeploymentStatus.CLEANED_UP,
+        }:
             execution = await self._service.refresh_diagnostics(execution)
             self._store.save_execution(execution)
         self._service.restore_execution(execution)
@@ -45,6 +59,14 @@ class DeploymentRunWorker:
         await self._execute_run(run_id)
 
     async def refresh_case_execution(self, run_id: str, case_id: str):
+        run, case, execution = self._case_execution(run_id, case_id)
+        if case.status == DeploymentCaseStatus.STOPPED or execution.status == DeploymentStatus.ROLLED_BACK:
+            persisted_case = next((item for item in run.cases if item.id == case_id), None)
+            if persisted_case is not None and persisted_case.status != DeploymentCaseStatus.STOPPED:
+                persisted_case.status = DeploymentCaseStatus.STOPPED
+                self._aggregate(run)
+                self._store.save_run(run)
+            return execution
         refreshed = await self._refresh_case_executions(run_id, [case_id])
         try:
             return refreshed[case_id]
@@ -78,6 +100,12 @@ class DeploymentRunWorker:
             case = next((item for item in run.cases if item.id == case_id), None)
             if case is None:
                 raise ValueError("deployment case not found")
+            if case.execution_id:
+                execution = self._store.get_execution(case.execution_id)
+                if execution is not None and execution.status == DeploymentStatus.ROLLED_BACK:
+                    case.status = DeploymentCaseStatus.STOPPED
+                    preserved[case_id] = execution
+                    continue
             if case.status in {DeploymentCaseStatus.CLEANED, DeploymentCaseStatus.CLEANED_UP}:
                 execution = self._store.get_execution(case.execution_id) if case.execution_id else None
                 if execution is None:
@@ -117,7 +145,9 @@ class DeploymentRunWorker:
 
     @staticmethod
     def _apply_refreshed_status(case, status: DeploymentStatus) -> None:
-        if status == DeploymentStatus.READY:
+        if status == DeploymentStatus.ROLLED_BACK:
+            case.status = DeploymentCaseStatus.STOPPED
+        elif status == DeploymentStatus.READY:
             case.status = DeploymentCaseStatus.READY
             case.failure = None
         elif status == DeploymentStatus.DEPLOYING:
@@ -136,6 +166,7 @@ class DeploymentRunWorker:
             case.status = DeploymentCaseStatus.FAILED
 
     async def stop_case(self, run_id: str, case_id: str):
+        self._require_active_cluster_session()
         run, case, execution = self._case_execution(run_id, case_id)
         stopped = await self._service.stop(execution)
         self._store.save_execution(stopped)
@@ -144,6 +175,7 @@ class DeploymentRunWorker:
         return case, stopped
 
     async def clean_case(self, run_id: str, case_id: str, *, preserve_rendered_overlay: bool = False):
+        self._require_active_cluster_session()
         run, case, execution = self._case_execution(run_id, case_id)
         if case.status in {DeploymentCaseStatus.CLEANED, DeploymentCaseStatus.CLEANED_UP}:
             raise ValueError("deployment case is already cleaned")
@@ -159,10 +191,10 @@ class DeploymentRunWorker:
     async def restart_case(self, run_id: str, case_id: str):
         from llm_d_bench.deploy.plan_service import DeploymentPlanService
 
+        self._require_active_cluster_session()
         run, case, execution = self._case_execution(run_id, case_id)
         if case is None or case.status not in {DeploymentCaseStatus.STOPPED, DeploymentCaseStatus.FAILED}:
             raise ValueError("only stopped or failed deployment cases can be restarted")
-        retry = DeploymentPlanService(self._store).retry_case(run_id, case_id)
         cleaned = await self._service.clean(execution)
         self._store.save_execution(cleaned)
         run = self._store.get_run(run_id)
@@ -172,8 +204,9 @@ class DeploymentRunWorker:
         if cleaned.status in {DeploymentStatus.CLEANED, DeploymentStatus.CLEANED_UP}:
             case.status = DeploymentCaseStatus.CLEANED
         else:
-            raise RuntimeError("previous deployment namespace could not be cleaned")
+            raise ValueError("previous deployment namespace could not be cleaned; reconnect the original cluster session before retrying")
         self._store.save_run(run)
+        retry = DeploymentPlanService(self._store).retry_case(run_id, case_id)
         asyncio.create_task(self.execute_run(run_id))
         return retry
 
@@ -183,11 +216,15 @@ class DeploymentRunWorker:
             raise ValueError("deployment run not found")
         if run.status in {DeploymentRunStatus.QUEUED, DeploymentRunStatus.RUNNING, DeploymentRunStatus.CANCELLING}:
             raise ValueError("active deployment run must be stopped or cleaned before deletion")
-        for case in self._latest_cases(run):
+        for case in run.cases:
             if case.execution_id is None or case.status in {DeploymentCaseStatus.CLEANED, DeploymentCaseStatus.CLEANED_UP}:
                 continue
             await self.clean_case(run_id, case.id)
         self._store.delete_run(run_id)
+
+    def _require_active_cluster_session(self) -> None:
+        if self._lifecycle_error:
+            raise ValueError(self._lifecycle_error)
 
     def _case_execution(self, run_id: str, case_id: str):
         run = self._store.get_run(run_id)

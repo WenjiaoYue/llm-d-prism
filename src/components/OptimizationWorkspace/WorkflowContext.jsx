@@ -760,6 +760,7 @@ export function WorkflowProvider({ children }) {
                 deployment_source: deploymentEnvironment,
                 cluster_node: remoteTarget.nodeSelection,
                 cluster_session_id: sessionStorage.getItem('prism_cluster_session_id') || undefined,
+                cluster_server_id: sessionStorage.getItem('prism_cluster_server_id') || undefined,
             });
             setLocalDeploymentRun(run);
             setStep('deployment', 'done');

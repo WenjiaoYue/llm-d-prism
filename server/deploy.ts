@@ -39,7 +39,7 @@ const OB_BIN =
     '/home/sdp/wenjiao/8_5/OptimalBench/.venv/bin/llm-d-bench';
 const OB_API = (process.env.OPTIMALBENCH_API || 'http://127.0.0.1:8080').replace(/\/$/, '');
 const KUBECONFIG = process.env.OPTIMALBENCH_KUBECONFIG || `${HOME}/.kube/config`;
-const LLM_D_ROOT = process.env.LLM_D_ROOT || '/home/sdp/wenjiao/llm-d';
+const LLM_D_ROOT = process.env.LLM_D_ROOT || '/root/wenxin/llm-d';
 const CLUSTER_NO_PROXY = '10.165.115.123,localhost,127.0.0.1,.svc,10.0.0.0/8';
 
 // The single known-good config this PoC deploys.

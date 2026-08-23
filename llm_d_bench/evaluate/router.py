@@ -24,7 +24,7 @@ from llm_d_bench.evaluate.source import discover_guides, resolve_source
 router = APIRouter(prefix="/api/v1/evaluate", tags=["evaluate"])
 _store = deployment_run_manager.store
 _root = Path(os.environ.get("LLM_D_BENCH_ROOT", "/root/wenxin/llm-d-benchmark")).resolve()
-_runs_directory = Path(os.environ.get("LLM_D_BENCH_EVALUATE_STORE", ".llm_d_bench/run_store/evaluate")).resolve()
+_runs_directory = Path(os.environ.get("LLM_D_BENCH_EVALUATE_STORE", "/root/.llm_d_bench/run_store/evaluate")).resolve()
 _benchmark_directory = _runs_directory / "runs"
 _workflow_directory = _runs_directory / "workflows"
 _benchmark_directory.mkdir(parents=True, exist_ok=True)
@@ -779,9 +779,36 @@ async def get_workflow_run_details(workflow_id: str) -> dict:
     if "cases" in workflow:
         if _restore_deployment_links(workflow):
             _save(workflow)
+        for evaluation_case in workflow["cases"]:
+            if evaluation_case.get("error") != "The linked deployment record was deleted":
+                continue
+            for dependent_case in workflow["cases"]:
+                if dependent_case is evaluation_case or dependent_case.get("status") not in {"queued", "deploying"}:
+                    continue
+                dependent_case.update(
+                    status="cancelled",
+                    error="Not started because a required deployment record was deleted",
+                )
+                _save(workflow)
         case_details = []
         for evaluation_case in workflow["cases"]:
             deployment = _store.get_run(evaluation_case["deployment_run_id"]) if evaluation_case.get("deployment_run_id") else None
+            if evaluation_case.get("deployment_run_id") and deployment is None:
+                evaluation_case.update(
+                    status="failed",
+                    deployment_run_id=None,
+                    deployment_case_id=None,
+                    execution_id=None,
+                    error="The linked deployment record was deleted",
+                )
+                for dependent_case in workflow["cases"]:
+                    if dependent_case is evaluation_case or dependent_case.get("status") not in {"queued", "deploying"}:
+                        continue
+                    dependent_case.update(
+                        status="cancelled",
+                        error="Not started because a required deployment record was deleted",
+                    )
+                _save(workflow)
             deployment_cases = []
             if deployment:
                 for case in deployment.cases:

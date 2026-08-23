@@ -20,6 +20,10 @@ class CleanCaseRequest(BaseModel):
     preserve_rendered_overlay: bool = False
 
 
+class RebindClusterSessionRequest(BaseModel):
+    cluster_session_id: str
+
+
 async def _refresh_deployment_records() -> None:
     while True:
         await asyncio.sleep(300)
@@ -93,6 +97,14 @@ async def get_run(run_id: str):
 async def delete_run(run_id: str) -> None:
     try:
         await deployment_run_manager.worker_for_run(run_id).delete_run(run_id)
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+
+
+@router.post("/runs/{run_id}/cluster-session", status_code=204)
+async def rebind_cluster_session(run_id: str, request: RebindClusterSessionRequest) -> None:
+    try:
+        deployment_run_manager.rebind_cluster_session(run_id, request.cluster_session_id)
     except ValueError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
 

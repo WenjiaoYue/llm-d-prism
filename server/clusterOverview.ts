@@ -9,7 +9,7 @@ import { Client, type ConnectConfig } from 'ssh2';
 
 const execFileAsync = promisify(execFile);
 const SERVER_LIST_PATH = path.resolve(
-    process.env.LLM_D_BENCH_SERVER_LIST || path.join(process.cwd(), '.llm_d_bench/run_store/server_list.json'),
+    process.env.LLM_D_BENCH_SERVER_LIST || '/root/.llm_d_bench/run_store/server_list.json',
 );
 const SESSION_KUBECONFIG_DIR = path.resolve(process.env.PRISM_CLUSTER_SESSION_DIR || path.join(path.dirname(SERVER_LIST_PATH), 'cluster_sessions'));
 const NAMESPACE_PREFIX = 'llm-d-bench-';

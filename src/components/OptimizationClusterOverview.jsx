@@ -74,6 +74,7 @@ export default function OptimizationClusterOverview({ onNavigate }) {
                 body: JSON.stringify({ serverId: selectedServerId }),
             });
             sessionStorage.setItem('prism_cluster_session_id', connected.tunnel.sessionId);
+            sessionStorage.setItem('prism_cluster_server_id', connected.server.id);
             setConnection(connected);
         } catch (nextError) {
             setConnection(null);

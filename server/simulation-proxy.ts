@@ -14,44 +14,19 @@
 
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { NextFunction, Request, Response, Router } from 'express';
-import { validateGitHubToken } from './oauth.ts';
+import { Request, Response, Router } from 'express';
 import { clusterSessionKubeconfig } from './clusterOverview.ts';
 
 export const simulationProxyRouter = Router();
-const authorizationCache = new Map<string, { permission: string; expiresAt: number }>();
 
 function problem(res: Response, status: number, title: string, detail: string, code: string) {
     return res.status(status).type('application/problem+json').json({ type: 'about:blank', status, title, detail, code });
 }
 
-async function requireSimulationOperator(req: Request, res: Response, next: NextFunction) {
-    if (process.env.SIMULATION_ALLOW_UNAUTHENTICATED === 'true') return next();
-    const token = req.header('X-Prism-Github-Token');
-    if (!token) return problem(res, 401, 'Authentication required', 'Simulation operator authentication is required', 'authentication_required');
-    try {
-        const cached = authorizationCache.get(token);
-        let permission = cached?.expiresAt && cached.expiresAt > Date.now() ? cached.permission : null;
-        if (!permission) {
-            permission = (await validateGitHubToken(token)).permission;
-            authorizationCache.set(token, { permission, expiresAt: Date.now() + 60_000 });
-            if (authorizationCache.size > 256) {
-                authorizationCache.delete(authorizationCache.keys().next().value as string);
-            }
-        }
-        if (!['user', 'admin'].includes(permission)) {
-            return problem(res, 403, 'Permission denied', 'Simulation operator permission is required', 'permission_denied');
-        }
-        return next();
-    } catch {
-        return problem(res, 401, 'Authentication failed', 'Invalid simulation operator credentials', 'invalid_credentials');
-    }
-}
-
 simulationProxyRouter.use([
     '/api/simulation', '/api/cluster',
     '/api/v1/configurations', '/api/v1/cluster', '/api/v1/simulation', '/api/v1/deployments', '/api/v1/evaluate',
-], requireSimulationOperator, async (req, res) => {
+], async (req, res) => {
     const canonicalPath = req.originalUrl
         .replace(/^\/api\/v1\/cluster(?=\/|\?|$)/, '/api/cluster')
         .replace(/^\/api\/v1\/simulation(?=\/|\?|$)/, '/api/simulation');

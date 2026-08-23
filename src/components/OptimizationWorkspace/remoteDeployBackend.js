@@ -12,6 +12,14 @@ async function post(path, body) {
     return payload;
 }
 
+async function rebindLocalDeploymentRun(runId) {
+    const clusterSessionId = sessionStorage.getItem('prism_cluster_session_id');
+    if (!clusterSessionId) return;
+    await post(`/api/v1/deployments/runs/${encodeURIComponent(runId)}/cluster-session`, {
+        cluster_session_id: clusterSessionId,
+    });
+}
+
 export async function getRemoteDeploymentDefaults() {
     const response = await fetch('/api/remote-deploy/defaults');
     const payload = await response.json().catch(() => ({}));
@@ -60,14 +68,17 @@ export async function refreshLocalDeploymentCase(runId, caseId) {
 }
 
 export async function stopLocalDeploymentCase(runId, caseId) {
+    await rebindLocalDeploymentRun(runId);
     return post(`/api/v1/deployments/runs/${encodeURIComponent(runId)}/cases/${encodeURIComponent(caseId)}/stop`, {});
 }
 
 export async function restartLocalDeploymentCase(runId, caseId) {
+    await rebindLocalDeploymentRun(runId);
     return post(`/api/v1/deployments/runs/${encodeURIComponent(runId)}/cases/${encodeURIComponent(caseId)}/restart`, {});
 }
 
 export async function cleanLocalDeploymentCase(runId, caseId, preserveRenderedOverlay = false) {
+    await rebindLocalDeploymentRun(runId);
     return post(`/api/v1/deployments/runs/${encodeURIComponent(runId)}/cases/${encodeURIComponent(caseId)}/clean`, {
         preserve_rendered_overlay: preserveRenderedOverlay,
     });

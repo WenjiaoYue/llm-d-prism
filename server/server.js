@@ -35,9 +35,9 @@ import { clusterOverviewRouter } from './clusterOverview.ts';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-// Local benchmark reports dir (e.g. a mounted PVC). Falls back to the dev path.
+// Local benchmark reports directory, shared outside the Prism checkout.
 const LOCAL_DIR = path.resolve(
-    process.env.PRISM_LOCAL_DIR || path.join(__dirname, '../private/benchmarks')
+    process.env.PRISM_LOCAL_DIR || '/root/.llm_d_bench/run_store'
 );
 
 const app = express();

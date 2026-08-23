@@ -229,9 +229,10 @@ class RestrictedKubectlRunner:
             ("kubectl", "create", "namespace"),
             ("kubectl", "delete", "namespace"),
         } and len(command) == 4
-        is_async_namespace_delete = namespace_operation == ("kubectl", "delete", "namespace") and command[4:] == [
-            "--wait=false"
-        ]
+        is_async_namespace_delete = namespace_operation == ("kubectl", "delete", "namespace") and command[4:] in (
+            ["--wait=false"],
+            ["--wait=false", "--ignore-not-found=true"],
+        )
         is_namespace_command = is_namespace_command or is_async_namespace_delete
         namespace = command[3] if is_namespace_command else _argument_after(command, "--namespace")
         if namespace is None or not self.allows_namespace(namespace) or namespace == self._namespace_prefix:
@@ -268,11 +269,13 @@ class RestrictedKubectlRunner:
             ("rollout", "status"),
             ("rollout", "undo"),
             ("set", "env"),
-            ("scale", "deployment"),
             ("create", "namespace"),
             ("delete", "namespace"),
         }
-        if tuple(command[1:3]) not in allowed:
+        is_deployment_scale = (
+            len(command) > 2 and command[1] == "scale" and command[2].startswith("deployment/")
+        )
+        if tuple(command[1:3]) not in allowed and not is_deployment_scale:
             raise RuntimeConfigurationError("Kubernetes command operation is outside the configured allowlist")
 
     def _record_evidence(self, command: list[str], status: int, output: str, *, timed_out: bool = False) -> None:
