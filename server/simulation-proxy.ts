@@ -56,7 +56,10 @@ simulationProxyRouter.use([
         .replace(/^\/api\/v1\/cluster(?=\/|\?|$)/, '/api/cluster')
         .replace(/^\/api\/v1\/simulation(?=\/|\?|$)/, '/api/simulation');
     const upstreamBase = canonicalPath.startsWith('/api/v1/')
-        ? process.env.LLM_D_DEPLOY_API_URL || 'http://127.0.0.1:8082'
+        ? process.env.LLM_D_DEPLOY_API_URL
+            || process.env.SIMULATION_API_URL
+            || process.env.OPTIMALBENCH_URL
+            || 'http://127.0.0.1:8081'
         : process.env.SIMULATION_API_URL
             || process.env.OPTIMALBENCH_URL
             || 'http://127.0.0.1:8081';

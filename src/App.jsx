@@ -33,30 +33,10 @@ import OptimizationEvaluationDetails from './components/OptimizationEvaluationDe
 import SimulationDashboard from './components/SimulationDashboard';
 import OptimizationStage, { OptimizationOverview } from './components/OptimizationWorkspace/OptimizationWorkspace';
 import { WorkflowProvider } from './components/OptimizationWorkspace/WorkflowContext';
-import { useGitHubAuth } from './hooks/useGitHubAuth';
-import { optimizationAccess } from './utils/optimizationAccess';
 
 import LeftNavigation from './components/LeftNavigation';
 import { useDashboardState } from './hooks/useDashboardState';
 import { useDashboardData } from './hooks/useDashboardData';
-
-function OptimizationRoute({ children }) {
-  const auth = useGitHubAuth();
-  const access = optimizationAccess({
-    isConfigured: auth.isConfigured,
-    isLoading: auth.isLoading,
-    isAuthenticated: auth.isAuthenticated,
-    permission: auth.user?.permission,
-  });
-  if (access.state === 'allowed') return children;
-  if (access.state === 'loading') {
-    return <div className="flex min-h-[18rem] items-center justify-center gap-3 text-sm text-slate-400"><Loader className="h-4 w-4 animate-spin" />Checking access</div>;
-  }
-  if (access.state === 'sign-in-required') {
-    return <div className="mx-auto mt-20 max-w-md border border-slate-800 bg-slate-900/30 p-6 text-center text-slate-200"><h1 className="text-lg font-semibold">GitHub access required</h1><p className="mt-2 text-sm text-slate-400">Sign in with an approved GitHub account to use Optimization.</p><button onClick={() => auth.login()} className="mt-5 h-9 border border-emerald-700 px-3 text-sm text-emerald-300 hover:bg-emerald-950/50">Sign in with GitHub</button></div>;
-  }
-  return <div className="mx-auto mt-20 max-w-md border border-rose-900 bg-rose-950/20 p-6 text-center text-rose-100"><h1 className="text-lg font-semibold">Optimization access is not approved</h1><p className="mt-2 text-sm text-rose-200/70">Your GitHub account does not have permission to create or view Optimization runs.</p></div>;
-}
 
 function App() {
   const mainRef = useRef(null);
@@ -282,15 +262,15 @@ function App() {
             {currentView === 'prefix-cache-offloading' && <PrefixCacheOffloadingDashboard onNavigateBack={() => handleNavigate('home')} onNavigate={handleNavigate} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} />}
             {currentView === 'pd-disaggregation' && <PdDisaggregationDashboard onNavigateBack={() => handleNavigate('home')} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} />}
             {currentView === 'regressions-analysis' && <RegressionsAnalysisDashboard onNavigateBack={() => handleNavigate('home')} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} />}
-            {currentView === 'cluster-monitoring-stack' && <OptimizationRoute><ClusterMonitoringStackDashboard onNavigateBack={() => handleNavigate('home')} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} /></OptimizationRoute>}
-            {currentView === 'optimization-cluster' && <OptimizationRoute><OptimizationClusterOverview onNavigate={handleNavigate} /></OptimizationRoute>}
-            {currentView === 'optimization-evaluate' && <OptimizationRoute><OptimizationEvaluateWorkspace onNavigate={handleNavigate} /></OptimizationRoute>}
-            {currentView === 'optimization-evaluation-details' && <OptimizationRoute><OptimizationEvaluationDetails onNavigate={handleNavigate} /></OptimizationRoute>}
-            {currentView === 'optimization-explore' && <OptimizationRoute><div className="p-8 text-center text-slate-400 mt-20">Optimization / Explore module is ready for implementation.</div></OptimizationRoute>}
-            {['optimization-workspace', 'optimization-deploy'].includes(currentView) && <OptimizationRoute><OptimizationOverview onNavigateBack={() => handleNavigate('home')} onNavigate={handleNavigate} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} /></OptimizationRoute>}
-            {currentView === 'optimization-simulate' && <OptimizationRoute><SimulationDashboard onNavigateBack={() => handleNavigate('home')} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} /></OptimizationRoute>}
+            {currentView === 'cluster-monitoring-stack' && <ClusterMonitoringStackDashboard onNavigateBack={() => handleNavigate('home')} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} />}
+            {currentView === 'optimization-cluster' && <OptimizationClusterOverview onNavigate={handleNavigate} />}
+            {currentView === 'optimization-evaluate' && <OptimizationEvaluateWorkspace onNavigate={handleNavigate} />}
+            {currentView === 'optimization-evaluation-details' && <OptimizationEvaluationDetails onNavigate={handleNavigate} />}
+            {currentView === 'optimization-explore' && <div className="p-8 text-center text-slate-400 mt-20">Optimization / Explore module is ready for implementation.</div>}
+            {['optimization-workspace', 'optimization-deploy'].includes(currentView) && <OptimizationOverview onNavigateBack={() => handleNavigate('home')} onNavigate={handleNavigate} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} />}
+            {currentView === 'optimization-simulate' && <SimulationDashboard onNavigateBack={() => handleNavigate('home')} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} />}
             {['opt-define', 'opt-search', 'opt-deploy', 'opt-benchmark', 'opt-performance'].includes(currentView) && (
-              <OptimizationRoute><OptimizationStage stageView={currentView} onNavigateBack={() => handleNavigate('home')} onNavigate={handleNavigate} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} /></OptimizationRoute>
+              <OptimizationStage stageView={currentView} onNavigateBack={() => handleNavigate('home')} onNavigate={handleNavigate} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} />
             )}
             {currentView === 'guided-analysis' && <div className="p-8 text-center text-slate-400 mt-20">Guided Analysis Coming Soon... <button onClick={() => handleNavigate('home')} className="underline ml-2 text-indigo-400">Back</button></div>}
           </WorkflowProvider>
