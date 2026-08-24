@@ -200,9 +200,6 @@ export default function ClusterMonitoringStackDashboard({ onNavigateBack, onTogg
                                     </div>
                                     <div>
                                         <h1 className="text-xl font-bold tracking-tight text-white">Cluster observability control plane</h1>
-                                        <p className="mt-2 max-w-2xl text-xs leading-relaxed text-slate-300">
-                                            Continuously verifies the cluster-level Prometheus and Grafana stack, its operators, CRDs, and llm-d dashboards. Missing infrastructure can be installed through a guarded preflight workflow. Per-deployment llm-d instance monitoring is planned separately.
-                                        </p>
                                     </div>
                                 </div>
                             </div>

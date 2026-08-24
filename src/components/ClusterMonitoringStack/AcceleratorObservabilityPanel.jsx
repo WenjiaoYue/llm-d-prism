@@ -214,9 +214,6 @@ export function AcceleratorObservabilityPanel() {
                 <div className="mb-4 flex flex-wrap items-end justify-between gap-3">
                     <div>
                         <SectionLabel tone="emerald">Accelerator Observability services</SectionLabel>
-                        <p className="mt-1 text-xs text-slate-500">
-                            Hardware accelerator telemetry through provider charts. Prometheus and Grafana reuse the existing Cluster infrastructure stack.
-                        </p>
                     </div>
                     <span className="hidden text-[10px] font-mono uppercase tracking-wider text-slate-600 sm:block">
                         {activeType ? '1' : '0'} of {capabilities.length || 1} available
