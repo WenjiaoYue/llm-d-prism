@@ -6,54 +6,28 @@ import asyncio
 import json
 
 from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel
 
+from llm_d_bench.deploy.application import deployment_run_manager
 from llm_d_bench.deploy.contracts import DeploymentRunCreateRequest
-from llm_d_bench.deploy.plan_service import DeploymentPlanService
-from llm_d_bench.deploy.run_store import JsonDeploymentRunStore
-from llm_d_bench.deploy.runtime.composition import (
-    RuntimeConfigurationError,
-    build_deployment_service_from_environment,
-    resolve_deployment_source,
-)
-from llm_d_bench.deploy.worker import DeploymentRunWorker
 
 router = APIRouter(prefix="/api/v1/deployments", tags=["deployments"])
-_store = JsonDeploymentRunStore()
-_worker: DeploymentRunWorker | None = None
+_store = deployment_run_manager.store
 _refresh_task: asyncio.Task[None] | None = None
 
 
-def _deployment_worker(run=None) -> DeploymentRunWorker:
-    global _worker
-    source = run.provenance.get("deployment_source") if run else None
-    resolved_repository = source.get("resolved_repository") if isinstance(source, dict) else None
-    if not resolved_repository:
-        if _worker is not None:
-            return _worker
-        configured = build_deployment_service_from_environment()
-        if configured is None:
-            raise RuntimeConfigurationError("local Deploy runtime is disabled")
-        service, _catalog = configured
-        _worker = DeploymentRunWorker(_store, service)
-        return _worker
-    configured = build_deployment_service_from_environment({"LLM_D_ROOT": str(resolved_repository)})
-    if configured is None:
-        raise RuntimeConfigurationError("local Deploy runtime is disabled")
-    service, _catalog = configured
-    return DeploymentRunWorker(_store, service)
+class CleanCaseRequest(BaseModel):
+    preserve_rendered_overlay: bool = False
 
 
-def _worker_for_run(run_id: str) -> DeploymentRunWorker:
-    run = _store.get_run(run_id)
-    if run is None:
-        raise ValueError("deployment run not found")
-    return _deployment_worker(run)
+class RebindClusterSessionRequest(BaseModel):
+    cluster_session_id: str
 
 
 async def _refresh_deployment_records() -> None:
     while True:
         await asyncio.sleep(300)
-        refreshes = [_worker_for_run(run.id).refresh_run_executions(run.id) for run in _store.list_runs()]
+        refreshes = [deployment_run_manager.worker_for_run(run.id).refresh_run_executions(run.id) for run in _store.list_runs()]
         if refreshes:
             await asyncio.gather(*refreshes, return_exceptions=True)
 
@@ -61,6 +35,9 @@ async def _refresh_deployment_records() -> None:
 @router.on_event("startup")
 async def start_deployment_record_refresh() -> None:
     global _refresh_task
+    for run in _store.list_runs():
+        if run.status.value == "queued":
+            deployment_run_manager.resume_run(run.id)
     if _refresh_task is None or _refresh_task.done():
         _refresh_task = asyncio.create_task(_refresh_deployment_records())
 
@@ -76,20 +53,12 @@ async def stop_deployment_record_refresh() -> None:
 @router.post("/runs")
 async def create_run(request: DeploymentRunCreateRequest):
     try:
-        deployment_source = request.provenance.get("deployment_source")
-        if deployment_source is not None and not isinstance(deployment_source, dict):
-            raise ValueError("provenance.deployment_source must be an object")
-        request.provenance["deployment_source"] = resolve_deployment_source(deployment_source)
-        run = DeploymentPlanService(_store).create_run(request)
-        worker = _deployment_worker(run)
-    except (RuntimeConfigurationError, ValueError) as error:
+        return await deployment_run_manager.start_run(request)
+    except ValueError as error:
         raise HTTPException(status_code=503, detail=str(error)) from error
-    asyncio.create_task(worker.execute_run(run.id))
-    return run
 
 
-@router.get("/runs")
-async def list_runs(query: str = ""):
+def _list_runs(query: str = ""):
     needle = query.lower().strip()
     runs = list(reversed(_store.list_runs()))
     if not needle:
@@ -99,9 +68,21 @@ async def list_runs(query: str = ""):
         if needle in run.id.lower() or any(
             needle in case.provider_ref.lower()
             or needle in str(case.create_request.deployment_policy.value.get("deployment_name", "")).lower()
+            or needle in str(_store.get_execution(case.execution_id).namespace if case.execution_id and _store.get_execution(case.execution_id) else "").lower()
             for case in run.cases
         )
     ]
+
+
+@router.get("")
+async def list_deployments(query: str = ""):
+    """List deployment runs for clients that use the collection root."""
+    return _list_runs(query)
+
+
+@router.get("/runs")
+async def list_runs(query: str = ""):
+    return _list_runs(query)
 
 
 @router.get("/runs/{run_id}")
@@ -110,6 +91,22 @@ async def get_run(run_id: str):
     if run is None:
         raise HTTPException(status_code=404, detail="deployment run not found")
     return run
+
+
+@router.delete("/runs/{run_id}", status_code=204)
+async def delete_run(run_id: str) -> None:
+    try:
+        await deployment_run_manager.worker_for_run(run_id).delete_run(run_id)
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+
+
+@router.post("/runs/{run_id}/cluster-session", status_code=204)
+async def rebind_cluster_session(run_id: str, request: RebindClusterSessionRequest) -> None:
+    try:
+        deployment_run_manager.rebind_cluster_session(run_id, request.cluster_session_id)
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
 
 
 @router.get("/runs/{run_id}/cases/{case_id}")
@@ -124,16 +121,24 @@ async def get_case(run_id: str, case_id: str):
 @router.post("/runs/{run_id}/cases/{case_id}/refresh")
 async def refresh_case(run_id: str, case_id: str):
     try:
-        execution = await _worker_for_run(run_id).refresh_case_execution(run_id, case_id)
+        execution = await deployment_run_manager.worker_for_run(run_id).refresh_case_execution(run_id, case_id)
     except ValueError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
     return _case_response(_store.get_case(run_id, case_id), execution)
 
 
+@router.get("/runs/{run_id}/cases/{case_id}/logs")
+async def get_case_logs(run_id: str, case_id: str, limit: int = 200):
+    try:
+        return await deployment_run_manager.worker_for_run(run_id).get_case_logs(run_id, case_id, limit=min(max(limit, 1), 1000))
+    except ValueError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+
+
 @router.post("/runs/{run_id}/cases/{case_id}/stop")
 async def stop_case(run_id: str, case_id: str):
     try:
-        case, execution = await _worker_for_run(run_id).stop_case(run_id, case_id)
+        case, execution = await deployment_run_manager.worker_for_run(run_id).stop_case(run_id, case_id)
     except ValueError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
     return _case_response(case, execution)
@@ -142,16 +147,18 @@ async def stop_case(run_id: str, case_id: str):
 @router.post("/runs/{run_id}/cases/{case_id}/restart")
 async def restart_case(run_id: str, case_id: str):
     try:
-        case = await _worker_for_run(run_id).restart_case(run_id, case_id)
+        case = await deployment_run_manager.worker_for_run(run_id).restart_case(run_id, case_id)
     except ValueError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
     return {"case": case}
 
 
 @router.post("/runs/{run_id}/cases/{case_id}/clean")
-async def clean_case(run_id: str, case_id: str):
+async def clean_case(run_id: str, case_id: str, request: CleanCaseRequest):
     try:
-        case, execution = await _worker_for_run(run_id).clean_case(run_id, case_id)
+        case, execution = await deployment_run_manager.worker_for_run(run_id).clean_case(
+            run_id, case_id, preserve_rendered_overlay=request.preserve_rendered_overlay
+        )
     except ValueError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
     return _case_response(case, execution)

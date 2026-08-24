@@ -8,14 +8,22 @@ async function post(path, body) {
         body: JSON.stringify(body),
     });
     const payload = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(payload.error || `Request failed (${response.status})`);
+    if (!response.ok) throw new Error(payload.detail || payload.error || `Request failed (${response.status})`);
     return payload;
+}
+
+async function rebindLocalDeploymentRun(runId) {
+    const clusterSessionId = sessionStorage.getItem('prism_cluster_session_id');
+    if (!clusterSessionId) return;
+    await post(`/api/v1/deployments/runs/${encodeURIComponent(runId)}/cluster-session`, {
+        cluster_session_id: clusterSessionId,
+    });
 }
 
 export async function getRemoteDeploymentDefaults() {
     const response = await fetch('/api/remote-deploy/defaults');
     const payload = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(payload.error || `Request failed (${response.status})`);
+    if (!response.ok) throw new Error(payload.detail || payload.error || `Request failed (${response.status})`);
     return payload;
 }
 
@@ -24,6 +32,21 @@ export async function startLocalDeployment(configurations, provenance) {
         configurations,
         provenance,
     });
+}
+
+export async function startLocalEvaluation(deploymentExecutionId, options = {}) {
+    return post('/api/v1/evaluate/runs', {
+        deployment_execution_id: deploymentExecutionId,
+        cluster_session_id: sessionStorage.getItem('prism_cluster_session_id') || undefined,
+        ...options,
+    });
+}
+
+export async function getLocalEvaluationRun(runId) {
+    const response = await fetch(`/api/v1/evaluate/runs/${encodeURIComponent(runId)}`);
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(payload.detail || `Request failed (${response.status})`);
+    return payload;
 }
 
 export async function getLocalDeploymentRun(runId) {
@@ -45,21 +68,27 @@ export async function refreshLocalDeploymentCase(runId, caseId) {
 }
 
 export async function stopLocalDeploymentCase(runId, caseId) {
+    await rebindLocalDeploymentRun(runId);
     return post(`/api/v1/deployments/runs/${encodeURIComponent(runId)}/cases/${encodeURIComponent(caseId)}/stop`, {});
 }
 
 export async function restartLocalDeploymentCase(runId, caseId) {
+    await rebindLocalDeploymentRun(runId);
     return post(`/api/v1/deployments/runs/${encodeURIComponent(runId)}/cases/${encodeURIComponent(caseId)}/restart`, {});
 }
 
-export async function cleanLocalDeploymentCase(runId, caseId) {
-    return post(`/api/v1/deployments/runs/${encodeURIComponent(runId)}/cases/${encodeURIComponent(caseId)}/clean`, {});
+export async function cleanLocalDeploymentCase(runId, caseId, preserveRenderedOverlay = false) {
+    await rebindLocalDeploymentRun(runId);
+    return post(`/api/v1/deployments/runs/${encodeURIComponent(runId)}/cases/${encodeURIComponent(caseId)}/clean`, {
+        preserve_rendered_overlay: preserveRenderedOverlay,
+    });
 }
 
 export async function searchLocalDeploymentRuns(query) {
     const response = await fetch(`/api/v1/deployments/runs?query=${encodeURIComponent(query)}`);
     const payload = await response.json().catch(() => []);
     if (!response.ok) throw new Error(payload.detail || `Request failed (${response.status})`);
+    if (!Array.isArray(payload)) throw new Error('Deployment run list response is invalid');
     return payload;
 }
 

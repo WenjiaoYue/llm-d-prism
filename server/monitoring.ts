@@ -6,36 +6,11 @@
 //
 //     https://www.apache.org/licenses/LICENSE-2.0
 
-import { NextFunction, Request, Response, Router } from 'express';
-import { validateGitHubToken } from './oauth.ts';
+import { Request, Response, Router } from 'express';
 
 export const monitoringRouter = Router();
-const authorizationCache = new Map<string, { permission: string; expiresAt: number }>();
 
-async function requireMonitoringOperator(req: Request, res: Response, next: NextFunction) {
-    if (process.env.SIMULATION_ALLOW_UNAUTHENTICATED === 'true') return next();
-    const token = req.header('X-Prism-Github-Token');
-    if (!token) return res.status(401).json({ detail: 'Monitoring operator authentication is required' });
-    try {
-        const cached = authorizationCache.get(token);
-        let permission = cached?.expiresAt && cached.expiresAt > Date.now() ? cached.permission : null;
-        if (!permission) {
-            permission = (await validateGitHubToken(token)).permission;
-            authorizationCache.set(token, { permission, expiresAt: Date.now() + 60_000 });
-            if (authorizationCache.size > 256) {
-                authorizationCache.delete(authorizationCache.keys().next().value as string);
-            }
-        }
-        if (!['user', 'admin'].includes(permission)) {
-            return res.status(403).json({ detail: 'Monitoring operator permission is required' });
-        }
-        return next();
-    } catch {
-        return res.status(401).json({ detail: 'Invalid monitoring operator credentials' });
-    }
-}
-
-monitoringRouter.use('/api/monitoring', requireMonitoringOperator, async (req, res) => {
+monitoringRouter.use('/api/monitoring', async (req, res) => {
     const upstreamBase = process.env.MONITORING_API_URL
         || process.env.SIMULATION_API_URL
         || process.env.OPTIMALBENCH_URL

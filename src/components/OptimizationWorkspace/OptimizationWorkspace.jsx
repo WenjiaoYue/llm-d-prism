@@ -20,7 +20,7 @@
 import React from 'react';
 import yaml from 'js-yaml';
 import {
-    Target, Search, FlaskConical, Repeat, DollarSign, Sparkles, Rocket,
+    Target, Search, FlaskConical, DollarSign, Sparkles, Rocket,
     CheckCircle2, Circle, Loader2, ArrowRight, ArrowLeft, Cpu, ChevronRight, ChevronDown,
     Database, WandSparkles, History, Upload, FileText, Code2, Pencil, Eye, Copy, Check,
     KeyRound, Network, ShieldCheck,
@@ -32,12 +32,15 @@ import { MOCK_MODELS, MOCK_ACCELERATORS, MOCK_MACHINE_TYPES, MOCK_REGISTRY, CAND
 import { useWorkflow, STAGES, stageByView } from './workflowStore';
 import RemoteDeploymentTarget from './RemoteDeploymentTarget';
 import { cleanLocalDeploymentCase, fetchHostFingerprint, getLocalDeploymentCase, getLocalDeploymentRun, refreshLocalDeploymentCase, restartLocalDeploymentCase, searchLocalDeploymentRuns, stopLocalDeploymentCase } from './remoteDeployBackend';
-import SimulationDashboard from '../SimulationDashboard';
 
 const PROVIDED_SERVICE_CONFIGURATIONS = [
     { id: 'optimized-baseline-replica-1-tp-1', guide: 'optimized-baseline', model: 'Qwen/Qwen3-0.6B', replicas: 1, tensorParallelSize: 1 },
     { id: 'optimized-baseline-replica-2-tp-2', guide: 'optimized-baseline', model: 'Qwen/Qwen3-0.6B', replicas: 2, tensorParallelSize: 2 },
 ];
+
+const SUGGESTED_DEPLOY_YAML = {
+    filePath: 'llm-d/guides/optimized-baseline/modelserver/xpu/vllm/patch-vllm.yaml',
+};
 
 function deploymentConfigurationFromFile(fileName, text) {
     const document = yaml.load(text);
@@ -65,7 +68,6 @@ const STAGE_ICON = {
     'search-candidates': Search,
     deployment: Rocket,
     benchmark: FlaskConical,
-    simulation: Repeat,
     'performance-tco': DollarSign,
 };
 
@@ -213,23 +215,28 @@ function ProfileCard({ title, badge, children }) {
 }
 
 function LocalDeploymentRunStatus({ run }) {
-    if (!run) return null;
     const [displayRun, setDisplayRun] = React.useState(run);
     const [selectedRecordRun, setSelectedRecordRun] = React.useState(null);
     const [selectedCase, setSelectedCase] = React.useState(null);
     const [details, setDetails] = React.useState(null);
     const [loading, setLoading] = React.useState(false);
     const [error, setError] = React.useState('');
+    const [actionMessage, setActionMessage] = React.useState('');
     const [searchQuery, setSearchQuery] = React.useState('');
     const [searchResults, setSearchResults] = React.useState([]);
+    const [searching, setSearching] = React.useState(false);
+    const [hasSearched, setHasSearched] = React.useState(false);
+    const [preserveRenderedOverlay, setPreserveRenderedOverlay] = React.useState(false);
+    const displayCases = Array.isArray(displayRun?.cases) ? displayRun.cases : [];
     React.useEffect(() => {
         setDisplayRun(run);
         setSelectedRecordRun(null);
         setSelectedCase(null);
         setDetails(null);
         setError('');
+        setActionMessage('');
     }, [run?.id]);
-    const runStatus = ['succeeded', 'partially_succeeded'].includes(displayRun.status) ? 'ready' : displayRun.status === 'failed' ? 'failed' : displayRun.status === 'cleaned' ? 'neutral' : 'pending';
+    const runStatus = ['succeeded', 'partially_succeeded'].includes(displayRun?.status) ? 'ready' : displayRun?.status === 'failed' ? 'failed' : displayRun?.status === 'cleaned' ? 'neutral' : 'pending';
     const updateSelectedRun = (updatedRun, { asSelectedRecord = false } = {}) => {
         if (!asSelectedRecord && updatedRun.id === run.id) setDisplayRun(updatedRun);
         else setSelectedRecordRun(updatedRun);
@@ -244,10 +251,11 @@ function LocalDeploymentRunStatus({ run }) {
         setSelectedCase({ runId, caseId });
         setLoading(true);
         setError('');
+        setActionMessage('');
         try {
             const selectedRun = await getLocalDeploymentRun(runId);
             updateSelectedRun(selectedRun, { asSelectedRecord });
-            const deploymentCase = selectedRun.cases.find((item) => item.id === caseId);
+            const deploymentCase = (Array.isArray(selectedRun?.cases) ? selectedRun.cases : []).find((item) => item.id === caseId);
             const detail = deploymentCase?.execution_id
                 ? await refreshLocalDeploymentCase(runId, caseId)
                 : await getLocalDeploymentCase(runId, caseId);
@@ -275,34 +283,71 @@ function LocalDeploymentRunStatus({ run }) {
             setLoading(false);
         }
     };
-    const applyAction = async (action) => {
+    const applyAction = async (action, successMessage) => {
         if (!selectedCase) return;
         setLoading(true);
         setError('');
+        setActionMessage('');
         try {
             const response = await action(selectedCase.runId, selectedCase.caseId);
             setDetails(response);
             updateSelectedRun(await getLocalDeploymentRun(selectedCase.runId), {
                 asSelectedRecord: selectedCase.runId !== run.id,
             });
+            setActionMessage(successMessage);
         } catch (requestError) {
             setError(requestError instanceof Error ? requestError.message : 'Unable to update deployment case');
         } finally {
             setLoading(false);
         }
     };
-    const searchRecords = async (query) => {
-        setSearchQuery(query);
+    const searchRecords = async () => {
+        const query = searchQuery.trim();
         if (!query.trim()) {
             setSearchResults([]);
+            setHasSearched(false);
             return;
         }
+        setSearching(true);
+        setHasSearched(true);
+        setError('');
         try {
             setSearchResults(await searchLocalDeploymentRuns(query));
         } catch (requestError) {
+            setSearchResults([]);
             setError(requestError instanceof Error ? requestError.message : 'Unable to search deployment records');
+        } finally {
+            setSearching(false);
         }
     };
+    const loadLatestRecord = async () => {
+        setSearching(true);
+        setError('');
+        try {
+            const [latestRun] = await searchLocalDeploymentRuns('');
+            if (!latestRun) throw new Error('No persisted deployment records were found');
+            setDisplayRun(latestRun);
+            setSelectedRecordRun(null);
+            setSelectedCase(null);
+            setDetails(null);
+        } catch (requestError) {
+            setError(requestError instanceof Error ? requestError.message : 'Unable to load the latest deployment record');
+        } finally {
+            setSearching(false);
+        }
+    };
+    const searchForm = (results) => <>
+        <div className="mt-1 flex flex-wrap gap-2">
+        <form className="flex min-w-0 flex-1 gap-2" onSubmit={(event) => { event.preventDefault(); searchRecords(); }}>
+            <Input value={searchQuery} placeholder="Run ID, namespace, guide, or model" onChange={(event) => setSearchQuery(event.target.value)} />
+            <Button type="submit" variant="secondary" disabled={!searchQuery.trim()} isLoading={searching}><Search className="h-3.5 w-3.5" />Search</Button>
+        </form>
+        <Button type="button" variant="secondary" disabled={searching} onClick={loadLatestRecord}><RefreshCw className="h-3.5 w-3.5" />Load latest</Button>
+        </div>
+        {error && <p className="mt-2 text-xs text-red-300">{error}</p>}
+        {hasSearched && !searching && !error && results.length === 0 && <p className="mt-2 text-xs text-slate-500">No deployment records matched this run ID, namespace, guide, or model.</p>}
+        {results.length > 0 && <div className="mt-2 max-h-48 space-y-1 overflow-auto">{results.flatMap((record) => (Array.isArray(record.cases) ? record.cases : []).map((deploymentCase) => <button type="button" key={deploymentCase.id} onClick={() => selectCase(record.id, deploymentCase.id, { asSelectedRecord: true })} className="block w-full rounded border border-slate-800 bg-slate-950/60 px-2 py-1.5 text-left text-[10px] text-slate-300 hover:border-slate-700"><span className="block">{record.created_at} · Run {record.id.slice(0, 8)} · {deploymentCase.provider_ref} · {deploymentCase.status}</span><span className="block text-slate-500">{searchedCaseLabel(deploymentCase)}</span></button>))}</div>}
+    </>;
     const searchedCaseLabel = (deploymentCase) => {
         try {
             const content = JSON.parse(deploymentCase.create_request.configuration_artifacts[0]?.content || '{}');
@@ -314,14 +359,17 @@ function LocalDeploymentRunStatus({ run }) {
             return 'Configuration details unavailable';
         }
     };
+    if (!run) {
+        return <div className="mb-4 rounded-lg border border-slate-800 bg-slate-950/40 p-4"><Label>Search deployment records</Label>{searchForm(searchResults)}{selectedRecordRun && <div className="mt-3 border-t border-slate-800 pt-3"><span className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">Selected deployment record</span><div className="mt-2 space-y-1">{(Array.isArray(selectedRecordRun.cases) ? selectedRecordRun.cases : []).map((deploymentCase) => <button type="button" key={deploymentCase.id} onClick={() => selectCase(selectedRecordRun.id, deploymentCase.id, { asSelectedRecord: true })} className="block w-full rounded border border-slate-800 bg-slate-950/60 px-2 py-1.5 text-left text-[10px] text-slate-300 hover:border-slate-700"><span className="block">{deploymentCase.provider_ref} · {deploymentCase.status}</span><span className="block text-slate-500">{searchedCaseLabel(deploymentCase)}</span></button>)}</div></div>}</div>;
+    }
     return <div className="mb-4 rounded-lg border border-blue-500/20 bg-blue-500/5 p-4">
         <div className="flex flex-wrap items-center gap-2">
             <StatusChip status={runStatus} label={displayRun.status} size="sm" />
             <span className="font-mono text-xs text-slate-200">Run {displayRun.id}</span>
-            <span className="text-[10px] text-slate-500">{displayRun.cases.length} configuration{displayRun.cases.length === 1 ? '' : 's'}</span>
+            <span className="text-[10px] text-slate-500">{displayCases.length} configuration{displayCases.length === 1 ? '' : 's'}</span>
         </div>
         <div className="mt-3 space-y-2">
-            {displayRun.cases.map((deploymentCase) => {
+            {displayCases.map((deploymentCase) => {
                 const caseStatus = deploymentCase.status === 'ready' ? 'ready' : ['failed', 'cancelled'].includes(deploymentCase.status) ? 'failed' : ['stopped', 'cleaned', 'cleaned_up'].includes(deploymentCase.status) ? 'neutral' : 'pending';
                 const content = deploymentCase.create_request.configuration_artifacts[0]?.content ? JSON.parse(deploymentCase.create_request.configuration_artifacts[0].content) : {};
                 const decode = content.decode || {};
@@ -335,8 +383,8 @@ function LocalDeploymentRunStatus({ run }) {
             })}
         </div>
         {selectedRecordRun && selectedRecordRun.id !== run.id && <div className="mt-3 border-t border-slate-800 pt-3"><div className="mb-2 flex flex-wrap items-center gap-2"><span className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">Selected deployment record</span><StatusChip status={['succeeded', 'partially_succeeded'].includes(selectedRecordRun.status) ? 'ready' : selectedRecordRun.status === 'failed' ? 'failed' : selectedRecordRun.status === 'cleaned' ? 'neutral' : 'pending'} label={selectedRecordRun.status} size="xs" /><span className="font-mono text-[10px] text-slate-500">Run {selectedRecordRun.id}</span><button type="button" aria-label="Remove selected deployment record" title="Remove selected deployment record" onClick={() => { setSelectedRecordRun(null); setSelectedCase(null); setDetails(null); setError(''); }} className="ml-auto text-slate-500 hover:text-slate-300"><X className="h-3.5 w-3.5" /></button></div><div className="space-y-1">{selectedRecordRun.cases.map((deploymentCase) => <button type="button" key={deploymentCase.id} onClick={() => selectCase(selectedRecordRun.id, deploymentCase.id, { asSelectedRecord: true })} className={cn('flex w-full flex-wrap items-center gap-2 rounded-md border px-3 py-2 text-left text-xs', selectedCase?.runId === selectedRecordRun.id && selectedCase.caseId === deploymentCase.id ? 'border-blue-500/50 bg-blue-500/10' : 'border-slate-800 bg-slate-950/60 hover:border-slate-700')}><StatusChip status={deploymentCase.status === 'ready' ? 'ready' : ['failed', 'cancelled'].includes(deploymentCase.status) ? 'failed' : ['stopped', 'cleaned', 'cleaned_up'].includes(deploymentCase.status) ? 'neutral' : 'pending'} label={deploymentCase.status} size="xs" /><span className="font-mono text-slate-300">{searchedCaseLabel(deploymentCase)}</span></button>)}</div></div>}
-        {selectedCase && <div className="mt-3 rounded-md border border-slate-800 bg-slate-950/60 p-3 text-xs"><div className="mb-3 flex flex-wrap items-center justify-between gap-3"><span className="font-semibold text-slate-300">Kubernetes deployment snapshot</span><div className="flex flex-wrap gap-2"><Button type="button" size="sm" variant="secondary" disabled={loading} isLoading={loading} onClick={refresh}><RefreshCw className="h-3.5 w-3.5" />Refresh</Button><Button type="button" size="sm" variant="secondary" disabled={loading || details?.case?.status !== 'ready'} onClick={() => applyAction(stopLocalDeploymentCase)}>Stop</Button><Button type="button" size="sm" variant="secondary" disabled={loading || !['stopped', 'failed'].includes(details?.case?.status)} onClick={() => applyAction(restartLocalDeploymentCase)}>Restart</Button><Button type="button" size="sm" variant="danger" disabled={loading || ['cleaned', 'cleaned_up'].includes(details?.case?.status)} onClick={() => applyAction(cleanLocalDeploymentCase)}>Clean</Button><Button type="button" size="sm" variant="secondary" aria-label="Close deployment details" title="Close deployment details" onClick={() => { setSelectedCase(null); setDetails(null); setError(''); }}><X className="h-3.5 w-3.5" /></Button></div></div>{error && <p className="mb-3 text-red-300">{error}</p>}{loading && !details ? <p className="text-slate-500">Loading deployment details...</p> : details && <CaseDeploymentDetails details={details} />}</div>}
-        <div className="mt-4 border-t border-slate-800 pt-3"><Label>Search deployment records</Label><Input value={searchQuery} placeholder="Run ID, guide, or model" onChange={(event) => searchRecords(event.target.value)} />{searchResults.length > 0 && <div className="mt-2 max-h-48 space-y-1 overflow-auto">{searchResults.flatMap((record) => record.cases.map((deploymentCase) => <button type="button" key={deploymentCase.id} onClick={() => selectCase(record.id, deploymentCase.id, { asSelectedRecord: true })} className="block w-full rounded border border-slate-800 bg-slate-950/60 px-2 py-1.5 text-left text-[10px] text-slate-300 hover:border-slate-700"><span className="block">{record.created_at} · Run {record.id.slice(0, 8)} · {deploymentCase.provider_ref} · {deploymentCase.status}</span><span className="block text-slate-500">{searchedCaseLabel(deploymentCase)}</span></button>))}</div>}</div>
+        {selectedCase && <div className="mt-3 rounded-md border border-slate-800 bg-slate-950/60 p-3 text-xs"><div className="mb-3 flex flex-wrap items-center justify-between gap-3"><span className="font-semibold text-slate-300">Kubernetes deployment snapshot</span><div className="flex flex-wrap gap-2"><Button type="button" size="sm" variant="secondary" disabled={loading} isLoading={loading} onClick={refresh}><RefreshCw className="h-3.5 w-3.5" />Refresh</Button><Button type="button" size="sm" variant="secondary" disabled={loading || details?.case?.status !== 'ready'} onClick={() => applyAction(stopLocalDeploymentCase, 'Deployment stopped. All replicas are scaled to zero.')}>Stop</Button><Button type="button" size="sm" variant="secondary" disabled={loading || !['stopped', 'failed'].includes(details?.case?.status) && details?.execution?.status !== 'rolled_back'} onClick={() => applyAction(restartLocalDeploymentCase, 'Deployment restart has started.')}>Restart</Button><label className="flex items-center gap-1.5 text-slate-400"><input type="checkbox" checked={preserveRenderedOverlay} onChange={(event) => setPreserveRenderedOverlay(event.target.checked)} className="accent-cyan-500" />Save deployment files</label><Button type="button" size="sm" variant="danger" disabled={loading || ['cleaned', 'cleaned_up'].includes(details?.case?.status)} onClick={() => { if (window.confirm('Delete this deployment and its Kubernetes namespace? This cannot be undone.')) applyAction((runId, caseId) => cleanLocalDeploymentCase(runId, caseId, preserveRenderedOverlay), 'Deployment deleted. Kubernetes resources were cleaned up.'); }}>Delete deployment</Button><Button type="button" size="sm" variant="secondary" aria-label="Close deployment details" title="Close deployment details" onClick={() => { setSelectedCase(null); setDetails(null); setError(''); setActionMessage(''); }}><X className="h-3.5 w-3.5" /></Button></div></div>{error && <p className="mb-3 text-red-300">{error}</p>}{actionMessage && <p className="mb-3 text-emerald-300">{actionMessage}</p>}{loading && !details ? <p className="text-slate-500">Loading deployment details...</p> : details && <CaseDeploymentDetails details={details} />}</div>}
+        <div className="mt-4 border-t border-slate-800 pt-3"><Label>Search deployment records</Label>{searchForm(searchResults)}</div>
     </div>;
 }
 
@@ -509,39 +557,70 @@ function StageBody({ stageId, ctx }) {
         candidates, selectedCandidateIds, setSelectedCandidateIds,
         deployConfig, setDeployConfig, deploymentConfigurations, setDeploymentConfigurations, updateDeploymentConfiguration,
         remoteTarget, setRemoteTarget, deploymentEnvironment, setDeploymentEnvironment,
-        deployments, activeDeploymentId, setActiveDeploymentId, deploymentError, localDeploymentRun,
-        benchmarkRuns, simulationRuns, selectedBenchmarkIds, setSelectedBenchmarkIds, tco, rec,
-        handleLoadConfigurations, handleGenerateConfigurations, handleDeploy, handleBenchmark, handleSimulation, handleAnalyze,
+        deployments, activeDeploymentId, setActiveDeploymentId, deploymentError, localDeploymentRun, setLocalDeploymentRun,
+        benchmarkRuns, selectedBenchmarkIds, setSelectedBenchmarkIds, tco, rec,
+        handleLoadConfigurations, handleGenerateConfigurations, handleDeploy, handleBenchmark, handleAnalyze,
         refreshRemoteDeployment, loadRemoteDeploymentLogs, teardownRemote,
     } = ctx;
     const running = (id) => st(id) === 'running';
     const toggle = (items, value, setter) => setter(items.includes(value) ? items.filter((item) => item !== value) : [...items, value]);
     const activeDeployment = deployments.find((deployment) => deployment.id === activeDeploymentId);
     const deploymentConfiguration = deploymentConfigurations[0];
-    const configurationSourceMode = deploymentConfiguration?.sourceMode || 'provided-config';
-    const selectedProvidedIds = new Set(deploymentConfigurations
-        .filter((configuration) => configuration.sourceMode === 'provided-config' || PROVIDED_SERVICE_CONFIGURATIONS.some((item) => item.id === configuration.id))
+    const configurationSourceMode = deploymentConfiguration?.sourceMode || 'default-guide';
+    const selectedMockConfigurationIds = new Set(deploymentConfigurations
+        .filter((configuration) => configuration.sourceMode === 'provided-config')
         .map((configuration) => configuration.id));
     const [uploadError, setUploadError] = React.useState('');
     const selectConfigurationSource = (sourceMode) => {
         setUploadError('');
         if (sourceMode === 'provided-config') {
-            const provided = PROVIDED_SERVICE_CONFIGURATIONS[0];
-            setDeploymentConfigurations((current) => current.some((configuration) => selectedProvidedIds.has(configuration.id))
-                ? current.map((configuration) => ({ ...configuration, sourceMode: 'provided-config', sourceFileName: '' }))
-                : [{ ...provided, sourceMode, sourceFileName: '' }]);
+            setDeploymentConfigurations(PROVIDED_SERVICE_CONFIGURATIONS.map((configuration) => ({
+                ...configuration,
+                sourceMode: 'provided-config',
+                sourceFileName: '',
+                sourceFilePath: '',
+                sourceConfiguration: null,
+            })));
             return;
         }
-        setDeploymentConfigurations([{ ...(deploymentConfiguration || PROVIDED_SERVICE_CONFIGURATIONS[0]), sourceMode, sourceFileName: '' }]);
+        if (sourceMode === 'default-guide') {
+            setDeploymentConfigurations([{
+                id: `default-guide-${Date.now()}`,
+                guide: workload.guide || 'optimized-baseline',
+                model: workload.model,
+                replicas: 1,
+                tensorParallelSize: 1,
+                sourceMode,
+                sourceFileName: '',
+                sourceFilePath: '',
+                sourceConfiguration: null,
+            }]);
+            return;
+        }
+        if (sourceMode === 'suggested-deploy-yaml') {
+            setDeploymentConfigurations([{
+                id: `suggested-deploy-yaml-${Date.now()}`,
+                guide: workload.guide || 'optimized-baseline',
+                model: workload.model,
+                replicas: 1,
+                tensorParallelSize: 1,
+                sourceMode,
+                sourceFileName: SUGGESTED_DEPLOY_YAML.filePath.split('/').pop(),
+                sourceFilePath: SUGGESTED_DEPLOY_YAML.filePath,
+                sourceConfiguration: null,
+            }]);
+            return;
+        }
+        setDeploymentConfigurations([{ ...(deploymentConfiguration || { id: `deployment-configuration-${Date.now()}`, guide: 'optimized-baseline', model: 'Qwen/Qwen3-0.6B', replicas: 1, tensorParallelSize: 1 }), sourceMode, sourceFileName: '', sourceFilePath: '', sourceConfiguration: null }]);
     };
-    const toggleProvidedConfiguration = (selectedId) => {
-        const provided = PROVIDED_SERVICE_CONFIGURATIONS.find((item) => item.id === selectedId);
-        if (!provided) return;
+    const toggleMockConfiguration = (selectedId) => {
+        const configuration = PROVIDED_SERVICE_CONFIGURATIONS.find((item) => item.id === selectedId);
+        if (!configuration) return;
         setDeploymentConfigurations((current) => {
-            const selected = current.filter((configuration) => PROVIDED_SERVICE_CONFIGURATIONS.some((item) => item.id === configuration.id));
-            return selectedProvidedIds.has(selectedId)
-                ? selected.filter((configuration) => configuration.id !== selectedId)
-                : [...selected, { ...provided, sourceMode: 'provided-config', sourceFileName: '' }];
+            const selected = current.filter((item) => item.sourceMode === 'provided-config');
+            return selectedMockConfigurationIds.has(selectedId)
+                ? selected.filter((item) => item.id !== selectedId)
+                : [...selected, { ...configuration, sourceMode: 'provided-config', sourceFileName: '', sourceFilePath: '', sourceConfiguration: null }];
         });
     };
     const uploadDeploymentConfiguration = async (event) => {
@@ -550,7 +629,8 @@ function StageBody({ stageId, ctx }) {
         if (!file) return;
         setUploadError('');
         try {
-            setDeploymentConfigurations([{ ...deploymentConfigurationFromFile(file.name, await file.text()), id: `uploaded-configuration-${Date.now()}` }]);
+            const content = await file.text();
+            setDeploymentConfigurations([{ ...deploymentConfigurationFromFile(file.name, content), id: `uploaded-configuration-${Date.now()}`, sourceFilePath: '', sourceConfiguration: null, uploadedYaml: content }]);
         } catch (error) {
             setUploadError(error instanceof Error ? error.message : 'Unable to read the configuration file');
         }
@@ -570,6 +650,11 @@ function StageBody({ stageId, ctx }) {
                             <Input list="workflow-model-suggestions" value={workload.model} placeholder="Organization/model-name" onChange={(e) => setWorkload({ ...workload, model: e.target.value })} />
                             <datalist id="workflow-model-suggestions">{MOCK_MODELS.map((model) => <option key={model} value={model} />)}</datalist>
                             <p className="text-[10px] text-slate-500 mt-1">Enter any model ID or choose a suggestion.</p>
+                        </div>
+                        <div>
+                            <Label>Guide</Label>
+                            <Input value={workload.guide || 'optimized-baseline'} placeholder="optimized-baseline" onChange={(e) => setWorkload({ ...workload, guide: e.target.value.trim() })} />
+                            <p className="text-[10px] text-slate-500 mt-1">Used by the default Guide deployment source.</p>
                         </div>
                         <div>
                             <Label>Accelerator / XPU</Label>
@@ -718,55 +803,51 @@ function StageBody({ stageId, ctx }) {
             return (
                 <>
                     <p className="text-sm text-slate-400 mb-4">Define one or more service configurations, choose the exact machine and XPU target, then deploy each configuration as a separate service. Switch between deployed services below to inspect status.</p>
-
                     <div className="rounded-xl border border-slate-800 bg-slate-950/40 p-4 mb-4">
-                        <div className="mb-3"><h3 className="text-sm font-semibold text-slate-200">1. Configure services</h3><p className="mt-0.5 text-[10px] text-slate-500">Choose the source for one deployable service configuration.</p></div>
-                        <div className="grid grid-cols-1 gap-2 md:grid-cols-3">
-                            {[
-                                ['provided-config', 'Select provided config', 'Mock Configuration API results'],
-                                ['existing-file', 'Select from existing files', 'Configuration YAML files'],
-                                ['upload-file', 'Upload file', 'Local YAML or JSON'],
-                            ].map(([mode, label, description]) => <button key={mode} type="button" onClick={() => selectConfigurationSource(mode)} className={cn('border p-3 text-left transition-colors', configurationSourceMode === mode ? 'border-cyan-500/50 bg-cyan-500/10' : 'border-slate-800 bg-slate-900/30 hover:border-slate-700')}>
-                                <span className="block text-xs font-semibold text-slate-200">{label}</span><span className="mt-1 block text-[10px] text-slate-500">{description}</span>
-                            </button>)}
-                        </div>
-                        {configurationSourceMode === 'provided-config' && <div className="mt-3 space-y-2">{PROVIDED_SERVICE_CONFIGURATIONS.map((configuration) => <label key={configuration.id} className={cn('flex cursor-pointer items-center gap-3 border px-3 py-2 text-xs', selectedProvidedIds.has(configuration.id) ? 'border-cyan-500/40 bg-cyan-500/5 text-slate-200' : 'border-slate-800 bg-slate-900/30 text-slate-400')}><input type="checkbox" checked={selectedProvidedIds.has(configuration.id)} onChange={() => toggleProvidedConfiguration(configuration.id)} className="accent-cyan-500" /><span className="font-mono">{configuration.id}</span><span className="ml-auto text-[10px] text-slate-500">{configuration.model} · {configuration.replicas} replica · TP {configuration.tensorParallelSize}</span></label>)}</div>}
-                        {configurationSourceMode === 'existing-file' && <div className="mt-3 rounded-lg border border-dashed border-slate-700 bg-slate-900/30 px-3 py-4 text-xs text-slate-500">Selecting Configuration-generated YAML files is not supported yet.</div>}
-                        {configurationSourceMode === 'upload-file' && <div className="mt-3"><label className="flex cursor-pointer items-center justify-center gap-2 border border-dashed border-cyan-500/40 bg-cyan-500/5 px-4 py-4 text-xs text-cyan-200 hover:border-cyan-400"><Upload className="h-4 w-4" />{deploymentConfiguration?.sourceFileName ? `Replace ${deploymentConfiguration.sourceFileName}` : 'Upload local YAML or JSON'}<input type="file" accept=".yaml,.yml,.json,text/yaml,application/yaml,application/json" className="hidden" onChange={uploadDeploymentConfiguration} /></label>{uploadError && <p role="alert" className="mt-2 text-xs text-red-300">{uploadError}</p>}</div>}
-                    </div>
-
-                    <div className="rounded-xl border border-slate-800 bg-slate-950/40 p-4 mb-4">
-                        <h3 className="text-sm font-semibold text-slate-200 mb-3">2. Choose deployment node</h3>
+                        <h3 className="text-sm font-semibold text-slate-200 mb-3">1. Select deploy node from cluster</h3>
                         <RemoteDeploymentTarget
                             target={remoteTarget}
                             setTarget={setRemoteTarget}
                         />
+                        <div className="mt-4 border-t border-slate-800 pt-4">
+                            <Label>Working directory</Label>
+                            <div className="mt-1 grid grid-cols-1 gap-3 md:grid-cols-2">
+                                <div><Label>Repository path or GitHub URL</Label><Input value={deploymentEnvironment.repository} placeholder="/workspace/llm-d or https://github.com/llm-d/llm-d.git" onChange={(event) => setDeploymentEnvironment({ ...deploymentEnvironment, repository: event.target.value.trim() })} /></div>
+                                <div><Label>Branch</Label><Input value={deploymentEnvironment.branch} placeholder="main" onChange={(event) => setDeploymentEnvironment({ ...deploymentEnvironment, branch: event.target.value.trim() })} /></div>
+                            </div>
+                        </div>
                     </div>
 
                     <div className="rounded-xl border border-slate-800 bg-slate-950/40 p-4 mb-4">
-                        <h3 className="text-sm font-semibold text-slate-200 mb-3">3. Deployment source and model runtime</h3>
-                        <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                            <div><Label>Repository path or GitHub URL</Label><Input value={deploymentEnvironment.repository} placeholder="/workspace/llm-d or https://github.com/llm-d/llm-d.git" onChange={(event) => setDeploymentEnvironment({ ...deploymentEnvironment, repository: event.target.value.trim() })} /></div>
-                            <div><Label>Branch</Label><Input value={deploymentEnvironment.branch} placeholder="main" onChange={(event) => setDeploymentEnvironment({ ...deploymentEnvironment, branch: event.target.value.trim() })} /></div>
-                        </div>
+                        <h3 className="text-sm font-semibold text-slate-200 mb-3">2. Configure model runtime</h3>
+                        <div><Label>Model source</Label><div className="mt-1 inline-flex rounded-md border border-slate-800 bg-slate-950/60 p-1"><button type="button" onClick={() => setDeploymentEnvironment({ ...deploymentEnvironment, modelSource: 'download', mountPath: '', mountModelName: '' })} className={cn('rounded px-3 py-1.5 text-xs', deploymentEnvironment.modelSource === 'download' ? 'bg-blue-500/20 text-blue-100' : 'text-slate-400 hover:text-slate-200')}>Download model</button><button type="button" onClick={() => setDeploymentEnvironment({ ...deploymentEnvironment, modelSource: 'mount' })} className={cn('rounded px-3 py-1.5 text-xs', deploymentEnvironment.modelSource === 'mount' ? 'bg-blue-500/20 text-blue-100' : 'text-slate-400 hover:text-slate-200')}>Use mounted model</button></div></div>
+                        {deploymentEnvironment.modelSource === 'mount' && <div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-2"><div><Label>Model cache host path</Label><Input value={deploymentEnvironment.mountPath} placeholder="/data/models" onChange={(event) => setDeploymentEnvironment({ ...deploymentEnvironment, mountPath: event.target.value.trim() })} /></div><div><Label>Mounted model name</Label><Input value={deploymentEnvironment.mountModelName} placeholder="Qwen3-0.6B" onChange={(event) => setDeploymentEnvironment({ ...deploymentEnvironment, mountModelName: event.target.value.trim() })} /></div></div>}
                         <div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-3">
                             <div><Label>HTTP_PROXY</Label><Input value={deploymentEnvironment.httpProxy} onChange={(event) => setDeploymentEnvironment({ ...deploymentEnvironment, httpProxy: event.target.value.trim() })} /></div>
                             <div><Label>HTTPS_PROXY</Label><Input value={deploymentEnvironment.httpsProxy} onChange={(event) => setDeploymentEnvironment({ ...deploymentEnvironment, httpsProxy: event.target.value.trim() })} /></div>
                             <div><Label>NO_PROXY</Label><Input value={deploymentEnvironment.noProxy} onChange={(event) => setDeploymentEnvironment({ ...deploymentEnvironment, noProxy: event.target.value.trim() })} /></div>
                         </div>
-                        <div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-2">
-                            <div><Label>Model cache host path (optional)</Label><Input value={deploymentEnvironment.mountPath} placeholder="/data/models" onChange={(event) => setDeploymentEnvironment({ ...deploymentEnvironment, mountPath: event.target.value.trim() })} /></div>
-                            <div><Label>Mounted model name (optional)</Label><Input value={deploymentEnvironment.mountModelName} placeholder="Qwen3-0.6B" onChange={(event) => setDeploymentEnvironment({ ...deploymentEnvironment, mountModelName: event.target.value.trim() })} /></div>
-                        </div>
-                        <div className="mt-3">
-                            <Label>Model server image</Label>
-                            <div className="mt-1 inline-flex rounded-md border border-slate-800 bg-slate-950/60 p-1">
-                                <button type="button" onClick={() => setDeploymentEnvironment({ ...deploymentEnvironment, imageMode: 'use-upstream-image' })} className={cn('rounded px-3 py-1.5 text-xs', deploymentEnvironment.imageMode === 'use-upstream-image' ? 'bg-blue-500/20 text-blue-100' : 'text-slate-400 hover:text-slate-200')}>Use upstream image</button>
-                                <button type="button" onClick={() => setDeploymentEnvironment({ ...deploymentEnvironment, imageMode: 'build-from-source' })} className={cn('rounded px-3 py-1.5 text-xs', deploymentEnvironment.imageMode === 'build-from-source' ? 'bg-blue-500/20 text-blue-100' : 'text-slate-400 hover:text-slate-200')}>Build image from source</button>
-                            </div>
-                        </div>
+                        <div className="mt-3"><Label>Model server image</Label><div className="mt-1 inline-flex rounded-md border border-slate-800 bg-slate-950/60 p-1"><button type="button" onClick={() => setDeploymentEnvironment({ ...deploymentEnvironment, imageMode: 'use-upstream-image' })} className={cn('rounded px-3 py-1.5 text-xs', deploymentEnvironment.imageMode === 'use-upstream-image' ? 'bg-blue-500/20 text-blue-100' : 'text-slate-400 hover:text-slate-200')}>Use upstream image</button><button type="button" onClick={() => setDeploymentEnvironment({ ...deploymentEnvironment, imageMode: 'build-from-source' })} className={cn('rounded px-3 py-1.5 text-xs', deploymentEnvironment.imageMode === 'build-from-source' ? 'bg-blue-500/20 text-blue-100' : 'text-slate-400 hover:text-slate-200')}>Build image from source</button></div></div>
                         {deploymentEnvironment.imageMode === 'build-from-source' ? <div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-2"><div><Label>Source URL</Label><Input value={deploymentEnvironment.buildSourceUrl} placeholder="https://github.com/org/project.git" onChange={(event) => setDeploymentEnvironment({ ...deploymentEnvironment, buildSourceUrl: event.target.value.trim() })} /></div><div><Label>Target image name</Label><Input value={deploymentEnvironment.targetImageName} placeholder="registry.example.com/team/vllm:dev" onChange={(event) => setDeploymentEnvironment({ ...deploymentEnvironment, targetImageName: event.target.value.trim() })} /></div></div> : <div className="mt-3"><Label>Upstream image</Label><Input value={deploymentEnvironment.upstreamImage} placeholder="ghcr.io/llm-d/llm-d-xpu:v0.8.0" onChange={(event) => setDeploymentEnvironment({ ...deploymentEnvironment, upstreamImage: event.target.value.trim() })} /></div>}
-                        <p className="mt-2 text-[10px] text-slate-500">These are required deployment inputs shared by all services. When both cache fields are set, the model server uses <code className="font-mono text-slate-400">/model-cache/&lt;mounted model name&gt;</code>.</p>
+                    </div>
+
+                    <div className="rounded-xl border border-slate-800 bg-slate-950/40 p-4 mb-4">
+                        <div className="mb-3"><h3 className="text-sm font-semibold text-slate-200">3. Configure services</h3><p className="mt-0.5 text-[10px] text-slate-500">Choose the source for one deployable service configuration.</p></div>
+                        <div className="grid grid-cols-1 gap-2 md:grid-cols-4">
+                            {[
+                                ['default-guide', 'Use default guide', 'Use the Guide from Define Workload'],
+                                ['suggested-deploy-yaml', 'Use suggested deploy YAML', 'Suggested optimized-baseline patch-vllm.yaml'],
+                                ['provided-config', 'Use generated config', 'Mock Configuration API results'],
+                                ['upload-file', 'Upload YAML', 'Replace a Guide YAML with a local file'],
+                                ['historical-file', 'Select from historical file', 'Database-backed history'],
+                            ].map(([mode, label, description]) => <button key={mode} type="button" disabled={mode === 'historical-file'} onClick={() => selectConfigurationSource(mode)} className={cn('border p-3 text-left transition-colors', configurationSourceMode === mode ? 'border-cyan-500/50 bg-cyan-500/10' : 'border-slate-800 bg-slate-900/30 hover:border-slate-700', mode === 'historical-file' && 'cursor-not-allowed opacity-50')}>
+                                <span className="block text-xs font-semibold text-slate-200">{label}</span><span className="mt-1 block text-[10px] text-slate-500">{description}</span>
+                            </button>)}
+                        </div>
+                        {configurationSourceMode === 'default-guide' && <div className="mt-3 border border-slate-800 bg-slate-900/30 px-3 py-2 text-xs text-slate-400"><span className="font-mono text-slate-200">{deploymentConfiguration?.guide}</span><span className="ml-2 text-slate-500">{deploymentConfiguration?.model} · 1 replica · TP 1</span></div>}
+                        {configurationSourceMode === 'suggested-deploy-yaml' && <div className="mt-3 flex items-center gap-3 border border-cyan-500/40 bg-cyan-500/5 px-3 py-2 text-xs text-slate-200"><FileText className="h-4 w-4 text-cyan-300" /><span className="font-mono">{SUGGESTED_DEPLOY_YAML.filePath}</span></div>}
+                        {configurationSourceMode === 'provided-config' && <div className="mt-3 space-y-2">{PROVIDED_SERVICE_CONFIGURATIONS.map((configuration) => <label key={configuration.id} className={cn('flex cursor-pointer items-center gap-3 border px-3 py-2 text-xs', selectedMockConfigurationIds.has(configuration.id) ? 'border-cyan-500/40 bg-cyan-500/5 text-slate-200' : 'border-slate-800 bg-slate-900/30 text-slate-400')}><input type="checkbox" checked={selectedMockConfigurationIds.has(configuration.id)} onChange={() => toggleMockConfiguration(configuration.id)} className="accent-cyan-500" /><span className="font-mono">{configuration.id}</span><span className="ml-auto text-[10px] text-slate-500">{configuration.model} · {configuration.replicas} replica · TP {configuration.tensorParallelSize}</span></label>)}</div>}
+                        {configurationSourceMode === 'upload-file' && <div className="mt-3"><label className="flex cursor-pointer items-center justify-center gap-2 border border-dashed border-cyan-500/40 bg-cyan-500/5 px-4 py-4 text-xs text-cyan-200 hover:border-cyan-400"><Upload className="h-4 w-4" />{deploymentConfiguration?.sourceFileName ? `Replace ${deploymentConfiguration.sourceFileName}` : 'Upload local YAML or JSON'}<input type="file" accept=".yaml,.yml,.json,text/yaml,application/yaml,application/json" className="hidden" onChange={uploadDeploymentConfiguration} /></label>{uploadError && <p role="alert" className="mt-2 text-xs text-red-300">{uploadError}</p>}</div>}
                         <div className="mt-4 flex justify-end"><Button type="button" disabled={running('deployment')} isLoading={running('deployment')} onClick={handleDeploy}><Rocket className="h-3.5 w-3.5" />Start deploy</Button></div>
                     </div>
 
@@ -789,22 +870,6 @@ function StageBody({ stageId, ctx }) {
                     </div>
                     <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500 mb-2">Benchmark runs</h4>
                     <div className="space-y-2">{benchmarkRuns.map((run) => <div key={run.id} className="rounded-lg border border-slate-800 p-3 text-xs"><div className="flex justify-between"><span className="font-mono text-slate-200">{run.name}</span><span className="text-slate-600">{new Date(run.createdAt).toLocaleTimeString()}</span></div><div className="flex gap-3 mt-2 text-slate-400"><span>{run.measured.throughputTps} tok/s</span><span>TTFT {run.measured.ttftMs}ms</span><span>TPOT {run.measured.tpotMs}ms</span></div></div>)}{!benchmarkRuns.length && <p className="text-xs text-slate-600">No benchmark runs yet.</p>}</div>
-                </>
-            );
-
-        case 'simulation':
-            return (
-                <>
-                    <div className="rounded-lg border border-violet-500/20 bg-violet-500/5 px-4 py-3 mb-4">
-                        <div className="flex items-center gap-2 text-sm font-semibold text-violet-200"><Repeat className="w-4 h-4" /> Independent Simulation tool</div>
-                        <p className="text-xs text-slate-400 mt-1">Simulation projects behavior for a deployed service. It can run without Benchmark and is not a prerequisite for Performance & TCO.</p>
-                    </div>
-                    <div className="mb-4"><Label>Deployed service</Label><Select value={activeDeploymentId} onChange={(e) => setActiveDeploymentId(e.target.value)}><option value="">Select a ready service…</option>{deployments.map((deployment) => <option key={deployment.id} value={deployment.id}>{deployment.name} · {deployment.cluster} · {deployment.status}</option>)}</Select></div>
-                    <div className="flex justify-end mb-5">
-                        <Button variant="secondary" disabled={!activeDeploymentId || running('simulation')} isLoading={running('simulation')} onClick={handleSimulation}><Repeat className="w-3.5 h-3.5" /> Run simulation</Button>
-                    </div>
-                    <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500 mb-2">Simulation runs</h4>
-                    <div className="space-y-2">{simulationRuns.map((run) => <div key={run.id} className="rounded-lg border border-slate-800 p-3 text-xs"><div className="flex justify-between"><span className="font-mono text-slate-200">{run.deploymentName}</span><span className="text-slate-600">{new Date(run.createdAt).toLocaleTimeString()}</span></div><p className="text-slate-500 mt-1">{run.scenario}</p><div className="flex gap-3 mt-2 text-violet-300"><span>{run.projectedThroughputTps} tok/s projected</span><span>saturation @ {run.saturationConcurrency}</span></div></div>)}{!simulationRuns.length && <p className="text-xs text-slate-600">No simulation runs yet.</p>}</div>
                 </>
             );
 
@@ -833,41 +898,38 @@ export default function OptimizationStage({ stageView, onNavigateBack, onNavigat
     const ctx = useWorkflow();
     const stage = stageByView(stageView) || STAGES[0];
     const idx = STAGES.findIndex((s) => s.id === stage.id);
-    const prev = stage.id === 'benchmark' || stage.id === 'simulation'
+    const prev = stage.id === 'benchmark'
         ? stageByView('opt-deploy')
         : stage.id === 'performance-tco'
             ? stageByView('opt-benchmark')
             : STAGES[idx - 1];
     const next = stage.id === 'benchmark'
         ? stageByView('opt-performance')
-        : stage.id === 'simulation'
-            ? null
-            : STAGES[idx + 1];
+        : STAGES[idx + 1];
     const status = ctx.st(stage.id);
 
     return (
         <div className="min-h-screen pt-16">
             <WellLitHeader
                 pageTitle={stage.label}
-                badgeLabel="Deploy workflow"
+                badgeLabel="Optimization"
                 onNavigateBack={onNavigateBack}
                 onToggleMobileNav={onToggleMobileNav}
                 isPrototype
             />
 
-            <div className={cn('py-8 space-y-5', stage.id === 'simulation' ? 'w-full' : 'max-w-4xl mx-auto px-4 sm:px-6')}>
+            <div className="max-w-4xl mx-auto px-4 py-8 space-y-5 sm:px-6">
                 {/* Context strip: position in the pipeline + progress + mock tag */}
                 <div className={cn(
                     'flex flex-wrap items-center justify-between gap-3',
-                    stage.id === 'simulation' && 'mx-4 sm:mx-6 lg:ml-28 lg:mr-8',
                 )}>
                     <div className="flex items-center gap-2 text-xs text-slate-400">
-                        <button onClick={() => onNavigate?.('optimization-workspace')} className="hover:text-slate-200 cursor-pointer">Deploy workflow</button>
+                        <button onClick={() => onNavigate?.('optimization-workspace')} className="hover:text-slate-200 cursor-pointer">Optimization</button>
                         <ChevronRight className="w-3 h-3 text-slate-600" />
-                        <span className="font-mono">{stage.id === 'simulation' ? 'Simulation' : stage.parallel ? 'Independent tool' : `Step ${stage.step}`}</span>
+                        <span className="font-mono">{stage.parallel ? 'Independent tool' : `Step ${stage.step}`}</span>
                         <span className="text-slate-600">·</span>
                         <span>{stage.group}</span>
-                        {stage.parallel && stage.id !== 'simulation' && <Badge tone="violet" size="xs" className="font-mono">parallel branch</Badge>}
+                        {stage.parallel && <Badge tone="violet" size="xs" className="font-mono">parallel branch</Badge>}
                         {stage.agent && <Badge tone="info" size="xs" className="font-mono ml-1">agent?</Badge>}
                         <MockChip stepId={stage.id} />
                     </div>
@@ -880,9 +942,7 @@ export default function OptimizationStage({ stageView, onNavigateBack, onNavigat
                 </div>
 
                 {/* Stage content */}
-                {stage.id === 'simulation' ? (
-                    <SimulationDashboard embedded />
-                ) : <Panel padding="none" className="overflow-hidden">
+                <Panel padding="none" className="overflow-hidden">
                     <div className="flex items-center justify-between gap-4 px-5 py-3.5 border-b border-theme-border">
                         <h2 className="text-base font-bold text-theme-text truncate">{stage.label}</h2>
                         <StatusText status={status} />
@@ -890,13 +950,12 @@ export default function OptimizationStage({ stageView, onNavigateBack, onNavigat
                     <div className="p-5">
                         <StageBody stageId={stage.id} ctx={ctx} />
                     </div>
-                </Panel>}
+                </Panel>
 
                 {/* Guidance: previous / next */}
                 <div className={cn(
                     'rounded-2xl border bg-slate-900/40 px-4 py-3 flex flex-wrap items-center justify-between gap-3',
                     stage.parallel ? 'border-violet-500/20' : 'border-slate-800',
-                    stage.id === 'simulation' && 'mx-4 sm:mx-6 lg:ml-28 lg:mr-8',
                 )}>
                     {prev ? (
                         <Button variant="secondary" onClick={() => onNavigate?.(prev.view)}>
@@ -906,16 +965,12 @@ export default function OptimizationStage({ stageView, onNavigateBack, onNavigat
                     <span className="text-xs text-slate-500">
                         {stage.id === 'deployment' ? 'Choose either independent evaluation branch'
                             : stage.id === 'benchmark' ? 'Independent branch · output can feed Performance & TCO'
-                                : stage.id === 'simulation' ? 'No required next step'
-                                    : next ? 'Next step in the flow' : 'Final step'}
+                                : next ? 'Next step in the flow' : 'Final step'}
                     </span>
                     {stage.id === 'deployment' ? (
                         <div className="flex gap-2">
                             <Button onClick={() => onNavigate?.('opt-benchmark')}><FlaskConical className="w-3.5 h-3.5" /> Benchmark</Button>
-                            <Button variant="secondary" onClick={() => onNavigate?.('opt-simulation')}><Repeat className="w-3.5 h-3.5" /> Simulation</Button>
                         </div>
-                    ) : stage.id === 'simulation' ? (
-                        <Button onClick={() => onNavigate?.('optimization-workspace')}>Back to workflow map <ChevronRight className="w-3.5 h-3.5" /></Button>
                     ) : next ? (
                         <Button onClick={() => onNavigate?.(next.view)}>
                             {stage.parallel ? 'Analyze benchmark: ' : 'Continue: '}{next.label} <ArrowRight className="w-3.5 h-3.5" />
@@ -942,7 +997,7 @@ export function OptimizationOverview({ onNavigateBack, onNavigate, onToggleMobil
     return (
         <div className="min-h-screen pt-16">
             <WellLitHeader
-                pageTitle="Deploy Workflow"
+                pageTitle="Optimization"
                 badgeLabel="Optimization"
                 onNavigateBack={onNavigateBack}
                 onToggleMobileNav={onToggleMobileNav}
@@ -953,7 +1008,7 @@ export function OptimizationOverview({ onNavigateBack, onNavigate, onToggleMobil
                     <div className="text-sm text-slate-300 space-y-1">
                         <p className="font-semibold text-amber-300">Prototype — backend is mocked</p>
                         <p className="text-slate-400">
-                            Define → source candidates → deploy → Benchmark / Simulation → analyze Benchmark data. Each function has its own tab.
+                            Define → source candidates → deploy → Benchmark → analyze Benchmark data. Simulation is available from Optimization / Simulate & TCO.
                             Missing backends are stubbed in <code className="text-slate-300 font-mono text-xs">mockBackend.js</code>;
                             hover a stage tag to see the real backend it stands in for.
                         </p>
@@ -991,7 +1046,7 @@ export function OptimizationOverview({ onNavigateBack, onNavigate, onToggleMobil
                                 <div className="min-w-0 flex-1">
                                     <div className="flex items-center gap-2">
                                         <span className="text-[11px] font-mono text-slate-500">{s.parallel ? 'Independent tool' : `Step ${s.step}`}</span>
-                                        {s.parallel && s.id !== 'simulation' && <Badge tone="violet" size="xs" className="font-mono">parallel</Badge>}
+                                        {s.parallel && <Badge tone="violet" size="xs" className="font-mono">parallel</Badge>}
                                         {s.agent && <Badge tone="info" size="xs" className="font-mono">agent?</Badge>}
                                         <MockChip stepId={s.id} />
                                     </div>

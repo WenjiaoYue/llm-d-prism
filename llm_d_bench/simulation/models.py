@@ -61,6 +61,7 @@ class SimulationTaskCreateRequest(FrozenDomainModel):
     scenario: SimulationScenario
     backend: BackendName = "trace-replayer"
     endpoint_mode: EndpointMode = "external"
+    cluster_session_id: str | None = Field(default=None, min_length=36, max_length=36)
     endpoint_namespace: str | None = None
     endpoint_service: str | None = None
     endpoint_url: str

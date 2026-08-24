@@ -24,7 +24,9 @@ import {
     Target,
     Search,
     FlaskConical,
-    Repeat
+    Repeat,
+    Network,
+    ClipboardCheck
 } from 'lucide-react';
 import { cn } from '../utils/cn';
 
@@ -52,20 +54,19 @@ const MENU_GROUPS = [
             { id: 'regressions-analysis', label: 'Regressions & analysis', icon: Activity, view: 'regressions-analysis' },
             { id: 'benchmark-browser', label: 'Benchmark browser', icon: BarChart2, view: 'benchmark-browser' },
             { id: 'schema-browser', label: 'Schema explorer', icon: FileCode, view: 'schema-explorer', disabled: false },
-            { id: 'cluster-monitoring-stack', label: 'Observability', icon: Webcam, view: 'cluster-monitoring-stack' },
             { id: 'value-analysis', label: 'Value analysis', icon: TrendingUp, view: 'value-analysis', disabled: true }
         ]
     },
     {
         title: "Optimization",
+        optimization: true,
         items: [
-            { id: 'optimization-workspace', label: 'Deploy workflow', icon: LayoutGrid, view: 'optimization-workspace' },
-            { id: 'opt-define', label: 'Define workload', icon: Target, view: 'opt-define' },
-            { id: 'opt-search', label: 'Plan deployment', icon: Search, view: 'opt-search' },
-            { id: 'opt-deploy', label: 'Deployment', icon: Rocket, view: 'opt-deploy' },
-            { id: 'opt-benchmark', label: 'Benchmark · independent', icon: FlaskConical, view: 'opt-benchmark' },
-            { id: 'opt-simulation', label: 'Simulation · independent', icon: Repeat, view: 'opt-simulation' },
-            { id: 'opt-performance', label: 'Performance & TCO', icon: DollarSign, view: 'opt-performance' }
+            { id: 'optimization-cluster', label: 'Cluster overview', icon: Network, view: 'optimization-cluster' },
+            { id: 'cluster-monitoring-stack', label: 'Observability', icon: Webcam, view: 'cluster-monitoring-stack' },
+            { id: 'optimization-evaluate', label: 'Evaluate', icon: Search, view: 'optimization-evaluate' },
+            { id: 'optimization-explore', label: 'Explore', icon: Compass, view: 'optimization-explore' },
+            { id: 'optimization-deploy', label: 'Plan & Deploy', icon: ClipboardCheck, view: 'optimization-deploy' },
+            { id: 'optimization-simulate', label: 'Simulate & TCO', icon: FlaskConical, view: 'optimization-simulate' }
         ]
     }
 ];
@@ -128,12 +129,18 @@ const ITEM_THEMES = {
     }
 };
 
-export default function LeftNavigation({ currentView, onNavigate, isMobileOpen }) {
+export default function LeftNavigation({ currentView, onNavigate, isMobileOpen, optimizationEnabled = true, isExpanded: controlledExpanded, onExpandedChange }) {
     const sidebarRef = useRef(null);
-    const [isExpanded, setIsExpanded] = useState(() => {
+    const [uncontrolledExpanded, setUncontrolledExpanded] = useState(() => {
         const saved = localStorage.getItem('prism_sidebar_expanded');
         return saved !== null ? saved === 'true' : false;
     });
+    const isExpanded = controlledExpanded ?? uncontrolledExpanded;
+    const setIsExpanded = (nextExpanded) => {
+        const nextValue = typeof nextExpanded === 'function' ? nextExpanded(isExpanded) : nextExpanded;
+        if (controlledExpanded === undefined) setUncontrolledExpanded(nextValue);
+        onExpandedChange?.(nextValue);
+    };
 
     useEffect(() => {
         localStorage.setItem('prism_sidebar_expanded', isExpanded);
@@ -158,7 +165,7 @@ export default function LeftNavigation({ currentView, onNavigate, isMobileOpen }
         }
     };
 
-    const visibleGroups = MENU_GROUPS.map(group => ({
+    const visibleGroups = MENU_GROUPS.filter(group => !group.optimization || optimizationEnabled).map(group => ({
         ...group,
         items: group.items.filter(item => !item.disabled)
     })).filter(group => group.items.length > 0);

@@ -7,7 +7,7 @@
 //     https://www.apache.org/licenses/LICENSE-2.0
 
 async function postConfiguration(operation, body) {
-    const response = await fetch(`/api/configurations/${operation}`, {
+    const response = await fetch(`/api/v1/configurations/${operation}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),

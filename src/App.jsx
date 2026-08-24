@@ -26,7 +26,11 @@ import AgenticWorkloadsDashboard from './components/AgenticWorkloadsDashboard';
 import PrefixCacheOffloadingDashboard from './components/PrefixCacheOffloadingDashboard';
 import PdDisaggregationDashboard from './components/PdDisaggregationDashboard';
 import ClusterMonitoringStackDashboard from './components/ClusterMonitoringStack/ClusterMonitoringStackDashboard';
+import OptimizationClusterOverview from './components/OptimizationClusterOverview';
 import SubmitValidationPage from './components/DataConnections/SubmitValidationPage';
+import OptimizationEvaluateWorkspace from './components/OptimizationEvaluateWorkspaceV2';
+import OptimizationEvaluationDetails from './components/OptimizationEvaluationDetails';
+import SimulationDashboard from './components/SimulationDashboard';
 import OptimizationStage, { OptimizationOverview } from './components/OptimizationWorkspace/OptimizationWorkspace';
 import { WorkflowProvider } from './components/OptimizationWorkspace/WorkflowContext';
 
@@ -38,6 +42,7 @@ function App() {
   const mainRef = useRef(null);
   const dashboardState = useDashboardState();
   const dashboardData = useDashboardData(dashboardState.initialState, dashboardState);
+  const optimizationEnabled = import.meta.env.VITE_OPTIMIZATION_NAV !== 'false';
 
   const [stagedBundles, setStagedBundles] = useState(() => {
     try {
@@ -71,16 +76,20 @@ function App() {
     const view = params.get('view') || 'home';
     if (view === 'benchmark-comparison') return 'benchmark-browser';
     if (view === 'manage-benchmarks') return 'results-store';
-    if (view === 'simulation') return 'opt-simulation';
+    if (view === 'simulation') return 'optimization-simulate';
+    if (view === 'opt-simulation') return 'optimization-simulate';
     return view;
   });
 
   const [navigationParams, setNavigationParams] = useState(() => {
     const params = new URLSearchParams(window.location.search);
-    return { intent: params.get('intent') || null };
+    return { intent: params.get('intent') || null, evaluationId: params.get('evaluationId') || null };
   });
 
   const [isMobileNavOpen, setIsMobileNavOpen] = useState(false);
+  const [isSidebarExpanded, setIsSidebarExpanded] = useState(() => {
+    return localStorage.getItem('prism_sidebar_expanded') === 'true';
+  });
   const [bypassLoading, setBypassLoading] = useState(false);
 
   const { fetchConfig, loadAllData, enableLLMDResults, loading, isRestoringConnections, gcsProfiles, loadingTasks } = dashboardData;
@@ -115,7 +124,9 @@ function App() {
       } else if (view === 'manage-benchmarks') {
         setCurrentView('results-store');
       } else if (view === 'simulation') {
-        setCurrentView('opt-simulation');
+        setCurrentView('optimization-simulate');
+      } else if (view === 'opt-simulation') {
+        setCurrentView('optimization-simulate');
       } else {
         setCurrentView(view);
       }
@@ -154,6 +165,13 @@ function App() {
     } else {
       params.delete('intent');
       resolvedParams.intent = null;
+    }
+    if (view === 'optimization-evaluation-details' && extraParams?.evaluationId) {
+      params.set('evaluationId', extraParams.evaluationId);
+      resolvedParams.evaluationId = extraParams.evaluationId;
+    } else {
+      params.delete('evaluationId');
+      resolvedParams.evaluationId = null;
     }
     setNavigationParams(resolvedParams);
 
@@ -198,8 +216,8 @@ function App() {
   return (
     <ErrorBoundary>
       <div className="min-h-screen bg-slate-950 w-full overflow-hidden font-sans relative flex flex-col">
-        <LeftNavigation currentView={currentView} onNavigate={handleNavigate} isMobileOpen={isMobileNavOpen} />
-        <main ref={mainRef} className="flex-1 overflow-y-auto flex flex-col relative w-full h-screen">
+        <LeftNavigation currentView={currentView} onNavigate={handleNavigate} isMobileOpen={isMobileNavOpen} optimizationEnabled={optimizationEnabled} isExpanded={isSidebarExpanded} onExpandedChange={setIsSidebarExpanded} />
+        <main ref={mainRef} className={`relative flex h-screen min-w-0 flex-1 flex-col overflow-y-auto transition-[margin] duration-300 ${isSidebarExpanded ? 'md:ml-[22rem]' : 'md:ml-24'}`}>
           {/* Top Spark Progress Bar */}
           {showOverlays && (
             <div className="fixed top-0 left-0 right-0 h-1 bg-slate-900 z-[9999] pointer-events-none">
@@ -245,8 +263,13 @@ function App() {
             {currentView === 'pd-disaggregation' && <PdDisaggregationDashboard onNavigateBack={() => handleNavigate('home')} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} />}
             {currentView === 'regressions-analysis' && <RegressionsAnalysisDashboard onNavigateBack={() => handleNavigate('home')} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} />}
             {currentView === 'cluster-monitoring-stack' && <ClusterMonitoringStackDashboard onNavigateBack={() => handleNavigate('home')} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} />}
-            {currentView === 'optimization-workspace' && <OptimizationOverview onNavigateBack={() => handleNavigate('home')} onNavigate={handleNavigate} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} />}
-            {['opt-define', 'opt-search', 'opt-deploy', 'opt-benchmark', 'opt-simulation', 'opt-performance'].includes(currentView) && (
+            {currentView === 'optimization-cluster' && <OptimizationClusterOverview onNavigate={handleNavigate} />}
+            {currentView === 'optimization-evaluate' && <OptimizationEvaluateWorkspace onNavigate={handleNavigate} />}
+            {currentView === 'optimization-evaluation-details' && <OptimizationEvaluationDetails onNavigate={handleNavigate} />}
+            {currentView === 'optimization-explore' && <div className="p-8 text-center text-slate-400 mt-20">Optimization / Explore module is ready for implementation.</div>}
+            {['optimization-workspace', 'optimization-deploy'].includes(currentView) && <OptimizationOverview onNavigateBack={() => handleNavigate('home')} onNavigate={handleNavigate} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} />}
+            {currentView === 'optimization-simulate' && <SimulationDashboard onNavigateBack={() => handleNavigate('home')} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} />}
+            {['opt-define', 'opt-search', 'opt-deploy', 'opt-benchmark', 'opt-performance'].includes(currentView) && (
               <OptimizationStage stageView={currentView} onNavigateBack={() => handleNavigate('home')} onNavigate={handleNavigate} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} />
             )}
             {currentView === 'guided-analysis' && <div className="p-8 text-center text-slate-400 mt-20">Guided Analysis Coming Soon... <button onClick={() => handleNavigate('home')} className="underline ml-2 text-indigo-400">Back</button></div>}

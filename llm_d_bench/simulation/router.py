@@ -12,6 +12,7 @@ from fastapi import APIRouter, HTTPException, Query, status
 from .backends import list_backends, list_scenarios
 from .endpoints import discover_models
 from .errors import SimulationConfigurationError
+from llm_d_bench.cluster import require_active_session
 from .models import (
     BackendName,
     ModelDiscoveryRequest,
@@ -167,6 +168,8 @@ async def tasks_catalog(
 @router.post("/tasks", status_code=status.HTTP_202_ACCEPTED)
 async def create_simulation_task(request: SimulationTaskCreateRequest) -> dict[str, Any]:
     try:
+        if request.cluster_session_id:
+            require_active_session(request.cluster_session_id)
         task = await create_task(request)
         return {"task_id": task.id, "status": "queued", "task": _task_json(task)}
     except SimulationConfigurationError as error:

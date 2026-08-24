@@ -11,7 +11,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import yaml
+
 from llm_d_bench.common.hashing import stable_hash
+from llm_d_bench.configuration.service import CONFIGURATION_OUTPUT_DIR
 from llm_d_bench.deploy.providers.guide_adapter import (
     GuideAdapter,
     GuideDefinition,
@@ -241,9 +244,22 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
         if self._policy.retain_namespace_on_failure and not force:
             return {"cleaned_up": False, "retained": True, "output": "", "error": None}
         status, stdout, stderr = await self._command_runner(
-            ["kubectl", "delete", "namespace", namespace, "--wait=false"]
+            ["kubectl", "delete", "namespace", namespace, "--wait=false", "--ignore-not-found=true"]
         )
         return {"cleaned_up": status == 0, "output": stdout, "error": stderr or None}
+
+    def remove_rendered_overlay(self, artifact: GuideDeploymentArtifact) -> bool:
+        """Remove a deployment-owned overlay without touching the upstream Guide."""
+        rendered_overlay = Path(artifact.manifest_ref or "").resolve()
+        root = self._policy.rendered_overlay_root.resolve()
+        if (
+            not rendered_overlay.is_dir()
+            or not rendered_overlay.is_relative_to(root)
+            or not rendered_overlay.name.startswith("llm-d-bench-")
+        ):
+            return False
+        shutil.rmtree(rendered_overlay)
+        return True
 
     def _validate_artifact(self, artifact: GuideDeploymentArtifact) -> None:
         if artifact.guide_id != self._definition.guide_id:
@@ -266,7 +282,7 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
         if artifact.manifest_checksum != current_checksum:
             raise ValueError("artifact manifest content drift detected before deployment")
 
-    def _render_overlay(self, deployment: dict[str, int | None], model_id: str, runtime: dict[str, str]) -> Path:
+    def _render_overlay(self, deployment: dict[str, int | None], model_id: str, runtime: dict[str, Any]) -> Path:
         image = runtime["image"]
         served_model = runtime["mounted_model_path"] or model_id
         rendered_overlay = (
@@ -279,6 +295,11 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
         shutil.copytree(self._policy.overlay_path, rendered_overlay)
         patch_path = rendered_overlay / "patch-vllm.yaml"
         claim_path = rendered_overlay / "resource-claim-template.yaml"
+        source_document = runtime.get("configuration_source_document")
+        if source_document is not None:
+            (rendered_overlay / "configuration-source.yaml").write_text(
+                yaml.safe_dump(source_document, sort_keys=False), encoding="utf-8"
+            )
         patch = patch_path.read_text(encoding="utf-8")
         patch = re.sub(r"(?m)^(\s*replicas:)\s*\d+", rf"\g<1> {deployment['replicas']}", patch, count=1)
         model_argument = re.search(r'(?m)^(?P<indent>\s*)-\s+["\'](?P<model>[^"\']+)["\']$', patch)
@@ -297,7 +318,7 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
         patch = patch[:model_argument.end()] + f"\n{'\n'.join(optional_arguments)}" + patch[model_argument.end():]
         if runtime["mount_host_path"]:
             patch = self._inject_model_cache_mount(patch, runtime["mount_host_path"])
-        patch = self._inject_model_environment(patch)
+        patch = self._inject_model_environment(patch, runtime.get("environment") or {})
         patch_path.write_text(patch, encoding="utf-8")
         image_path = rendered_overlay / "kustomization.yaml"
         image_config = image_path.read_text(encoding="utf-8")
@@ -308,13 +329,15 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
             encoding="utf-8",
         )
         claim = claim_path.read_text(encoding="utf-8")
+        if not re.search(r"(?m)^\s*count:\s*\d+", claim):
+            raise ValueError("registered resource claim template is missing its card count")
         claim = re.sub(r"(?m)^(\s*count:)\s*\d+", rf"\g<1> {deployment['accelerator_count']}", claim, count=1)
         claim_path.write_text(claim, encoding="utf-8")
         return rendered_overlay.resolve()
 
     def _deployment_parameters(
         self, overrides: dict[str, Any]
-    ) -> tuple[dict[str, int | None], str, dict[str, str]]:
+    ) -> tuple[dict[str, int | None], str, dict[str, Any]]:
         """Map Configuration content to the registered Guide's render parameters."""
         model = overrides.get("model")
         decode = overrides.get("decode")
@@ -325,6 +348,20 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
         runtime = overrides.get("runtime")
         if not isinstance(runtime, dict):
             raise ValueError("configuration content requires runtime.image")
+        source_document = self._configuration_source_document(runtime)
+        source_content = source_document.get("deployable_configuration", source_document) if source_document else None
+        if source_content is not None:
+            if not isinstance(source_content, dict):
+                raise ValueError("configuration source must contain a deployable configuration object")
+            source_content = source_content.get("content", source_content)
+            if not isinstance(source_content, dict):
+                raise ValueError("configuration source content must be an object")
+            model = source_content.get("model")
+            decode = source_content.get("decode")
+            if not isinstance(model, dict) or not isinstance(model.get("name"), str) or not model["name"]:
+                raise ValueError("configuration source requires content.model.name")
+            if not isinstance(decode, dict):
+                raise ValueError("configuration source requires content.decode")
         image = runtime.get("image")
         image_mode = runtime.get("imageMode")
         if not isinstance(image, str) or not image or not isinstance(image_mode, str):
@@ -332,15 +369,10 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
         _image_parts(image)
         build_source_url = runtime.get("buildSourceUrl")
         mount_path = runtime.get("mountPath", "")
-        mount_model_name = runtime.get("mountModelName", "")
-        if not isinstance(mount_path, str) or not isinstance(mount_model_name, str):
-            raise ValueError("runtime mount values must be strings")
-        if bool(mount_path) != bool(mount_model_name):
-            raise ValueError("runtime.mountPath and runtime.mountModelName must be provided together")
+        if not isinstance(mount_path, str):
+            raise ValueError("runtime.mountPath must be a string")
         if mount_path and (not mount_path.startswith("/") or "\n" in mount_path or "\r" in mount_path):
             raise ValueError("runtime.mountPath must be an absolute host path")
-        if mount_model_name and ("/" in mount_model_name or mount_model_name in {".", ".."}):
-            raise ValueError("runtime.mountModelName must be a single directory name")
         if image_mode == "build-from-source":
             if not isinstance(build_source_url, str) or not re.fullmatch(r"https?://[^\s]+(?:\.git)?", build_source_url):
                 raise ValueError("runtime.buildSourceUrl must be an HTTP(S) Git URL")
@@ -366,9 +398,52 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
                 "image_mode": image_mode,
                 "build_source_url": build_source_url or "",
                 "mount_host_path": mount_path,
-                "mounted_model_path": f"/model-cache/{mount_model_name}" if mount_model_name else "",
+                "mounted_model_path": "/model-cache" if mount_path else "",
+                "configuration_source_document": source_document,
+                "environment": runtime.get("environment") if isinstance(runtime.get("environment"), dict) else {},
             },
         )
+
+    def _configuration_source_document(self, runtime: dict[str, Any]) -> dict[str, Any] | None:
+        source = runtime.get("configurationSource")
+        if source is None:
+            return None
+        if not isinstance(source, dict):
+            raise ValueError("runtime.configurationSource must be an object")
+        mode = source.get("mode")
+        if mode == "suggested-yaml":
+            file_path = source.get("filePath")
+            expected_path = (
+                self._policy.guide_root
+                / "guides/optimized-baseline/modelserver/xpu/vllm/patch-vllm.yaml"
+            ).resolve()
+            if file_path != "llm-d/guides/optimized-baseline/modelserver/xpu/vllm/patch-vllm.yaml" or not expected_path.is_file():
+                raise ValueError("suggested deployment YAML is not available from the registered Guide")
+            return None
+        if mode == "generated-file":
+            file_path = source.get("filePath")
+            if not isinstance(file_path, str) or not file_path.startswith("/configs/"):
+                raise ValueError("generated configuration source must use a controlled /configs path")
+            file_name = Path(file_path).name
+            if file_path != f"/configs/{file_name}" or not file_name:
+                raise ValueError("generated configuration source path is invalid")
+            path = (CONFIGURATION_OUTPUT_DIR / file_name).resolve()
+            if path.parent != CONFIGURATION_OUTPUT_DIR or not path.is_file():
+                raise ValueError("generated configuration source was not found")
+            raw = path.read_text(encoding="utf-8")
+        elif mode == "upload-yaml":
+            raw = source.get("content")
+            if not isinstance(raw, str) or not raw.strip():
+                raise ValueError("uploaded configuration source must contain YAML content")
+        else:
+            raise ValueError("unsupported configuration source mode")
+        try:
+            document = yaml.safe_load(raw)
+        except yaml.YAMLError as error:
+            raise ValueError(f"configuration source is not valid YAML: {error}") from error
+        if not isinstance(document, dict):
+            raise ValueError("configuration source must be a YAML object")
+        return document
 
     async def _build_image(self, source_url: str, target_image: str) -> None:
         docker_path = self._policy.docker_path
@@ -394,12 +469,14 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
             raise ValueError("deployment namespace is outside the guide execution allowlist")
         return namespace
 
-    def _inject_model_environment(self, patch: str) -> str:
-        if not self._policy.proxy_environment:
+    def _inject_model_environment(self, patch: str, runtime_environment: dict[str, Any]) -> str:
+        values = {**(self._policy.proxy_environment or {}), **runtime_environment}
+        values = {name: value for name, value in values.items() if isinstance(value, str) and value}
+        if not values:
             return patch
         environment = "\n".join(
             f"            - name: {name}\n              value: {value!r}"
-            for name, value in sorted(self._policy.proxy_environment.items())
+            for name, value in sorted(values.items())
         )
         marker = "          env:\n"
         if marker not in patch:

@@ -26,7 +26,7 @@ import { checkOptimalBenchSupport, searchOptimalBenchCandidates } from './candid
 import { renderConfiguration, resolveConfigurations, saveConfiguration } from './configurationBackend';
 import { loadGuideCatalog, planGuideDeployment } from './guidePlanningBackend';
 import {
-    deployRemote, getLocalDeploymentRun, getRemoteDeploymentStatus, getRemoteDeploymentLogs, searchLocalDeploymentRuns, startLocalDeployment, teardownRemoteDeployment,
+    deployRemote, getLocalDeploymentRun, getLocalEvaluationRun, getRemoteDeploymentStatus, getRemoteDeploymentLogs, searchLocalDeploymentRuns, startLocalDeployment, startLocalEvaluation, teardownRemoteDeployment,
 } from './remoteDeployBackend';
 import { STAGES, WorkflowContext } from './workflowStore';
 
@@ -96,6 +96,7 @@ function sha256Hex(value) {
 
 const DEFAULT_WORKLOAD = {
     model: MOCK_MODELS[1],
+    guide: 'optimized-baseline',
     accelerator: MOCK_ACCELERATORS[0],
     isl: 1024,
     osl: 256,
@@ -110,17 +111,21 @@ const createDeploymentConfiguration = () => ({
     model: 'Qwen/Qwen3-0.6B',
     replicas: 1,
     tensorParallelSize: 1,
+    sourceMode: 'default-guide',
 });
 
+const persistedArray = (value, fallback = []) => Array.isArray(value) ? value : fallback;
+
 const DEFAULT_REMOTE_TARGET = {
-    host: '', port: 22, username: '', authMethod: 'agent', keyPath: '', hostFingerprint: '', cards: ['0'],
+    host: '', port: 22, username: '', authMethod: 'agent', keyPath: '', hostFingerprint: '',
+    cards: ['0', '1', '2', '3', { id: '4', status: 'allocated' }, { id: '5', status: 'allocated' }, { id: '6', status: 'allocated' }, { id: '7', status: 'allocated' }],
     nodeSelection: 'current-server',
 };
 
 const DEFAULT_DEPLOYMENT_ENVIRONMENT = {
     repository: '/root/wenxin/llm-d', branch: 'tpc-llmdbench',
     httpProxy: 'http://proxy.ims.intel.com:911', httpsProxy: 'http://proxy.ims.intel.com:911',
-    noProxy: 'intel.com,.intel.com,localhost,127.0.0.1', mountPath: '', mountModelName: '',
+    noProxy: 'intel.com,.intel.com,localhost,127.0.0.1', modelSource: 'download', mountPath: '', mountModelName: '',
     imageMode: 'use-upstream-image', upstreamImage: 'ghcr.io/llm-d/llm-d-xpu:v0.8.0', buildSourceUrl: '', targetImageName: '',
 };
 
@@ -246,7 +251,7 @@ export function WorkflowProvider({ children }) {
         ...(persisted.status || {}),
         'define-workload': isValidWorkload(initialWorkload) ? 'done' : 'idle',
     });
-    const [candidateSourceIds, setCandidateSourceIds] = useState(persisted.candidateSourceIds || []);
+    const [candidateSourceIds, setCandidateSourceIds] = useState(() => persistedArray(persisted.candidateSourceIds));
     const [candidateSearchConfig, setCandidateSearchConfig] = useState({
         totalGpus: 8, aicSystemName: 'b60', aicBackendName: 'vllm', aicDatabaseMode: 'SILICON',
         maxCandidatesPerMode: 3, ...(persisted.candidateSearchConfig || {}),
@@ -266,12 +271,12 @@ export function WorkflowProvider({ children }) {
         decodeTp: 1, decodeReplicas: 2, decodeBatchSize: 64,
         yamlText: '', yamlFilename: '', ...(persisted.manualCandidate || {}),
     });
-    const [candidates, setCandidates] = useState(persisted.candidates || null);
-    const [sourceConfigurations, setSourceConfigurations] = useState(persisted.sourceConfigurations || []);
+    const [candidates, setCandidates] = useState(() => Array.isArray(persisted.candidates) ? persisted.candidates : null);
+    const [sourceConfigurations, setSourceConfigurations] = useState(() => persistedArray(persisted.sourceConfigurations));
     const [configurationPhase, setConfigurationPhase] = useState('idle');
     const configurationLoadId = useRef(0);
     const initialConfigurationLoadStarted = useRef(false);
-    const [selectedCandidateIds, setSelectedCandidateIds] = useState(persisted.selectedCandidateIds || []);
+    const [selectedCandidateIds, setSelectedCandidateIds] = useState(() => persistedArray(persisted.selectedCandidateIds));
     const [candidateSearchError, setCandidateSearchError] = useState('');
     const [candidateSupport, setCandidateSupport] = useState(null);
     const [candidateSupportError, setCandidateSupportError] = useState('');
@@ -284,22 +289,30 @@ export function WorkflowProvider({ children }) {
             ? persisted.deployConfig.accelerator
             : 'Intel Data Center GPU Max 1550',
     });
-    const [deploymentConfigurations, setDeploymentConfigurations] = useState(() => (
-        persisted.deploymentConfigurations?.length ? persisted.deploymentConfigurations : [createDeploymentConfiguration()]
-    ));
-    const [remoteTarget, setRemoteTarget] = useState({ ...DEFAULT_REMOTE_TARGET, ...(persisted.remoteTarget || {}) });
+    const [deploymentConfigurations, setDeploymentConfigurations] = useState(() => {
+        const configurations = persistedArray(persisted.deploymentConfigurations);
+        return configurations.length ? configurations : [createDeploymentConfiguration()];
+    });
+    const [remoteTarget, setRemoteTarget] = useState(() => {
+        const savedTarget = persisted.remoteTarget || {};
+        const cards = savedTarget.cards?.length === 1 && savedTarget.cards[0] === '0'
+            ? DEFAULT_REMOTE_TARGET.cards
+            : savedTarget.cards || DEFAULT_REMOTE_TARGET.cards;
+        return { ...DEFAULT_REMOTE_TARGET, ...savedTarget, cards };
+    });
     const [deploymentEnvironment, setDeploymentEnvironment] = useState({
         ...DEFAULT_DEPLOYMENT_ENVIRONMENT, ...(persisted.deploymentEnvironment || {}),
     });
-    const [deployments, setDeployments] = useState(persisted.deployments || []);
+    const [deployments, setDeployments] = useState(() => persistedArray(persisted.deployments));
     const [activeDeploymentId, setActiveDeploymentId] = useState(persisted.activeDeploymentId || '');
-    const [benchmarkRuns, setBenchmarkRuns] = useState(persisted.benchmarkRuns || []);
-    const [simulationRuns, setSimulationRuns] = useState(persisted.simulationRuns || []);
-    const [selectedBenchmarkIds, setSelectedBenchmarkIds] = useState(persisted.selectedBenchmarkIds || []);
+    const [benchmarkRuns, setBenchmarkRuns] = useState(() => persistedArray(persisted.benchmarkRuns));
+    const [simulationRuns, setSimulationRuns] = useState(() => persistedArray(persisted.simulationRuns));
+    const [selectedBenchmarkIds, setSelectedBenchmarkIds] = useState(() => persistedArray(persisted.selectedBenchmarkIds));
     const [tco, setTco] = useState(persisted.tco || null);
     const [rec, setRec] = useState(persisted.rec || null);
     const [deploymentError, setDeploymentError] = useState('');
     const [localDeploymentRun, setLocalDeploymentRun] = useState(persisted.localDeploymentRun || null);
+    const setStep = useCallback((id, s) => setStatus((prev) => ({ ...prev, [id]: s })), []);
 
     useEffect(() => {
         let cancelled = false;
@@ -319,6 +332,40 @@ export function WorkflowProvider({ children }) {
     }, []);
 
     useEffect(() => {
+        const activeRuns = benchmarkRuns.filter((run) => ['queued', 'running'].includes(run.status));
+        if (!activeRuns.length) return undefined;
+        let cancelled = false;
+        const refresh = async () => {
+            const updates = await Promise.all(activeRuns.map(async (run) => {
+                try {
+                    const evaluation = await getLocalEvaluationRun(run.id);
+                    const metrics = evaluation.metrics || {};
+                    return {
+                        ...run,
+                        status: evaluation.status,
+                        output: evaluation.output,
+                        measured: {
+                            ttftMs: metrics.ttft_ms,
+                            tpotMs: metrics.tpot_ms,
+                            throughputTps: metrics.throughput_tps,
+                            errorRate: evaluation.status === 'failed' ? 100 : 0,
+                        },
+                    };
+                } catch {
+                    return run;
+                }
+            }));
+            if (!cancelled) {
+                setBenchmarkRuns((current) => current.map((run) => updates.find((update) => update.id === run.id) || run));
+                if (updates.some((run) => run.status === 'succeeded')) setStep('benchmark', 'done');
+            }
+        };
+        refresh();
+        const timer = window.setInterval(refresh, 5_000);
+        return () => { cancelled = true; window.clearInterval(timer); };
+    }, [benchmarkRuns, setStep]);
+
+    useEffect(() => {
         try {
             localStorage.setItem(STORAGE_KEY, JSON.stringify({
                 workload, status, candidateSourceIds, candidateSearchConfig, manualCandidate, sourceConfigurations, candidates, selectedCandidateIds,
@@ -335,8 +382,6 @@ export function WorkflowProvider({ children }) {
         guideSelection, planningResult, deploymentConfigurations,
         deployConfig, deployments, activeDeploymentId, localDeploymentRun, benchmarkRuns, simulationRuns,
         selectedBenchmarkIds, tco, rec, remoteTarget, deploymentEnvironment]);
-
-    const setStep = useCallback((id, s) => setStatus((prev) => ({ ...prev, [id]: s })), []);
 
     useEffect(() => {
         if (!localDeploymentRun) return undefined;
@@ -359,12 +404,19 @@ export function WorkflowProvider({ children }) {
 
     useEffect(() => {
         let cancelled = false;
-        searchLocalDeploymentRuns('').then((runs) => {
-            if (!cancelled && runs[0]) setLocalDeploymentRun(runs[0]);
-        }).catch(() => {
-            // Keep the persisted run when the local Deploy API is unavailable.
-        });
-        return () => { cancelled = true; };
+        const synchronizeLatestRun = () => {
+            searchLocalDeploymentRuns('').then((runs) => {
+                if (!cancelled && runs[0]) setLocalDeploymentRun(runs[0]);
+            }).catch(() => {
+                // Keep the persisted run when the local Deploy API is unavailable.
+            });
+        };
+        synchronizeLatestRun();
+        const timer = window.setInterval(synchronizeLatestRun, 30_000);
+        return () => {
+            cancelled = true;
+            window.clearInterval(timer);
+        };
     }, []);
     const addDeploymentConfiguration = useCallback(() => {
         setDeploymentConfigurations((previous) => [...previous, createDeploymentConfiguration()]);
@@ -397,9 +449,12 @@ export function WorkflowProvider({ children }) {
             .then((catalog) => {
                 if (!active) return;
                 setGuideCatalog(catalog);
-                const selectedGuide = catalog.guides?.find((item) => item.id === guideSelection.guide) || catalog.guides?.[0];
-                const selectedAccelerator = selectedGuide?.accelerators.find((item) => item.id === guideSelection.accelerator) || selectedGuide?.accelerators[0];
-                const selectedModelServer = selectedAccelerator?.modelServers.find((item) => item.id === guideSelection.modelServer) || selectedAccelerator?.modelServers[0];
+                const guides = persistedArray(catalog.guides);
+                const selectedGuide = guides.find((item) => item.id === guideSelection.guide) || guides[0];
+                const accelerators = persistedArray(selectedGuide?.accelerators);
+                const selectedAccelerator = accelerators.find((item) => item.id === guideSelection.accelerator) || accelerators[0];
+                const modelServers = persistedArray(selectedAccelerator?.modelServers);
+                const selectedModelServer = modelServers.find((item) => item.id === guideSelection.modelServer) || modelServers[0];
                 if (selectedGuide && selectedAccelerator && selectedModelServer) {
                     setGuideSelection({ guide: selectedGuide.id, accelerator: selectedAccelerator.id, modelServer: selectedModelServer.id });
                 }
@@ -648,8 +703,8 @@ export function WorkflowProvider({ children }) {
             if (!plans.length) {
                 throw new Error('Select at least one provided configuration before deployment');
             }
-            if (plans.some((configuration) => configuration.sourceMode === 'existing-file' || (configuration.sourceMode === 'upload-file' && !configuration.sourceFileName))) {
-                throw new Error('Select a provided configuration or upload a local configuration file before deployment');
+            if (plans.some((configuration) => configuration.sourceMode === 'upload-file' && (!configuration.sourceFileName || !configuration.uploadedYaml))) {
+                throw new Error('Upload a local YAML file before deployment');
             }
             if (plans.some((configuration) => !configuration.guide.trim() || !configuration.model.trim() || !Number.isInteger(configuration.replicas) || configuration.replicas < 1 || !Number.isInteger(configuration.tensorParallelSize) || configuration.tensorParallelSize < 1)) {
                 throw new Error('Every configuration requires a guide, model, replicas, and TP greater than zero');
@@ -657,9 +712,9 @@ export function WorkflowProvider({ children }) {
             if (!deploymentEnvironment.repository || !deploymentEnvironment.branch || !deploymentEnvironment.httpProxy || !deploymentEnvironment.httpsProxy || !deploymentEnvironment.noProxy) {
                 throw new Error('Deployment source and model runtime environment are required');
             }
-            if (Boolean(deploymentEnvironment.mountPath) !== Boolean(deploymentEnvironment.mountModelName)) {
-                throw new Error('Model cache host path and mounted model name must be provided together');
-            }
+            const useMountedModel = Boolean(
+                deploymentEnvironment.mountPath && deploymentEnvironment.mountModelName
+            );
             const image = deploymentEnvironment.imageMode === 'build-from-source'
                 ? deploymentEnvironment.targetImageName
                 : deploymentEnvironment.upstreamImage;
@@ -677,8 +732,15 @@ export function WorkflowProvider({ children }) {
                     runtime: {
                         image,
                         imageMode: deploymentEnvironment.imageMode,
-                        mountPath: deploymentEnvironment.mountPath,
-                        mountModelName: deploymentEnvironment.mountModelName,
+                        ...(configuration.sourceMode === 'suggested-deploy-yaml'
+                            ? { configurationSource: { mode: 'suggested-yaml', filePath: configuration.sourceFilePath } }
+                            : {}),
+                        ...(configuration.sourceMode === 'upload-file'
+                            ? { configurationSource: { mode: 'upload-yaml', fileName: configuration.sourceFileName, content: configuration.uploadedYaml } }
+                            : {}),
+                        ...(useMountedModel
+                            ? { mountPath: deploymentEnvironment.mountPath, mountModelName: deploymentEnvironment.mountModelName }
+                            : {}),
                         ...(deploymentEnvironment.imageMode === 'build-from-source'
                             ? { buildSourceUrl: deploymentEnvironment.buildSourceUrl }
                             : {}),
@@ -697,6 +759,8 @@ export function WorkflowProvider({ children }) {
             const run = await startLocalDeployment(configurations, {
                 deployment_source: deploymentEnvironment,
                 cluster_node: remoteTarget.nodeSelection,
+                cluster_session_id: sessionStorage.getItem('prism_cluster_session_id') || undefined,
+                cluster_server_id: sessionStorage.getItem('prism_cluster_server_id') || undefined,
             });
             setLocalDeploymentRun(run);
             setStep('deployment', 'done');
@@ -728,6 +792,31 @@ export function WorkflowProvider({ children }) {
     }, [remoteTarget]);
 
     const handleBenchmark = useCallback(async () => {
+        const readyCase = localDeploymentRun?.cases?.find((item) => item.status === 'ready' && item.execution_id);
+        if (readyCase) {
+            setStep('benchmark', 'running');
+            try {
+                const evaluation = await startLocalEvaluation(readyCase.execution_id);
+                const result = {
+                    id: evaluation.id,
+                    name: `llm-d-benchmark ${evaluation.workload}`,
+                    deploymentId: readyCase.execution_id,
+                    deploymentName: evaluation.deployment_execution_id,
+                    createdAt: evaluation.created_at,
+                    measured: {},
+                    totalGpus: 0,
+                    status: evaluation.status,
+                    output: null,
+                };
+                setBenchmarkRuns((previous) => [result, ...previous]);
+                setSelectedBenchmarkIds([result.id]);
+                return;
+            } catch (error) {
+                setStep('benchmark', 'idle');
+                setDeploymentError(error instanceof Error ? error.message : 'Unable to run benchmark');
+                return;
+            }
+        }
         const deployment = deployments.find((item) => item.id === activeDeploymentId);
         if (!deployment) return;
         setStep('benchmark', 'running');
@@ -745,7 +834,7 @@ export function WorkflowProvider({ children }) {
         setBenchmarkRuns((previous) => [...results, ...previous]);
         setSelectedBenchmarkIds(results.map((result) => result.id));
         setStep('benchmark', 'done');
-    }, [deployments, activeDeploymentId, candidates, setStep]);
+    }, [localDeploymentRun, deployments, activeDeploymentId, candidates, setStep]);
 
     const handleSimulation = useCallback(async () => {
         const deployment = deployments.find((item) => item.id === activeDeploymentId);

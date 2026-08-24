@@ -14,6 +14,9 @@ from pathlib import Path
 
 from llm_d_bench.common.hashing import stable_hash
 from llm_d_bench.deploy.service import GuideAdapterDeploymentService
+from llm_d_bench.deploy.providers.baseline_vllm import BaselineVllmAdapter
+from llm_d_bench.deploy.providers.pd_disaggregation import PdDisaggregationAdapter
+from llm_d_bench.deploy.providers.helm_kustomize import HelmKustomizeGuideAdapter, HelmKustomizeGuideDescriptor
 from llm_d_bench.deploy.providers.guide_adapter import GuideDefinition
 from llm_d_bench.deploy.providers.guide_catalog import GuideCatalog
 from llm_d_bench.deploy.providers.kubernetes import KubernetesExecutionPolicy, KubernetesGuideAdapter
@@ -85,7 +88,7 @@ DEFAULT_RUNTIME_ENVIRONMENT = {
     "LLM_D_BENCH_HELM_PATH": "/usr/local/bin/helm",
     "LLM_D_BENCH_DOCKER_PATH": "/usr/bin/docker",
     "LLM_D_BENCH_NAMESPACE_PREFIX": "llmd-",
-    "LLM_D_BENCH_READINESS_TIMEOUT_SECONDS": "300",
+    "LLM_D_BENCH_READINESS_TIMEOUT_SECONDS": "900",
     "LLM_D_BENCH_KUBECTL_TIMEOUT_SECONDS": "300",
     "LLM_D_BENCH_RETAIN_NAMESPACE_ON_FAILURE": "true",
     "HTTP_PROXY": "http://proxy.ims.intel.com:911",
@@ -138,6 +141,7 @@ class RuntimeEnvironment:
     readiness_timeout_seconds: int
     command_timeout_seconds: int
     model_environment: dict[str, str]
+    kubeconfig: str | None
 
     @classmethod
     def from_environment(cls, environ: Mapping[str, str] | None = None) -> RuntimeEnvironment | None:
@@ -165,20 +169,22 @@ class RuntimeEnvironment:
             docker_path=docker_path,
             namespace_prefix=namespace_prefix,
             retain_namespace_on_failure=_enabled(values, "LLM_D_BENCH_RETAIN_NAMESPACE_ON_FAILURE"),
-            readiness_timeout_seconds=_positive_integer(values, "LLM_D_BENCH_READINESS_TIMEOUT_SECONDS", 300),
+            readiness_timeout_seconds=_positive_integer(values, "LLM_D_BENCH_READINESS_TIMEOUT_SECONDS", 900),
             command_timeout_seconds=_positive_integer(values, "LLM_D_BENCH_KUBECTL_TIMEOUT_SECONDS", 120),
             model_environment=_model_environment(values),
+            kubeconfig=values.get("KUBECONFIG") or None,
         )
 
 
 class RestrictedKubectlRunner:
     """Run only the command shapes required by the registered Kubernetes adapter."""
 
-    def __init__(self, kubectl_path: Path, namespace_prefix: str, timeout_seconds: int = 120) -> None:
+    def __init__(self, kubectl_path: Path, namespace_prefix: str, timeout_seconds: int = 120, kubeconfig: str | None = None) -> None:
         self._kubectl_path = kubectl_path
         self._namespace_prefix = namespace_prefix
         self._restored_namespaces: set[str] = set()
         self._timeout_seconds = timeout_seconds
+        self._environment = {**os.environ, "KUBECONFIG": kubeconfig} if kubeconfig else None
         self._evidence: list[CommandEvidence] = []
 
     def register_restored_namespace(self, namespace: str) -> None:
@@ -192,6 +198,7 @@ class RestrictedKubectlRunner:
         process = await asyncio.create_subprocess_exec(
             str(self._kubectl_path),
             *command[1:],
+            env=self._environment,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
@@ -222,9 +229,10 @@ class RestrictedKubectlRunner:
             ("kubectl", "create", "namespace"),
             ("kubectl", "delete", "namespace"),
         } and len(command) == 4
-        is_async_namespace_delete = namespace_operation == ("kubectl", "delete", "namespace") and command[4:] == [
-            "--wait=false"
-        ]
+        is_async_namespace_delete = namespace_operation == ("kubectl", "delete", "namespace") and command[4:] in (
+            ["--wait=false"],
+            ["--wait=false", "--ignore-not-found=true"],
+        )
         is_namespace_command = is_namespace_command or is_async_namespace_delete
         namespace = command[3] if is_namespace_command else _argument_after(command, "--namespace")
         if namespace is None or not self.allows_namespace(namespace) or namespace == self._namespace_prefix:
@@ -239,17 +247,35 @@ class RestrictedKubectlRunner:
         }
         if tuple(command) in diagnostics_commands:
             return
+        is_modelserver_pod_lookup = (
+            command[:5] == ["kubectl", "get", "pods", "--namespace", namespace]
+            and command[5:7] == ["-l", "llm-d.ai/role=decode"]
+            and command[7:] == ["-o", "jsonpath={.items[*].metadata.name}"]
+        )
+        if is_modelserver_pod_lookup:
+            return
+        is_pod_modelserver_logs = (
+            command[:4] == ["kubectl", "logs", "--namespace", namespace]
+            and command[5:] in (
+                ["-c", "modelserver", "--tail=120"],
+                ["-c", "modelserver", "--previous", "--tail=120"],
+            )
+        )
+        if is_pod_modelserver_logs:
+            return
         allowed = {
             ("apply", "--namespace"),
             ("get", "service"),
             ("rollout", "status"),
             ("rollout", "undo"),
             ("set", "env"),
-            ("scale", "deployment"),
             ("create", "namespace"),
             ("delete", "namespace"),
         }
-        if tuple(command[1:3]) not in allowed:
+        is_deployment_scale = (
+            len(command) > 2 and command[1] == "scale" and command[2].startswith("deployment/")
+        )
+        if tuple(command[1:3]) not in allowed and not is_deployment_scale:
             raise RuntimeConfigurationError("Kubernetes command operation is outside the configured allowlist")
 
     def _record_evidence(self, command: list[str], status: int, output: str, *, timed_out: bool = False) -> None:
@@ -280,8 +306,9 @@ class RegisteredGuideCommandRunner:
         guide: RegisteredGuideRuntime,
         timeout_seconds: int,
         rendered_overlay_root: Path,
+        kubeconfig: str | None = None,
     ) -> None:
-        self._kubectl = RestrictedKubectlRunner(kubectl_path, namespace_prefix, timeout_seconds)
+        self._kubectl = RestrictedKubectlRunner(kubectl_path, namespace_prefix, timeout_seconds, kubeconfig)
         self._helm_path = helm_path
         self._namespace_prefix = namespace_prefix
         self._guide = guide
@@ -304,6 +331,7 @@ class RegisteredGuideCommandRunner:
         process = await asyncio.create_subprocess_exec(
             str(self._helm_path),
             *command[1:],
+            env=self._kubectl._environment,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
@@ -385,8 +413,8 @@ class RegisteredGuideCommandRunner:
             "python",
             "-c",
             (
-                "from urllib.request import urlopen; "
-                f"response = urlopen({endpoint_url!r} + '/v1/models', timeout=15); "
+                "from urllib.request import ProxyHandler, build_opener; "
+                f"response = build_opener(ProxyHandler({{}})).open({endpoint_url!r} + '/v1/models', timeout=15); "
                 "assert response.status == 200"
             ),
         ]
@@ -495,7 +523,12 @@ def build_deployment_service_from_environment(
     if settings is None:
         return None
 
-    catalog = GuideCatalog([_build_optimized_baseline_provider(settings)])
+    catalog = GuideCatalog([
+        _build_optimized_baseline_provider(settings),
+        _build_baseline_vllm_provider(settings),
+        _build_pd_disaggregation_provider(settings),
+        _build_tiered_prefix_cache_provider(settings),
+    ])
     return GuideAdapterDeploymentService(catalog, build_namespace_factory(settings.namespace_prefix)), catalog
 
 
@@ -542,6 +575,7 @@ def _build_optimized_baseline_provider(settings: RuntimeEnvironment) -> Optimize
         guide,
         max(settings.command_timeout_seconds, settings.readiness_timeout_seconds),
         rendered_overlay_root,
+        settings.kubeconfig,
     )
     return OptimizedBaselineGuideAdapter(
         definition,
@@ -567,6 +601,69 @@ def _build_optimized_baseline_provider(settings: RuntimeEnvironment) -> Optimize
     )
 
 
+def _build_baseline_vllm_provider(settings: RuntimeEnvironment) -> BaselineVllmAdapter:
+    runner = RestrictedKubectlRunner(
+        settings.kubectl_path,
+        settings.namespace_prefix,
+        max(settings.command_timeout_seconds, settings.readiness_timeout_seconds),
+        settings.kubeconfig,
+    )
+    return BaselineVllmAdapter(runner, settings.namespace_prefix, settings.readiness_timeout_seconds, settings.docker_path)
+
+
+def _build_pd_disaggregation_provider(settings: RuntimeEnvironment) -> PdDisaggregationAdapter:
+    if settings.helm_path is None:
+        raise RuntimeConfigurationError("LLM_D_BENCH_HELM_PATH is required for the pd-disaggregation provider")
+    runner = RestrictedKubectlRunner(
+        settings.kubectl_path,
+        settings.namespace_prefix,
+        max(settings.command_timeout_seconds, settings.readiness_timeout_seconds),
+        settings.kubeconfig,
+    )
+    guide_root = settings.manifest_root / "llm-d"
+    if not guide_root.is_dir():
+        guide_root = settings.manifest_root
+    return PdDisaggregationAdapter(
+        runner, guide_root, settings.namespace_prefix, settings.readiness_timeout_seconds,
+        settings.helm_path, settings.kubeconfig,
+    )
+
+
+def _build_tiered_prefix_cache_provider(settings: RuntimeEnvironment) -> HelmKustomizeGuideAdapter:
+    if settings.helm_path is None:
+        raise RuntimeConfigurationError("LLM_D_BENCH_HELM_PATH is required for tiered-prefix-cache")
+    guide_root = settings.manifest_root / "llm-d"
+    if not guide_root.is_dir():
+        guide_root = settings.manifest_root
+    descriptor = HelmKustomizeGuideDescriptor(
+        guide_id="tiered-prefix-cache",
+        guide_root=guide_root,
+        variants={
+            "base": guide_root / "guides/tiered-prefix-cache/modelserver/xpu/vllm/base",
+            "native/cpu/base": guide_root / "guides/tiered-prefix-cache/modelserver/xpu/vllm/native/cpu/base",
+        },
+        default_variant="native/cpu/base",
+        router_chart="oci://ghcr.io/llm-d/charts/llm-d-router-standalone",
+        router_version="v0.9.0",
+        router_values=(
+            guide_root / "guides/recipes/router/base.values.yaml",
+            guide_root / "guides/tiered-prefix-cache/router/tiered-prefix-cache-cpu.values.yaml",
+        ),
+        release_name="tiered-prefix-cache",
+        readiness_deployments=("xpu-vllm-decode",),
+        endpoint_service="tiered-prefix-cache-epp",
+        endpoint_port=80,
+    )
+    runner = RestrictedKubectlRunner(
+        settings.kubectl_path, settings.namespace_prefix,
+        max(settings.command_timeout_seconds, settings.readiness_timeout_seconds), settings.kubeconfig,
+    )
+    return HelmKustomizeGuideAdapter(
+        descriptor, runner, settings.kubectl_path, settings.helm_path,
+        settings.namespace_prefix, settings.readiness_timeout_seconds, settings.kubeconfig,
+    )
+
+
 def build_namespace_factory(namespace_prefix: str):
     """Build DNS-safe namespaces unique to one Guide deployment request."""
     def namespace_factory(request) -> str:
@@ -574,8 +671,9 @@ def build_namespace_factory(namespace_prefix: str):
         artifact = request.configuration_artifacts[0]
         content = json.loads(artifact.content or "{}")
         decode = content.get("decode") if isinstance(content, dict) else {}
-        replicas = int(decode.get("replicaCount", 1)) if isinstance(decode, dict) else 1
-        tensor_parallelism = int(decode.get("tensorParallelSize", 1)) if isinstance(decode, dict) else 1
+        prefill = content.get("prefill") if isinstance(content, dict) else {}
+        replicas = int(decode.get("replicaCount", prefill.get("replicaCount", 1))) if isinstance(decode, dict) and isinstance(prefill, dict) else 1
+        tensor_parallelism = int(decode.get("tensorParallelSize", prefill.get("tensorParallelSize", 1))) if isinstance(decode, dict) and isinstance(prefill, dict) else 1
         timestamp = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S%f")
         suffix = f"-{replicas}-{tensor_parallelism}-{timestamp}"
         available_guide_length = 63 - len(namespace_prefix) - len(suffix)

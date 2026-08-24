@@ -8,7 +8,16 @@ export default defineConfig({
   envPrefix: ['VITE_', 'REACT_APP_'],
   server: {
     proxy: {
-      // Proxy all API requests to the local Express backend
+      '/api/auth': {
+        target: process.env.VITE_AUTH_PROXY_TARGET || 'http://localhost:3000',
+        changeOrigin: true,
+        secure: false,
+      },
+      '/api/cluster-overview': {
+        target: process.env.VITE_AUTH_PROXY_TARGET || 'http://localhost:3000',
+        changeOrigin: true,
+        secure: false,
+      },
       '/api': {
         target: process.env.VITE_API_PROXY_TARGET || 'http://localhost:3000',
         changeOrigin: true,

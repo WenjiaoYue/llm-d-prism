@@ -4,16 +4,31 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import random
 import re
 import shutil
 import subprocess
+from dataclasses import dataclass
 from typing import Any
+from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Query
 
+from llm_d_bench.cluster import deployment_runtime_overrides, require_active_session
+
 router = APIRouter(prefix="/api/cluster", tags=["cluster"])
-_port_forwards: dict[int, subprocess.Popen[bytes]] = {}
+
+
+@dataclass
+class PortForward:
+    id: str
+    session_id: str | None
+    process: asyncio.subprocess.Process
+    local_port: int
+
+
+_port_forwards: dict[str, PortForward] = {}
 _RESOURCE_NAME = re.compile(r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")
 
 
@@ -23,7 +38,7 @@ def _validate_resource_name(value: str, field: str) -> str:
     return value
 
 
-def _kubectl(command: list[str], timeout: int = 10) -> subprocess.CompletedProcess[str]:
+def _kubectl(command: list[str], timeout: int = 10, session_id: str | None = None) -> subprocess.CompletedProcess[str]:
     executable = shutil.which("kubectl")
     if executable is None:
         raise FileNotFoundError("kubectl is not installed")
@@ -33,6 +48,7 @@ def _kubectl(command: list[str], timeout: int = 10) -> subprocess.CompletedProce
         check=False,
         text=True,
         timeout=timeout,
+        env={**os.environ, **deployment_runtime_overrides(session_id)},
     )
 
 
@@ -70,7 +86,10 @@ def _service_endpoint(namespace: str, item: dict[str, Any]) -> dict[str, Any] | 
 
 
 @router.get("/endpoints")
-async def discover_endpoints(namespace: str | None = Query(default=None, max_length=253)) -> dict:
+async def discover_endpoints(
+    namespace: str | None = Query(default=None, max_length=253),
+    cluster_session_id: str | None = Query(default=None, max_length=36),
+) -> dict:
     try:
         if namespace:
             namespaces = [_validate_resource_name(namespace, "namespace")]
@@ -78,6 +97,7 @@ async def discover_endpoints(namespace: str | None = Query(default=None, max_len
             result = await asyncio.to_thread(
                 _kubectl,
                 ["get", "namespaces", "-o", "json"],
+                session_id=cluster_session_id,
             )
             if result.returncode != 0:
                 return {"endpoints": [], "total": 0, "error": result.stderr.strip()}
@@ -95,6 +115,7 @@ async def discover_endpoints(namespace: str | None = Query(default=None, max_len
             result = await asyncio.to_thread(
                 _kubectl,
                 ["get", "services", "-n", current_namespace, "-o", "json"],
+                session_id=cluster_session_id,
             )
             if result.returncode != 0:
                 continue
@@ -117,49 +138,104 @@ async def start_port_forward(
     service: str = Query(max_length=253),
     local_port: int = Query(default=0, ge=0, le=65535),
     remote_port: int = Query(default=80, ge=1, le=65535),
+    cluster_session_id: str | None = Query(default=None, max_length=36),
 ) -> dict:
     namespace = _validate_resource_name(namespace, "namespace")
     service = _validate_resource_name(service, "service")
     executable = shutil.which("kubectl")
     if executable is None:
         raise HTTPException(status_code=503, detail="kubectl is not installed")
+    try:
+        environment = {**os.environ, **deployment_runtime_overrides(cluster_session_id)}
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
     selected_port = local_port or random.SystemRandom().randint(18000, 19000)
-    process = subprocess.Popen(
-        [
-            executable,
-            "port-forward",
-            "-n",
-            namespace,
-            f"service/{service}",
-            f"{selected_port}:{remote_port}",
-        ],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
+    process = await asyncio.create_subprocess_exec(
+        executable,
+        "port-forward",
+        "-n",
+        namespace,
+        f"service/{service}",
+        f"{selected_port}:{remote_port}",
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.PIPE,
+        env=environment,
     )
     await asyncio.sleep(1)
-    if process.poll() is not None:
-        stderr = process.stderr.read().decode(errors="replace").strip() if process.stderr else ""
-        raise HTTPException(status_code=502, detail=stderr or "kubectl port-forward failed")
-    _port_forwards[process.pid] = process
+    if process.returncode is not None:
+        _stdout, stderr = await process.communicate()
+        raise HTTPException(status_code=502, detail=stderr.decode(errors="replace").strip() or "kubectl port-forward failed")
+    forward_id = str(uuid4())
+    forward = PortForward(forward_id, cluster_session_id, process, selected_port)
+    _port_forwards[forward_id] = forward
+    asyncio.create_task(_watch_port_forward(forward))
+    if cluster_session_id:
+        asyncio.create_task(_watch_port_forward_session(forward))
     return {
         "success": True,
+        "id": forward_id,
         "local_port": selected_port,
         "endpoint": f"http://127.0.0.1:{selected_port}",
-        "pid": process.pid,
     }
 
 
-async def shutdown_port_forwards() -> None:
-    for process in _port_forwards.values():
-        if process.poll() is None:
-            process.terminate()
-    for process in _port_forwards.values():
+async def _watch_port_forward(forward: PortForward) -> None:
+    await forward.process.communicate()
+    if _port_forwards.get(forward.id) is forward:
+        _port_forwards.pop(forward.id, None)
+
+
+async def _watch_port_forward_session(forward: PortForward) -> None:
+    while _port_forwards.get(forward.id) is forward and forward.process.returncode is None:
+        await asyncio.sleep(5)
         try:
-            await asyncio.to_thread(process.wait, 5)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            await asyncio.to_thread(process.wait)
-    _port_forwards.clear()
+            require_active_session(forward.session_id)
+        except ValueError:
+            await _stop_port_forward(forward)
+            return
+
+
+async def _stop_port_forward(forward: PortForward) -> None:
+    _port_forwards.pop(forward.id, None)
+    if forward.process.returncode is not None:
+        return
+    forward.process.terminate()
+    try:
+        await asyncio.wait_for(forward.process.wait(), timeout=5)
+    except TimeoutError:
+        forward.process.kill()
+        await forward.process.wait()
+
+
+@router.delete("/port-forwards/{forward_id}", status_code=204)
+async def stop_port_forward(forward_id: str) -> None:
+    forward = _port_forwards.get(forward_id)
+    if forward is None:
+        raise HTTPException(status_code=404, detail="port-forward not found")
+    await _stop_port_forward(forward)
+
+
+@router.delete("/sessions/{session_id}/port-forwards", status_code=204)
+async def stop_session_port_forwards(session_id: str) -> None:
+    try:
+        require_active_session(session_id)
+    except ValueError:
+        pass
+    forwards = [forward for forward in _port_forwards.values() if forward.session_id == session_id]
+    await asyncio.gather(*(_stop_port_forward(forward) for forward in forwards))
+
+
+@router.get("/sessions/{session_id}")
+async def get_session(session_id: str) -> dict:
+    try:
+        session = require_active_session(session_id)
+        return {"id": session.id, "server_id": session.server_id, "created_at": session.created_at, "status": "connected"}
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+
+
+async def shutdown_port_forwards() -> None:
+    await asyncio.gather(*(_stop_port_forward(forward) for forward in list(_port_forwards.values())))
 
 
 router.add_event_handler("shutdown", shutdown_port_forwards)

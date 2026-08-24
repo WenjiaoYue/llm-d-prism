@@ -670,7 +670,7 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
         setModelDiscoveryError('');
         setEndpointModels([]);
         try {
-            const payload = await requestJson('/api/simulation/models/discover', {
+            const payload = await requestJson('/api/v1/simulation/models/discover', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ endpoint_url: endpointUrl }),
@@ -728,7 +728,7 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
                 query.set('namespace', form.endpointNamespace.trim());
             }
             const queryString = query.toString();
-            const payload = await requestJson(`/api/cluster/endpoints${queryString ? `?${queryString}` : ''}`);
+            const payload = await requestJson(`/api/v1/cluster/endpoints${queryString ? `?${queryString}` : ''}`);
             const endpoints = Array.isArray(payload?.endpoints) ? payload.endpoints : [];
             setClusterEndpoints(endpoints);
             resetModelDiscovery();
@@ -771,7 +771,7 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
                 service: endpoint.service,
                 remote_port: String(endpoint.port),
             });
-            const payload = await requestJson(`/api/cluster/port-forward?${query}`, {
+            const payload = await requestJson(`/api/v1/cluster/port-forward?${query}`, {
                 method: 'POST',
             });
             if (!payload?.success || !payload?.endpoint) {
@@ -814,7 +814,7 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
             if (advancedFilters.endpoint.trim()) query.set('endpoint', advancedFilters.endpoint.trim());
             if (advancedFilters.createdAfter) query.set('created_after', `${advancedFilters.createdAfter}T00:00:00.000Z`);
             if (advancedFilters.createdBefore) query.set('created_before', `${advancedFilters.createdBefore}T23:59:59.999Z`);
-            const payload = await requestJson(`/api/simulation/tasks?${query.toString()}`);
+            const payload = await requestJson(`/api/v1/simulation/tasks?${query.toString()}`);
             const nextTasks = arrayFrom(payload, ['tasks', 'items', 'data']);
             setTasks(nextTasks);
             const nextTotal = Number(payload?.total ?? nextTasks.length);
@@ -845,7 +845,7 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
         if (open) setIsTaskDetailOpen(true);
         if (!quiet) setActionError('');
         try {
-            const payload = await requestJson(`/api/simulation/tasks/${encodeURIComponent(id)}`);
+            const payload = await requestJson(`/api/v1/simulation/tasks/${encodeURIComponent(id)}`);
             if (selectedTaskIdRef.current !== id) return;
             const detailedTask = unwrapTask(payload);
             setTask(detailedTask);
@@ -877,9 +877,9 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
         setCatalogLoading(true);
         setCatalogError('');
         const results = await Promise.allSettled([
-            requestJson('/api/simulation/backends'),
-            requestJson('/api/simulation/scenarios'),
-            requestJson('/api/simulation/trace-datasets'),
+            requestJson('/api/v1/simulation/backends'),
+            requestJson('/api/v1/simulation/scenarios'),
+            requestJson('/api/v1/simulation/trace-datasets'),
         ]);
         const messages = [];
         if (results[0].status === 'fulfilled') {
@@ -969,7 +969,7 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
             const encodedCode = statusCode === null ? 'unknown' : String(statusCode);
             const offset = page * RESPONSE_CODE_ISSUE_PAGE_SIZE;
             const payload = await requestJson(
-                `/api/simulation/tasks/${encodeURIComponent(taskId)}/response-code-issues?status_code=${encodeURIComponent(encodedCode)}&offset=${offset}&limit=${RESPONSE_CODE_ISSUE_PAGE_SIZE}`
+                `/api/v1/simulation/tasks/${encodeURIComponent(taskId)}/response-code-issues?status_code=${encodeURIComponent(encodedCode)}&offset=${offset}&limit=${RESPONSE_CODE_ISSUE_PAGE_SIZE}`
             );
             setResponseCodeIssues(Array.isArray(payload?.issues) ? payload.issues : []);
             setResponseCodeIssueTotal(Number(payload?.total ?? 0));
@@ -1079,7 +1079,7 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
         setTimeline(null);
         setTimelineError('');
         setTimelineLoading(true);
-        requestJson(`/api/simulation/trace-datasets/${encodeURIComponent(datasetName)}/timeline?bins=800`)
+        requestJson(`/api/v1/simulation/trace-datasets/${encodeURIComponent(datasetName)}/timeline?bins=800`)
             .then((payload) => {
                 if (!active) return;
                 const bins = Array.isArray(payload?.bins) ? payload.bins : [];
@@ -1258,7 +1258,7 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
         setDownloading(true);
         setDatasetDownloadError('');
         try {
-            const payload = await requestJson('/api/simulation/trace-datasets/download', {
+            const payload = await requestJson('/api/v1/simulation/trace-datasets/download', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ dataset: form.dataset, force: selectedDataset?.downloaded === true }),
@@ -1446,7 +1446,7 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
             backend_options: backendOptions,
         };
         try {
-            const payload = await requestJson('/api/simulation/tasks', {
+            const payload = await requestJson('/api/v1/simulation/tasks', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(body),
@@ -1479,7 +1479,7 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
         setStoppingTaskId(id);
         setActionError('');
         try {
-            const payload = await requestJson(`/api/simulation/tasks/${encodeURIComponent(id)}/stop`, {
+            const payload = await requestJson(`/api/v1/simulation/tasks/${encodeURIComponent(id)}/stop`, {
                 method: 'POST',
             });
             if (taskId === id) {
@@ -1526,7 +1526,7 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
         setDeletingTaskId(id);
         setDeleteError('');
         try {
-            await requestJson(`/api/simulation/tasks/${encodeURIComponent(id)}`, { method: 'DELETE' });
+            await requestJson(`/api/v1/simulation/tasks/${encodeURIComponent(id)}`, { method: 'DELETE' });
             setTasks((current) => current.filter((candidate) => (candidate.id || candidate.task_id) !== id));
             if (taskId === id) {
                 selectedTaskIdRef.current = null;
@@ -1549,7 +1549,7 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
         setRerunningTaskId(id);
         setActionError('');
         try {
-            const payload = await requestJson(`/api/simulation/tasks/${encodeURIComponent(id)}/rerun`, {
+            const payload = await requestJson(`/api/v1/simulation/tasks/${encodeURIComponent(id)}/rerun`, {
                 method: 'POST',
             });
             const rerun = unwrapTask(payload);

@@ -27,6 +27,7 @@
 
 import express from 'express';
 import { spawn } from 'child_process';
+import { clusterSessionKubeconfig } from './clusterOverview.ts';
 
 export const deployRouter = express.Router();
 
@@ -38,7 +39,7 @@ const OB_BIN =
     '/home/sdp/wenjiao/8_5/OptimalBench/.venv/bin/llm-d-bench';
 const OB_API = (process.env.OPTIMALBENCH_API || 'http://127.0.0.1:8080').replace(/\/$/, '');
 const KUBECONFIG = process.env.OPTIMALBENCH_KUBECONFIG || `${HOME}/.kube/config`;
-const LLM_D_ROOT = process.env.LLM_D_ROOT || '/home/sdp/wenjiao/llm-d';
+const LLM_D_ROOT = process.env.LLM_D_ROOT || '/root/wenxin/llm-d';
 const CLUSTER_NO_PROXY = '10.165.115.123,localhost,127.0.0.1,.svc,10.0.0.0/8';
 
 // The single known-good config this PoC deploys.
@@ -105,12 +106,12 @@ type Job = {
 };
 const jobs = new Map<string, Job>();
 
-function childEnv(): NodeJS.ProcessEnv {
+function childEnv(sessionId?: unknown): NodeJS.ProcessEnv {
     const existingNoProxy = process.env.NO_PROXY || process.env.no_proxy || '';
     const noProxy = [existingNoProxy, CLUSTER_NO_PROXY].filter(Boolean).join(',');
     return {
         ...process.env,
-        KUBECONFIG,
+        KUBECONFIG: sessionId ? clusterSessionKubeconfig(sessionId) || KUBECONFIG : KUBECONFIG,
         LLM_D_ROOT,
         NO_PROXY: noProxy,
         no_proxy: noProxy,
@@ -125,11 +126,11 @@ function pushLog(job: Job, chunk: string) {
     if (job.logTail.length > 200) job.logTail.splice(0, job.logTail.length - 200);
 }
 
-function runProc(namespace: string, action: 'deploy' | 'teardown', bin: string, args: string[], stdin?: string): Job {
+function runProc(namespace: string, action: 'deploy' | 'teardown', bin: string, args: string[], stdin?: string, sessionId?: unknown): Job {
     const job: Job = { action, phase: 'running', startedAt: new Date().toISOString(), logTail: [] };
     jobs.set(namespace, job);
 
-    const child = spawn(bin, args, { env: childEnv() });
+    const child = spawn(bin, args, { env: childEnv(sessionId) });
     child.stdout.on('data', (d) => pushLog(job, d.toString()));
     child.stderr.on('data', (d) => pushLog(job, d.toString()));
     child.on('error', (err) => {
@@ -149,8 +150,8 @@ function runProc(namespace: string, action: 'deploy' | 'teardown', bin: string, 
     return job;
 }
 
-function runCli(namespace: string, action: 'deploy' | 'teardown', args: string[]): Job {
-    return runProc(namespace, action, OB_BIN, args);
+function runCli(namespace: string, action: 'deploy' | 'teardown', args: string[], sessionId?: unknown): Job {
+    return runProc(namespace, action, OB_BIN, args, undefined, sessionId);
 }
 
 // GET the known-good config descriptors for the Prism deploy dropdown.
@@ -171,8 +172,10 @@ deployRouter.post('/api/deploy-poc/start', (req, res) => {
     if (existing && existing.action === 'deploy' && existing.phase === 'running') {
         return res.status(409).json({ error: 'deploy already running', namespace });
     }
+    const sessionId = req.body?.clusterSessionId;
+    if (sessionId && !clusterSessionKubeconfig(sessionId)) return res.status(409).json({ error: 'cluster session is no longer active' });
     if (isSmoke) {
-        runProc(namespace, 'deploy', KUBECTL, ['apply', '-f', '-'], smokeManifest(namespace));
+        runProc(namespace, 'deploy', KUBECTL, ['apply', '-f', '-'], smokeManifest(namespace), sessionId);
         return res.json({ namespace, config: SMOKE.id, phase: 'deploying' });
     }
     // Pre-create the namespace so the CLI's HF-secret step doesn't warn about a
@@ -182,7 +185,7 @@ deployRouter.post('/api/deploy-poc/start', (req, res) => {
         `${KUBECTL} get namespace ${namespace} >/dev/null 2>&1 || ${KUBECTL} create namespace ${namespace} ; ` +
         `exec ${OB_BIN} deploy guide ${KNOWN_GOOD.guide} -e ${KNOWN_GOOD.accelerator} ` +
         `-n ${namespace} --llm-d-root ${LLM_D_ROOT} --no-wait`;
-    runProc(namespace, 'deploy', 'bash', ['-c', cliCmd]);
+    runProc(namespace, 'deploy', 'bash', ['-c', cliCmd], undefined, sessionId);
     res.json({ namespace, config: KNOWN_GOOD.id, phase: 'deploying' });
 });
 
@@ -253,11 +256,12 @@ deployRouter.post('/api/deploy-poc/teardown', (req, res) => {
     const config = (req.body?.config || KNOWN_GOOD.id).toString();
     const isSmoke = config === SMOKE.id;
     const namespace = (req.body?.namespace || (isSmoke ? SMOKE.defaultNamespace : KNOWN_GOOD.defaultNamespace)).toString().trim();
+    const sessionId = req.body?.clusterSessionId;
     if (!/^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/.test(namespace)) {
         return res.status(400).json({ error: 'invalid namespace' });
     }
     if (isSmoke) {
-        runProc(namespace, 'teardown', KUBECTL, ['delete', 'namespace', namespace, '--ignore-not-found', '--wait=false']);
+        runProc(namespace, 'teardown', KUBECTL, ['delete', 'namespace', namespace, '--ignore-not-found', '--wait=false'], undefined, sessionId);
         return res.json({ namespace, phase: 'deleting' });
     }
     const args = [
@@ -267,6 +271,6 @@ deployRouter.post('/api/deploy-poc/teardown', (req, res) => {
         '--llm-d-root', LLM_D_ROOT,
         '--delete-namespace',
     ];
-    runCli(namespace, 'teardown', args);
+    runCli(namespace, 'teardown', args, sessionId);
     res.json({ namespace, phase: 'deleting' });
 });
