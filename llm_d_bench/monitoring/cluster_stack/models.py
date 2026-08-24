@@ -80,6 +80,24 @@ class ClusterStackStatusResponse(StrictModel):
     stale: bool = False
 
 
+class ObservabilityLink(StrictModel):
+    kind: Literal["prometheus", "grafana"]
+    label: str
+    available: bool
+    url: str | None = None
+    service: str | None = None
+    namespace: str | None = None
+    port: int | None = None
+    local_port: int | None = None
+    dashboard_path: str | None = None
+    message: str | None = None
+
+
+class ClusterStackLinksResponse(StrictModel):
+    namespace: str
+    links: list[ObservabilityLink] = Field(default_factory=list)
+
+
 class PreflightCheck(StrictModel):
     name: str
     passed: bool

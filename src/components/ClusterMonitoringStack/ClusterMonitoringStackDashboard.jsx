@@ -8,38 +8,48 @@
 
 import React, { useEffect, useState } from 'react';
 import {
+    Activity,
     AlertTriangle,
     AlertOctagon,
+    BarChart3,
     Boxes,
     CheckCircle2,
-    ChevronRight,
     CloudCog,
     RefreshCw,
-    ServerCog,
     ShieldCheck,
     Sparkles,
     Webcam,
     X,
 } from 'lucide-react';
-import { Badge, Button, EmptyState, Input, Label, LoadingState, SectionLabel, WellLitHeader } from '../ui';
+import { Badge, Button, EmptyState, Input, Label, LoadingState, SectionLabel, ToggleGroup, WellLitHeader } from '../ui';
+import { AcceleratorObservabilityPanel } from './AcceleratorObservabilityPanel';
 import { ClusterStackComponentTable } from './ClusterStackComponentTable';
 import { ClusterStackOperationProgress } from './ClusterStackOperationProgress';
 import { ClusterStackSummary } from './ClusterStackSummary';
 import { InstallClusterStackModal } from './InstallClusterStackModal';
-import { getClusterStackOperation } from './clusterMonitoringStackBackend';
+import { getClusterStackLinks, getClusterStackOperation } from './clusterMonitoringStackBackend';
 import { useClusterMonitoringStackStatus } from './useClusterMonitoringStackStatus';
 
 const DEFAULT_NAMESPACE = 'llm-d-monitoring';
 const ACTIVE_OPERATION_STATUSES = new Set(['queued', 'running']);
 
+const SERVICE_TABS = [
+    { value: 'cluster', label: 'Cluster infrastructure' },
+    { value: 'accelerator', label: 'Accelerator Observability services' },
+    { value: 'deployment', label: 'Deployment monitoring' },
+];
+
 export default function ClusterMonitoringStackDashboard({ onNavigateBack, onToggleMobileNav }) {
     const [namespaceInput, setNamespaceInput] = useState(DEFAULT_NAMESPACE);
     const [namespace, setNamespace] = useState(DEFAULT_NAMESPACE);
     const [installOpen, setInstallOpen] = useState(false);
+    const [activeServiceTab, setActiveServiceTab] = useState('cluster');
     const [operation, setOperation] = useState(null);
     const [operationError, setOperationError] = useState(null);
     const [installSuccess, setInstallSuccess] = useState(null);
     const [completedOperationId, setCompletedOperationId] = useState(null);
+    const [openingLink, setOpeningLink] = useState(null);
+    const [linksError, setLinksError] = useState(null);
     const status = useClusterMonitoringStackStatus(namespace);
     const refreshStatus = status.refresh;
     const snapshot = status.data;
@@ -115,6 +125,28 @@ export default function ClusterMonitoringStackDashboard({ onNavigateBack, onTogg
         }
     };
 
+    const openClusterLink = async (kind) => {
+        setOpeningLink(kind);
+        setLinksError(null);
+        try {
+            const payload = await getClusterStackLinks(namespace);
+            const link = (payload?.links || []).find((entry) => entry.kind === kind);
+            if (!link?.available || !link.local_port) {
+                setLinksError(link?.message || `${kind} dashboard is not available`);
+                return;
+            }
+            const host = window.location.hostname;
+            const target = link.dashboard_path
+                ? `http://${host}:${link.local_port}${link.dashboard_path}`
+                : `http://${host}:${link.local_port}`;
+            window.open(target, '_blank', 'noopener,noreferrer');
+        } catch (error) {
+            setLinksError(error.message || `Unable to open ${kind} dashboard`);
+        } finally {
+            setOpeningLink(null);
+        }
+    };
+
     const startOperation = (nextOperation) => {
         if (nextOperation.namespace && nextOperation.namespace !== namespace) {
             setNamespaceInput(nextOperation.namespace);
@@ -158,7 +190,7 @@ export default function ClusterMonitoringStackDashboard({ onNavigateBack, onTogg
             <main className="w-full max-w-7xl px-6 py-8 flex flex-col space-y-6 z-10 relative">
                 <section className="relative overflow-hidden border border-slate-800/80 rounded-2xl bg-gradient-to-br from-slate-900/90 via-slate-900/50 to-slate-950/90 p-5 shadow-2xl backdrop-blur-xl group transition-all duration-500 hover:border-cyan-500/30">
                     <div className="absolute -top-24 -right-24 w-64 h-64 bg-cyan-500/10 rounded-full blur-3xl group-hover:bg-cyan-500/20 transition-all duration-700 pointer-events-none" />
-                    <div className="relative grid grid-cols-1 gap-6 lg:grid-cols-[1.25fr_1fr]">
+                    <div className="relative flex flex-col gap-6">
                         <div className="flex flex-col justify-between gap-5">
                             <div>
                                 <SectionLabel>Overview</SectionLabel>
@@ -168,9 +200,6 @@ export default function ClusterMonitoringStackDashboard({ onNavigateBack, onTogg
                                     </div>
                                     <div>
                                         <h1 className="text-xl font-bold tracking-tight text-white">Cluster observability control plane</h1>
-                                        <p className="mt-2 max-w-2xl text-xs leading-relaxed text-slate-300">
-                                            Continuously verifies the cluster-level Prometheus and Grafana stack, its operators, CRDs, and llm-d dashboards. Missing infrastructure can be installed through a guarded preflight workflow. Per-deployment llm-d instance monitoring is planned separately.
-                                        </p>
                                     </div>
                                 </div>
                             </div>
@@ -186,6 +215,59 @@ export default function ClusterMonitoringStackDashboard({ onNavigateBack, onTogg
                             </div>
                         </div>
 
+                    </div>
+                </section>
+
+                <section>
+                    <div className="mb-3 flex items-end justify-between gap-4">
+                        <div>
+                            <SectionLabel tone="violet">Observability services</SectionLabel>
+                            <p className="text-xs text-slate-500">
+                                Cluster-level, accelerator-level, and per-deployment observability, each with its own panel.
+                            </p>
+                        </div>
+                    </div>
+                    <div className="mb-4" role="tablist" aria-label="Observability service">
+                        <ToggleGroup options={SERVICE_TABS} value={activeServiceTab} onChange={setActiveServiceTab} fullWidth />
+                    </div>
+                </section>
+
+                {activeServiceTab === 'cluster' && (
+                    <>
+                <section className="relative overflow-hidden rounded-2xl border border-slate-800/80 bg-gradient-to-br from-slate-900/80 via-slate-900/40 to-slate-950/90 p-5 shadow-xl backdrop-blur-xl">
+                    <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+                        <div className="relative rounded-xl border border-slate-800/80 bg-slate-950/55 p-4 shadow-inner">
+                            <SectionLabel tone="sky">Dashboards</SectionLabel>
+                            <p className="mt-1 text-xs text-slate-500">
+                                Open the Prometheus and Grafana UIs for this namespace through a forwarded tunnel.
+                            </p>
+                            <div className="mt-3 flex flex-wrap items-center gap-2">
+                                <Button
+                                    variant="outline"
+                                    size="sm"
+                                    onClick={() => openClusterLink('prometheus')}
+                                    isLoading={openingLink === 'prometheus'}
+                                    disabled={openingLink !== null}
+                                >
+                                    <Activity className="h-3.5 w-3.5 text-orange-300" /> Prometheus
+                                </Button>
+                                <Button
+                                    variant="outline"
+                                    size="sm"
+                                    onClick={() => openClusterLink('grafana')}
+                                    isLoading={openingLink === 'grafana'}
+                                    disabled={openingLink !== null}
+                                >
+                                    <BarChart3 className="h-3.5 w-3.5 text-blue-300" /> Grafana
+                                </Button>
+                                {linksError && (
+                                    <span className="flex items-center gap-1.5 text-[11px] text-red-300/90">
+                                        <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                                        {linksError}
+                                    </span>
+                                )}
+                            </div>
+                        </div>
                         <form onSubmit={applyNamespace} className="relative rounded-xl border border-slate-800/80 bg-slate-950/55 p-4 shadow-inner">
                             <div className="absolute right-3 top-3 text-cyan-400/20">
                                 <Sparkles className="h-5 w-5" />
@@ -207,67 +289,6 @@ export default function ClusterMonitoringStackDashboard({ onNavigateBack, onTogg
                                 <Button type="submit" variant="secondary" size="sm">Inspect</Button>
                             </div>
                         </form>
-                    </div>
-                </section>
-
-                <section>
-                    <div className="mb-3 flex items-end justify-between gap-4">
-                        <div>
-                            <SectionLabel tone="violet">Observability services</SectionLabel>
-                            <p className="text-xs text-slate-500">
-                                Cluster-wide observability stack, managed separately from per-deployment llm-d instance monitoring.
-                            </p>
-                        </div>
-                        <span className="hidden text-[10px] font-mono uppercase tracking-wider text-slate-600 sm:block">
-                            1 of 2 available
-                        </span>
-                    </div>
-                    <div className="grid gap-3 lg:grid-cols-2">
-                        <div className="relative overflow-hidden rounded-xl border border-cyan-500/35 bg-gradient-to-br from-cyan-950/35 via-slate-900 to-slate-950 p-4 shadow-[0_0_30px_rgba(6,182,212,0.06)]">
-                            <div className="absolute inset-y-0 left-0 w-1 bg-gradient-to-b from-cyan-400 to-emerald-400" />
-                            <div className="flex items-start justify-between gap-4">
-                                <div className="flex items-start gap-3">
-                                    <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-cyan-500/25 bg-cyan-500/10">
-                                        <ServerCog className="h-4.5 w-4.5 text-cyan-300" />
-                                    </span>
-                                    <div>
-                                        <div className="flex items-center gap-2">
-                                            <h2 className="text-sm font-semibold text-white">Cluster infrastructure</h2>
-                                            <Badge tone="success" size="xs">Active</Badge>
-                                        </div>
-                                        <p className="mt-1 text-[11px] leading-relaxed text-slate-400">
-                                            Prometheus, Grafana, Operator, CRDs, exporters, and shared dashboards.
-                                        </p>
-                                    </div>
-                                </div>
-                                <ChevronRight className="mt-2 h-4 w-4 text-cyan-400" />
-                            </div>
-                        </div>
-
-                        <div
-                            aria-disabled="true"
-                            className="relative overflow-hidden rounded-xl border border-dashed border-slate-700/80 bg-slate-900/35 p-4 opacity-75"
-                        >
-                            <div className="flex items-start justify-between gap-4">
-                                <div className="flex items-start gap-3">
-                                    <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-violet-500/20 bg-violet-500/10">
-                                        <Boxes className="h-4.5 w-4.5 text-violet-300" />
-                                    </span>
-                                    <div>
-                                        <div className="flex items-center gap-2">
-                                            <h2 className="text-sm font-semibold text-slate-300">Deployment monitoring</h2>
-                                            <Badge tone="violet" size="xs">Planned</Badge>
-                                        </div>
-                                        <p className="mt-1 text-[11px] leading-relaxed text-slate-500">
-                                            Per-namespace llm-d guide instances, monitor resources, scrape targets, and role metrics.
-                                        </p>
-                                    </div>
-                                </div>
-                                <span className="mt-1 rounded border border-slate-700 px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider text-slate-500">
-                                    Reserved
-                                </span>
-                            </div>
-                        </div>
                     </div>
                 </section>
 
@@ -423,6 +444,22 @@ export default function ClusterMonitoringStackDashboard({ onNavigateBack, onTogg
                             title="Cluster status unavailable"
                             message="Check access to the current Kubernetes context and try again."
                             action={<Button variant="outline" onClick={refreshStatus}>Retry</Button>}
+                        />
+                    </div>
+                )}
+                    </>
+                )}
+
+                {activeServiceTab === 'accelerator' && (
+                    <AcceleratorObservabilityPanel />
+                )}
+
+                {activeServiceTab === 'deployment' && (
+                    <div className="relative overflow-hidden rounded-2xl border border-dashed border-slate-700/80 bg-slate-900/50 p-6 shadow-xl">
+                        <EmptyState
+                            icon={<Boxes className="h-10 w-10" />}
+                            title="Deployment monitoring is planned"
+                            message="Per-namespace llm-d guide instances, monitor resources, scrape targets, and role metrics will be available in a future release."
                         />
                     </div>
                 )}

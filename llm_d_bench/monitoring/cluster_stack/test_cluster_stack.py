@@ -196,6 +196,7 @@ def test_shared_api_registers_scoped_monitoring_routes():
     assert "/api/monitoring/cluster-stack/status" in paths
     assert "/api/monitoring/cluster-stack/installations" in paths
     assert "/api/monitoring/cluster-stack/operations/{operation_id}" in paths
+    assert "/api/monitoring/cluster-stack/links" in paths
 
 
 def test_operation_path_cannot_escape_store(tmp_path: Path):
@@ -275,3 +276,72 @@ async def test_install_operation_requires_ready_verification(tmp_path: Path):
     assert completed.phase == "completed"
     assert all("admin" not in entry.message.rsplit(":", 1)[-1].strip() for entry in completed.logs)
     assert os.path.isfile(tmp_path / "operations" / f"{created.operation_id}.json")
+
+
+@pytest.mark.asyncio
+async def test_cluster_links_open_tunnels(monkeypatch):
+    from llm_d_bench.monitoring.cluster_stack import service as cluster_service
+    from llm_d_bench.monitoring.cluster_stack.service import get_links
+
+    class ServicesRunner:
+        async def run(self, argv: list[str], timeout: float = 10) -> CommandResult:
+            del timeout
+            assert "services" in " ".join(argv)
+            return _result(
+                argv,
+                json.dumps(
+                    {
+                        "items": [
+                            {
+                                "metadata": {"name": "llmd-grafana"},
+                                "spec": {"ports": [{"port": 80}]},
+                            },
+                            {
+                                "metadata": {"name": "llmd-kube-prometheus-stack-prometheus"},
+                                "spec": {"ports": [{"port": 9090}, {"port": 8080}]},
+                            },
+                        ]
+                    }
+                ),
+            )
+
+    forwarded = {}
+
+    async def fake_ensure(namespace: str, service: str, remote_port: int) -> int:
+        forwarded[(namespace, service, remote_port)] = 18080
+        return 18080
+
+    monkeypatch.setattr(cluster_service, "runner", ServicesRunner())
+    monkeypatch.setattr(cluster_service.port_forward, "ensure", fake_ensure)
+
+    response = await get_links("llm-d-monitoring")
+    links = {link.kind: link for link in response.links}
+
+    assert links["prometheus"].available is True
+    assert links["prometheus"].service == "llmd-kube-prometheus-stack-prometheus"
+    assert links["prometheus"].port == 9090
+    assert links["prometheus"].local_port == 18080
+    assert links["grafana"].available is True
+    assert links["grafana"].service == "llmd-grafana"
+    assert links["grafana"].port == 80
+    assert links["grafana"].local_port == 18080
+    assert ("llm-d-monitoring", "llmd-kube-prometheus-stack-prometheus", 9090) in forwarded
+    assert ("llm-d-monitoring", "llmd-grafana", 80) in forwarded
+
+
+@pytest.mark.asyncio
+async def test_cluster_links_reports_unavailable_when_services_missing(monkeypatch):
+    from llm_d_bench.monitoring.cluster_stack import service as cluster_service
+    from llm_d_bench.monitoring.cluster_stack.service import get_links
+
+    class EmptyServicesRunner:
+        async def run(self, argv: list[str], timeout: float = 10) -> CommandResult:
+            del timeout
+            return _result(argv, json.dumps({"items": []}))
+
+    monkeypatch.setattr(cluster_service, "runner", EmptyServicesRunner())
+
+    response = await get_links("llm-d-monitoring")
+    assert {link.kind for link in response.links} == {"prometheus", "grafana"}
+    assert all(link.available is False for link in response.links)
+    assert all(link.message for link in response.links)
