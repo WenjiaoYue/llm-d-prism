@@ -75,3 +75,8 @@ export function installClusterStack(request, idempotencyKey) {
 export function getClusterStackOperation(operationId, { signal } = {}) {
     return requestJson(`${BASE_PATH}/operations/${encodeURIComponent(operationId)}`, { signal });
 }
+
+export function getClusterStackLinks(namespace, { signal } = {}) {
+    const query = new URLSearchParams({ namespace });
+    return requestJson(`${BASE_PATH}/links?${query.toString()}`, { signal });
+}

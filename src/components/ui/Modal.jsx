@@ -13,6 +13,7 @@
 // limitations under the License.
 
 import React, { useEffect } from 'react';
+import { createPortal } from 'react-dom';
 import { X } from 'lucide-react';
 import { cn } from '../../utils/cn';
 
@@ -46,7 +47,7 @@ export function Modal({
 
     if (!isOpen) return null;
 
-    return (
+    return createPortal(
         <div className="fixed inset-0 z-[200] flex items-center justify-center p-4">
             <div
                 className="absolute inset-0 bg-slate-950/60 backdrop-blur-sm"
@@ -92,6 +93,7 @@ export function Modal({
                     </div>
                 )}
             </div>
-        </div>
+        </div>,
+        document.body
     );
 }

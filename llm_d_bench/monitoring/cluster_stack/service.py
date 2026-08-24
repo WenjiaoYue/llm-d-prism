@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 from pathlib import Path
 
+from llm_d_bench.monitoring import port_forward
 from llm_d_bench.monitoring.kubernetes import CommandRunner
 
 from .discovery import discover_cluster_stack
@@ -13,9 +15,11 @@ from .repo import repo_root
 from .errors import ClusterStackError
 from .models import (
     ClusterStackInstallRequest,
+    ClusterStackLinksResponse,
     ClusterStackOperationResponse,
     ClusterStackPreflightResponse,
     ClusterStackStatusResponse,
+    ObservabilityLink,
     PreflightCheck,
 )
 from .operations import ClusterStackOperationManager
@@ -190,3 +194,81 @@ def get_operation(operation_id: str) -> ClusterStackOperationResponse:
     if operation is None:
         raise ClusterStackError("OPERATION_NOT_FOUND", "Monitoring operation was not found", status_code=404)
     return operation
+
+
+_PROMETHEUS_PORT = 9090
+_GRAFANA_PORT = 80
+
+
+def _service_name(item: dict) -> str:
+    return str((item.get("metadata") or {}).get("name") or "").lower()
+
+
+def _service_port(item: dict, default: int) -> int:
+    ports = (item.get("spec") or {}).get("ports") or []
+    if not ports:
+        return default
+    for port in ports:
+        if int(port.get("port", 0) or 0) == default:
+            return default
+    return int(ports[0].get("port", default) or default)
+
+
+def _find_service(items: list[dict], predicate) -> dict | None:
+    for item in items:
+        if predicate(_service_name(item)):
+            return item
+    return None
+
+
+async def get_links(namespace: str) -> ClusterStackLinksResponse:
+    """Discover Prometheus/Grafana in the Cluster infrastructure stack and open tunnels."""
+    namespace = validate_namespace(namespace)
+    result = await runner.run(["kubectl", "get", "services", "-n", namespace, "-o", "json"])
+    services = json.loads(result.stdout or "{}").get("items", []) if result.returncode == 0 else []
+
+    targets = (
+        ("prometheus", lambda name: name.endswith("-prometheus"), "Prometheus", _PROMETHEUS_PORT),
+        ("grafana", lambda name: name.endswith("-grafana"), "Grafana", _GRAFANA_PORT),
+    )
+    links: list[ObservabilityLink] = []
+    for kind, predicate, label, default_port in targets:
+        item = _find_service(services, predicate)
+        if item is None:
+            links.append(
+                ObservabilityLink(
+                    kind=kind,
+                    label=label,
+                    available=False,
+                    message=f"No {label} service found in namespace {namespace}",
+                )
+            )
+            continue
+        service = _service_name(item)
+        port = _service_port(item, default_port)
+        try:
+            local_port = await port_forward.ensure(namespace, service, port)
+            links.append(
+                ObservabilityLink(
+                    kind=kind,
+                    label=label,
+                    available=True,
+                    service=service,
+                    namespace=namespace,
+                    port=port,
+                    local_port=local_port,
+                )
+            )
+        except port_forward.PortForwardError as error:
+            links.append(
+                ObservabilityLink(
+                    kind=kind,
+                    label=label,
+                    available=False,
+                    service=service,
+                    namespace=namespace,
+                    port=port,
+                    message=str(error),
+                )
+            )
+    return ClusterStackLinksResponse(namespace=namespace, links=links)

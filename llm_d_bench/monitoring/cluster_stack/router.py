@@ -9,11 +9,12 @@ from fastapi import APIRouter, Header, HTTPException, Query
 from .errors import ClusterStackError
 from .models import (
     ClusterStackInstallRequest,
+    ClusterStackLinksResponse,
     ClusterStackOperationResponse,
     ClusterStackPreflightResponse,
     ClusterStackStatusResponse,
 )
-from .service import get_operation, get_status, install, preflight, validate_namespace
+from .service import get_links, get_operation, get_status, install, preflight, validate_namespace
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/monitoring/cluster-stack", tags=["cluster-monitoring-stack"])
@@ -64,3 +65,19 @@ async def operation(operation_id: str) -> ClusterStackOperationResponse:
         return get_operation(operation_id)
     except ClusterStackError as error:
         raise _http_error(error) from error
+
+
+@router.get("/links", response_model=ClusterStackLinksResponse)
+async def links(namespace: str = Query(default="llm-d-monitoring", max_length=63)) -> ClusterStackLinksResponse:
+    try:
+        return await get_links(validate_namespace(namespace))
+    except ClusterStackError as error:
+        raise _http_error(error) from error
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    except Exception as error:
+        logger.exception("Unable to resolve cluster monitoring stack links")
+        raise HTTPException(
+            status_code=502,
+            detail={"code": "CLUSTER_QUERY_FAILED", "message": str(error), "retryable": True},
+        ) from error
