@@ -13,7 +13,7 @@ from llm_d_bench.api.main import app
 from llm_d_bench.monitoring.cluster_stack.discovery import discover_cluster_stack
 from llm_d_bench.monitoring.cluster_stack.models import ClusterStackInstallRequest
 from llm_d_bench.monitoring.cluster_stack.service import validate_namespace
-from llm_d_bench.monitoring.kubernetes import CommandResult
+from llm_d_bench.utils.shell import CommandResult
 
 
 def _result(argv: list[str], stdout: str = "", stderr: str = "", returncode: int = 0) -> CommandResult:
@@ -307,12 +307,16 @@ async def test_cluster_links_open_tunnels(monkeypatch):
 
     forwarded = {}
 
-    async def fake_ensure(namespace: str, service: str, remote_port: int) -> int:
+    class FakeForward:
+        local_port = 18080
+
+    async def fake_ensure(namespace: str, service: str, remote_port: int, **kwargs) -> FakeForward:
+        del kwargs
         forwarded[(namespace, service, remote_port)] = 18080
-        return 18080
+        return FakeForward()
 
     monkeypatch.setattr(cluster_service, "runner", ServicesRunner())
-    monkeypatch.setattr(cluster_service.port_forward, "ensure", fake_ensure)
+    monkeypatch.setattr(cluster_service, "ensure_port_forward", fake_ensure)
 
     response = await get_links("llm-d-monitoring")
     links = {link.kind: link for link in response.links}

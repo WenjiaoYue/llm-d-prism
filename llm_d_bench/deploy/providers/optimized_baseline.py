@@ -21,6 +21,7 @@ from llm_d_bench.deploy.providers.guide_adapter import (
     GuideDeploymentArtifact,
     ValidationResult,
 )
+from llm_d_bench.utils.shell import spawn
 
 CommandRunner = Callable[[list[str]], Awaitable[tuple[int, str, str]]]
 
@@ -449,8 +450,8 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
         docker_path = self._policy.docker_path
         if docker_path is None or not docker_path.is_file():
             raise ValueError("Docker is required to build an image from source")
-        process = await asyncio.create_subprocess_exec(
-            str(docker_path), "build", "--tag", target_image, source_url,
+        process = await spawn(
+            [str(docker_path), "build", "--tag", target_image, source_url],
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )

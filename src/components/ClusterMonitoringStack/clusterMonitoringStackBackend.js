@@ -47,13 +47,19 @@ async function requestJson(path, options = {}) {
     return payload;
 }
 
-export function getClusterStackStatus(namespace, { signal } = {}) {
+function clusterQuery(namespace, clusterId) {
     const query = new URLSearchParams({ namespace });
-    return requestJson(`${BASE_PATH}/status?${query.toString()}`, { signal });
+    if (clusterId) query.set('cluster_id', clusterId);
+    return query.toString();
 }
 
-export function preflightClusterStackInstall(request, { signal } = {}) {
-    return requestJson(`${BASE_PATH}/installations/preflight`, {
+export function getClusterStackStatus(namespace, { signal, clusterId } = {}) {
+    return requestJson(`${BASE_PATH}/status?${clusterQuery(namespace, clusterId)}`, { signal });
+}
+
+export function preflightClusterStackInstall(request, { signal, clusterId } = {}) {
+    const query = clusterId ? `?cluster_id=${encodeURIComponent(clusterId)}` : '';
+    return requestJson(`${BASE_PATH}/installations/preflight${query}`, {
         method: 'POST',
         signal,
         headers: { 'Content-Type': 'application/json' },
@@ -61,8 +67,9 @@ export function preflightClusterStackInstall(request, { signal } = {}) {
     });
 }
 
-export function installClusterStack(request, idempotencyKey) {
-    return requestJson(`${BASE_PATH}/installations`, {
+export function installClusterStack(request, idempotencyKey, clusterId) {
+    const query = clusterId ? `?cluster_id=${encodeURIComponent(clusterId)}` : '';
+    return requestJson(`${BASE_PATH}/installations${query}`, {
         method: 'POST',
         headers: {
             'Content-Type': 'application/json',
@@ -76,7 +83,6 @@ export function getClusterStackOperation(operationId, { signal } = {}) {
     return requestJson(`${BASE_PATH}/operations/${encodeURIComponent(operationId)}`, { signal });
 }
 
-export function getClusterStackLinks(namespace, { signal } = {}) {
-    const query = new URLSearchParams({ namespace });
-    return requestJson(`${BASE_PATH}/links?${query.toString()}`, { signal });
+export function getClusterStackLinks(namespace, { signal, clusterId } = {}) {
+    return requestJson(`${BASE_PATH}/links?${clusterQuery(namespace, clusterId)}`, { signal });
 }

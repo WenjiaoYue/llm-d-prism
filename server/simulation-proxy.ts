@@ -15,7 +15,7 @@
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { Request, Response, Router } from 'express';
-import { clusterSessionKubeconfig } from './clusterOverview.ts';
+import { clusterSessionKubeconfig } from './clusterSession.ts';
 
 export const simulationProxyRouter = Router();
 
@@ -24,7 +24,7 @@ function problem(res: Response, status: number, title: string, detail: string, c
 }
 
 simulationProxyRouter.use([
-    '/api/simulation', '/api/cluster',
+    '/api/simulation', '/api/cluster', '/api/cluster-overview',
     '/api/v1/configurations', '/api/v1/cluster', '/api/v1/simulation', '/api/v1/deployments', '/api/v1/evaluate',
 ], async (req, res) => {
     const canonicalPath = req.originalUrl
@@ -42,25 +42,33 @@ simulationProxyRouter.use([
     const configuredTimeout = Number(process.env.SIMULATION_PROXY_TIMEOUT_MS || 3_600_000);
     const timeout = Number.isFinite(configuredTimeout) && configuredTimeout > 0 ? configuredTimeout : 3_600_000;
     const headers = new Headers({ accept: req.header('accept') || 'application/json' });
-    let body: string | undefined;
+    let body: string | ReadableStream | undefined;
     if (!['GET', 'HEAD'].includes(req.method)) {
-        headers.set('content-type', 'application/json');
-        const requestBody = req.body ?? {};
-        if (req.originalUrl === '/api/v1/deployments/runs' && requestBody?.provenance?.cluster_session_id) {
-            if (!clusterSessionKubeconfig(requestBody.provenance.cluster_session_id)) {
-                return problem(res, 409, 'Cluster session unavailable', 'Connect the selected cluster before deploying', 'cluster_session_unavailable');
+        const contentType = req.header('content-type') || '';
+        if (contentType.startsWith('multipart/form-data')) {
+            // Forward raw multipart bodies (e.g. kubeconfig uploads) untouched.
+            headers.set('content-type', contentType);
+            body = Readable.toWeb(req) as unknown as ReadableStream;
+        } else {
+            headers.set('content-type', 'application/json');
+            const requestBody = req.body ?? {};
+            if (req.originalUrl === '/api/v1/deployments/runs' && requestBody?.provenance?.cluster_session_id) {
+                if (!clusterSessionKubeconfig(requestBody.provenance.cluster_session_id)) {
+                    return problem(res, 409, 'Cluster session unavailable', 'Connect the selected cluster before deploying', 'cluster_session_unavailable');
+                }
             }
+            body = JSON.stringify(requestBody);
         }
-        body = JSON.stringify(requestBody);
     }
     try {
         const upstream = await fetch(upstreamUrl, {
             method: req.method,
             headers,
             body,
+            duplex: 'half',
             redirect: 'manual',
             signal: AbortSignal.timeout(timeout),
-        });
+        } as RequestInit);
         res.status(upstream.status);
         const contentType = upstream.headers.get('content-type');
         if (contentType) res.setHeader('content-type', contentType);

@@ -6,13 +6,13 @@ import asyncio
 import json
 import os
 import re
-import subprocess
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
 from llm_d_bench.common.hashing import stable_hash
+from llm_d_bench.utils.shell import run_sync, spawn
 from llm_d_bench.deploy.service import GuideAdapterDeploymentService
 from llm_d_bench.deploy.providers.baseline_vllm import BaselineVllmAdapter
 from llm_d_bench.deploy.providers.pd_disaggregation import PdDisaggregationAdapter
@@ -68,15 +68,7 @@ def resolve_deployment_source(source: Mapping[str, object] | None) -> dict[str, 
 
 
 def _run_git(cwd: Path, *arguments: str) -> None:
-    result = subprocess.run(
-        ["git", *arguments],
-        cwd=cwd,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        check=False,
-    )
+    result = run_sync(["git", *arguments], cwd=cwd)
     if result.returncode:
         detail = (result.stderr or result.stdout).strip()
         raise RuntimeConfigurationError(f"unable to prepare deployment source: {detail or 'git command failed'}")
@@ -195,9 +187,8 @@ class RestrictedKubectlRunner:
 
     async def __call__(self, command: list[str]) -> tuple[int, str, str]:
         self._validate(command)
-        process = await asyncio.create_subprocess_exec(
-            str(self._kubectl_path),
-            *command[1:],
+        process = await spawn(
+            [str(self._kubectl_path), *command[1:]],
             env=self._environment,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -328,9 +319,8 @@ class RegisteredGuideCommandRunner:
             self._evidence.extend(self._take_kubectl_evidence())
             return result
         self._validate_helm(command)
-        process = await asyncio.create_subprocess_exec(
-            str(self._helm_path),
-            *command[1:],
+        process = await spawn(
+            [str(self._helm_path), *command[1:]],
             env=self._kubectl._environment,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -360,17 +350,19 @@ class RegisteredGuideCommandRunner:
         )
         if not is_allowed:
             raise RuntimeConfigurationError("model secret provisioning is outside the registered Guide plan")
-        create = await asyncio.create_subprocess_exec(
-            str(self._kubectl._kubectl_path),
-            "create",
-            "secret",
-            "generic",
-            "llm-d-hf-token",
-            "--namespace",
-            namespace,
-            f"--from-file=HF_TOKEN={token_file}",
-            "--dry-run=client",
-            "--output=yaml",
+        create = await spawn(
+            [
+                str(self._kubectl._kubectl_path),
+                "create",
+                "secret",
+                "generic",
+                "llm-d-hf-token",
+                "--namespace",
+                namespace,
+                f"--from-file=HF_TOKEN={token_file}",
+                "--dry-run=client",
+                "--output=yaml",
+            ],
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
@@ -378,12 +370,14 @@ class RegisteredGuideCommandRunner:
         if create.returncode != 0:
             self._record(["kubectl", "create", "secret"], create.returncode, _redact_output(stderr))
             raise RuntimeError("host Hugging Face token could not be converted to a Kubernetes Secret")
-        apply = await asyncio.create_subprocess_exec(
-            str(self._kubectl._kubectl_path),
-            "apply",
-            "--namespace",
-            namespace,
-            "--filename=-",
+        apply = await spawn(
+            [
+                str(self._kubectl._kubectl_path),
+                "apply",
+                "--namespace",
+                namespace,
+                "--filename=-",
+            ],
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -418,9 +412,8 @@ class RegisteredGuideCommandRunner:
                 "assert response.status == 200"
             ),
         ]
-        process = await asyncio.create_subprocess_exec(
-            str(self._kubectl._kubectl_path),
-            *command[1:],
+        process = await spawn(
+            [str(self._kubectl._kubectl_path), *command[1:]],
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )

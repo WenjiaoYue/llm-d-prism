@@ -31,7 +31,7 @@ function initialAccessModeFor(status) {
     return preferred?.mode || 'dra';
 }
 
-export function InstallAcceleratorModal({ isOpen, accelerator, defaultNamespace, status, initialAccessMode, onClose, onOperationStarted }) {
+export function InstallAcceleratorModal({ isOpen, accelerator, defaultNamespace, status, initialAccessMode, clusterId, onClose, onOperationStarted }) {
     const [request, setRequest] = useState({
         accelerator,
         access_mode: initialAccessModeFor(status),
@@ -76,7 +76,7 @@ export function InstallAcceleratorModal({ isOpen, accelerator, defaultNamespace,
         setChecking(true);
         setError(null);
         try {
-            const result = await preflightAcceleratorInstall(request, { signal: controller.signal });
+            const result = await preflightAcceleratorInstall(request, { signal: controller.signal, clusterId });
             setPreflight(result);
             keyRef.current = result?.allowed ? idempotencyKey() : null;
         } catch (preflightError) {
@@ -91,7 +91,7 @@ export function InstallAcceleratorModal({ isOpen, accelerator, defaultNamespace,
         setInstalling(true);
         setError(null);
         try {
-            const operation = await installAccelerator(request, keyRef.current);
+            const operation = await installAccelerator(request, keyRef.current, clusterId);
             onOperationStarted(operation);
             onClose();
         } catch (installError) {

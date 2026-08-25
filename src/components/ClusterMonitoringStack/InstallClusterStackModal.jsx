@@ -20,7 +20,7 @@ function checkPassed(check) {
     return check?.passed === true || ['passed', 'ready', 'ok', 'success'].includes(check?.status);
 }
 
-export function InstallClusterStackModal({ isOpen, namespace, onClose, onOperationStarted }) {
+export function InstallClusterStackModal({ isOpen, namespace, clusterId, onClose, onOperationStarted }) {
     const [request, setRequest] = useState({ namespace, mode: 'central', enable_tls: false });
     const [preflight, setPreflight] = useState(null);
     const [error, setError] = useState(null);
@@ -54,7 +54,7 @@ export function InstallClusterStackModal({ isOpen, namespace, onClose, onOperati
         setChecking(true);
         setError(null);
         try {
-            const result = await preflightClusterStackInstall(request, { signal: controller.signal });
+            const result = await preflightClusterStackInstall(request, { signal: controller.signal, clusterId });
             setPreflight(result);
             keyRef.current = result?.allowed ? idempotencyKey() : null;
         } catch (preflightError) {
@@ -69,7 +69,7 @@ export function InstallClusterStackModal({ isOpen, namespace, onClose, onOperati
         setInstalling(true);
         setError(null);
         try {
-            const operation = await installClusterStack(request, keyRef.current);
+            const operation = await installClusterStack(request, keyRef.current, clusterId);
             onOperationStarted(operation);
             onClose();
         } catch (installError) {

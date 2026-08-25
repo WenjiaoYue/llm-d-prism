@@ -7,8 +7,6 @@ from typing import Annotated
 
 from fastapi import APIRouter, Header, HTTPException, Query
 
-from llm_d_bench.monitoring import port_forward
-
 from .errors import AcceleratorError
 from .models import (
     AcceleratorCapabilitiesResponse,
@@ -47,13 +45,18 @@ async def status(
     accelerator: str,
     namespace: Annotated[str, Query(max_length=63)] = "intel-xpumd",
     access_mode: Annotated[GpuAccess | None, Query()] = None,
+    cluster_id: str | None = Query(default=None, max_length=64),
 ) -> AcceleratorStatusResponse:
     try:
-        return await get_status(accelerator, validate_namespace(namespace), access_mode)
+        return await get_status(
+            accelerator, validate_namespace(namespace), access_mode, cluster_id=cluster_id
+        )
     except AcceleratorError as error:
         raise _http_error(error) from error
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
+    except FileNotFoundError as error:
+        raise HTTPException(status_code=404, detail={"code": "CLUSTER_NOT_FOUND", "message": str(error)}) from error
     except Exception as error:
         logger.exception("Unable to query accelerator observability")
         raise HTTPException(
@@ -64,7 +67,9 @@ async def status(
 
 @router.post("/{accelerator}/installations/preflight", response_model=AcceleratorPreflightResponse)
 async def installation_preflight(
-    accelerator: str, request: AcceleratorInstallRequest
+    accelerator: str,
+    request: AcceleratorInstallRequest,
+    cluster_id: str | None = Query(default=None, max_length=64),
 ) -> AcceleratorPreflightResponse:
     try:
         if request.accelerator != accelerator:
@@ -73,9 +78,11 @@ async def installation_preflight(
                 "Request accelerator does not match the path accelerator",
                 status_code=422,
             )
-        return await preflight(request)
+        return await preflight(request, cluster_id=cluster_id)
     except AcceleratorError as error:
         raise _http_error(error) from error
+    except FileNotFoundError as error:
+        raise HTTPException(status_code=404, detail={"code": "CLUSTER_NOT_FOUND", "message": str(error)}) from error
 
 
 @router.post("/{accelerator}/installations", response_model=AcceleratorOperationResponse, status_code=202)
@@ -83,6 +90,7 @@ async def create_installation(
     accelerator: str,
     request: AcceleratorInstallRequest,
     idempotency_key: str | None = Header(default=None, max_length=128),
+    cluster_id: str | None = Query(default=None, max_length=64),
 ) -> AcceleratorOperationResponse:
     try:
         if request.accelerator != accelerator:
@@ -91,9 +99,11 @@ async def create_installation(
                 "Request accelerator does not match the path accelerator",
                 status_code=422,
             )
-        return await install(request, idempotency_key=idempotency_key)
+        return await install(request, idempotency_key=idempotency_key, cluster_id=cluster_id)
     except AcceleratorError as error:
         raise _http_error(error) from error
+    except FileNotFoundError as error:
+        raise HTTPException(status_code=404, detail={"code": "CLUSTER_NOT_FOUND", "message": str(error)}) from error
 
 
 @router.get("/{accelerator}/operations/{operation_id}", response_model=AcceleratorOperationResponse)
@@ -106,11 +116,16 @@ async def operation(accelerator: str, operation_id: str) -> AcceleratorOperation
 
 
 @router.get("/{accelerator}/links", response_model=AcceleratorLinksResponse)
-async def links(accelerator: str) -> AcceleratorLinksResponse:
+async def links(
+    accelerator: str,
+    cluster_id: str | None = Query(default=None, max_length=64),
+) -> AcceleratorLinksResponse:
     try:
-        return await get_links(accelerator)
+        return await get_links(accelerator, cluster_id=cluster_id)
     except AcceleratorError as error:
         raise _http_error(error) from error
+    except FileNotFoundError as error:
+        raise HTTPException(status_code=404, detail={"code": "CLUSTER_NOT_FOUND", "message": str(error)}) from error
     except Exception as error:
         logger.exception("Unable to resolve accelerator observability links")
         raise HTTPException(
@@ -119,4 +134,3 @@ async def links(accelerator: str) -> AcceleratorLinksResponse:
         ) from error
 
 
-router.add_event_handler("shutdown", port_forward.shutdown)

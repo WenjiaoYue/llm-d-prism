@@ -8,7 +8,6 @@ import json
 import math
 import os
 import shutil
-import subprocess
 import sys
 from functools import singledispatchmethod
 from pathlib import Path
@@ -24,6 +23,7 @@ from ..models import (
 )
 from ..process import CommandResult, RunContext
 from ..traces import BasetenTrace, BaseTrace, WekaPublicDatasetTrace, trace_registry
+from llm_d_bench.utils.shell import run_sync, which
 from .analytics import (
     completion_timeline as _completion_timeline,
 )
@@ -210,7 +210,7 @@ class AIPerfBackend(CommandBackend):
         configured = os.environ.get("AIPERF_EXECUTABLE")
         if configured:
             return str(Path(configured).expanduser())
-        return shutil.which("aiperf") or str(self.managed_executable_path())
+        return which("aiperf") or str(self.managed_executable_path())
 
     @staticmethod
     def managed_executable_path() -> Path:
@@ -218,7 +218,7 @@ class AIPerfBackend(CommandBackend):
 
     def descriptor(self) -> BackendDescriptor:
         executable = self.executable
-        available = bool(Path(executable).is_file() or shutil.which(executable))
+        available = bool(Path(executable).is_file() or which(executable))
         configured = bool(os.environ.get("AIPERF_EXECUTABLE"))
         return BackendDescriptor(
             name=self.name,
@@ -256,7 +256,7 @@ class AIPerfBackend(CommandBackend):
             if destination.is_file():
                 return
             try:
-                result = subprocess.run(
+                result = run_sync(
                     [
                         sys.executable,
                         "-m",
@@ -265,13 +265,9 @@ class AIPerfBackend(CommandBackend):
                         "--disable-pip-version-check",
                         f"aiperf=={cls.VERSION}",
                     ],
-                    capture_output=True,
-                    text=True,
                     timeout=1800,
-                    shell=False,
-                    check=False,
                 )
-            except subprocess.TimeoutExpired as error:
+            except TimeoutError as error:
                 raise SimulationConfigurationError("AIPerf installation timed out after 30 minutes") from error
             if result.returncode != 0 or not destination.is_file():
                 detail = (result.stderr or result.stdout or "pip install failed").strip()
@@ -279,7 +275,7 @@ class AIPerfBackend(CommandBackend):
 
     async def prepare_executable(self, context: RunContext) -> str:
         executable = self.executable
-        if Path(executable).is_file() or shutil.which(executable):
+        if Path(executable).is_file() or which(executable):
             return executable
         if os.environ.get("AIPERF_EXECUTABLE"):
             raise SimulationConfigurationError(f"Configured AIPerf executable '{executable}' was not found")

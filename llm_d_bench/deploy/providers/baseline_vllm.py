@@ -13,6 +13,7 @@ import yaml
 
 from llm_d_bench.common.hashing import stable_hash
 from llm_d_bench.deploy.providers.guide_adapter import GuideDefinition, GuideDeploymentArtifact, ValidationResult
+from llm_d_bench.utils.shell import spawn
 
 
 class BaselineVllmAdapter:
@@ -157,8 +158,8 @@ class BaselineVllmAdapter:
     async def _build_image(self, source: str, image: str) -> None:
         if self._docker_path is None or not self._docker_path.is_file():
             raise ValueError("Docker is required to build an image from source")
-        process = await asyncio.create_subprocess_exec(
-            str(self._docker_path), "build", "--tag", image, source,
+        process = await spawn(
+            [str(self._docker_path), "build", "--tag", image, source],
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         )
         _stdout, stderr = await process.communicate()

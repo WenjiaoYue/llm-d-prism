@@ -6,7 +6,6 @@ import asyncio
 import json
 import os
 import signal
-import shutil
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -20,6 +19,7 @@ from llm_d_bench.deploy.configuration_adapter import configuration_checksum
 from llm_d_bench.deploy.contracts import DeployableConfiguration, DeploymentRunCreateRequest, DeploymentStatus
 from llm_d_bench.evaluate.models import EvaluationCreateRequest, SourceSpec
 from llm_d_bench.evaluate.source import discover_guides, resolve_source
+from llm_d_bench.utils.shell import spawn, which
 
 router = APIRouter(prefix="/api/v1/evaluate", tags=["evaluate"])
 _store = deployment_run_manager.store
@@ -423,7 +423,7 @@ def _seconds_to_ms(value):
 
 def _cli() -> str:
     candidate = _root / ".venv/bin/llmdbenchmark"
-    return str(candidate) if candidate.is_file() else shutil.which("llmdbenchmark") or ""
+    return str(candidate) if candidate.is_file() else which("llmdbenchmark") or ""
 
 
 def _execution_model(execution) -> str:
@@ -476,8 +476,8 @@ async def _execute(run_id: str) -> None:
         ]
         if not environment.get("KUBECONFIG"):
             command = [item for item in command if item != "--kubeconfig" and item != ""]
-        process = await asyncio.create_subprocess_exec(
-            *command,
+        process = await spawn(
+            command,
             cwd=str(_root),
             env=environment,
             stdout=asyncio.subprocess.PIPE,

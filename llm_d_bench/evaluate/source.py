@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import re
-import subprocess
 import tempfile
 from pathlib import Path
 from urllib.parse import urlparse
 
 from llm_d_bench.evaluate.models import SourceSpec
+from llm_d_bench.utils.shell import run_sync
 
 _GUIDE_VARIANTS = {
     "optimized-baseline": [],
@@ -77,13 +77,13 @@ def discover_guides(root: Path) -> list[dict]:
 
 
 def _git(cwd: Path, *arguments: str) -> None:
-    result = subprocess.run(["git", *arguments], cwd=cwd, capture_output=True, text=True, check=False)
+    result = run_sync(["git", *arguments], cwd=cwd)
     if result.returncode:
         raise ValueError((result.stderr or result.stdout or "Git operation failed").strip())
 
 
 def _git_output(cwd: Path, *arguments: str) -> str:
-    result = subprocess.run(["git", *arguments], cwd=cwd, capture_output=True, text=True, check=False)
+    result = run_sync(["git", *arguments], cwd=cwd)
     if result.returncode:
         raise ValueError((result.stderr or result.stdout or "Git operation failed").strip())
     return result.stdout.strip()

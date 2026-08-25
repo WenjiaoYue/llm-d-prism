@@ -31,7 +31,6 @@ import { candidateSearchRouter } from './candidateSearch.ts';
 import { configurationRouter } from './configuration.ts';
 import { guidePlanningRouter } from './guidePlanning.ts';
 import { monitoringRouter } from './monitoring.ts';
-import { clusterOverviewRouter } from './clusterOverview.ts';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
@@ -75,7 +74,6 @@ app.use(candidateSearchRouter);
 app.use(configurationRouter);
 app.use(guidePlanningRouter);
 app.use(monitoringRouter);
-app.use(clusterOverviewRouter);
 
 // Google Auth Client
 const auth = new GoogleAuth();

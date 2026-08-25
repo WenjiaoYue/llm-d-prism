@@ -83,7 +83,7 @@ function App() {
 
   const [navigationParams, setNavigationParams] = useState(() => {
     const params = new URLSearchParams(window.location.search);
-    return { intent: params.get('intent') || null, evaluationId: params.get('evaluationId') || null };
+  return { intent: params.get('intent') || null, evaluationId: params.get('evaluationId') || null, clusterId: params.get('clusterId') || null };
   });
 
   const [isMobileNavOpen, setIsMobileNavOpen] = useState(false);
@@ -172,6 +172,13 @@ function App() {
     } else {
       params.delete('evaluationId');
       resolvedParams.evaluationId = null;
+    }
+    if (view === 'cluster-monitoring-stack' && extraParams?.clusterId) {
+      params.set('clusterId', extraParams.clusterId);
+      resolvedParams.clusterId = extraParams.clusterId;
+    } else {
+      params.delete('clusterId');
+      resolvedParams.clusterId = null;
     }
     setNavigationParams(resolvedParams);
 
@@ -262,8 +269,8 @@ function App() {
             {currentView === 'prefix-cache-offloading' && <PrefixCacheOffloadingDashboard onNavigateBack={() => handleNavigate('home')} onNavigate={handleNavigate} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} />}
             {currentView === 'pd-disaggregation' && <PdDisaggregationDashboard onNavigateBack={() => handleNavigate('home')} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} />}
             {currentView === 'regressions-analysis' && <RegressionsAnalysisDashboard onNavigateBack={() => handleNavigate('home')} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} />}
-            {currentView === 'cluster-monitoring-stack' && <ClusterMonitoringStackDashboard onNavigateBack={() => handleNavigate('home')} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} />}
-            {currentView === 'optimization-cluster' && <OptimizationClusterOverview onNavigate={handleNavigate} />}
+            {currentView === 'cluster-monitoring-stack' && <ClusterMonitoringStackDashboard onNavigateBack={() => handleNavigate('home')} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} initialClusterId={navigationParams.clusterId} />}
+            {currentView === 'optimization-cluster' && <OptimizationClusterOverview onNavigate={handleNavigate} onNavigateBack={() => handleNavigate('home')} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} />}
             {currentView === 'optimization-evaluate' && <OptimizationEvaluateWorkspace onNavigate={handleNavigate} />}
             {currentView === 'optimization-evaluation-details' && <OptimizationEvaluationDetails onNavigate={handleNavigate} />}
             {currentView === 'optimization-explore' && <div className="p-8 text-center text-slate-400 mt-20">Optimization / Explore module is ready for implementation.</div>}

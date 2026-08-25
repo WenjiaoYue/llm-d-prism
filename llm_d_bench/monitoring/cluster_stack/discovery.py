@@ -6,7 +6,7 @@ import json
 from datetime import UTC, datetime
 from typing import Any
 
-from llm_d_bench.monitoring.kubernetes import CommandNotFoundError, CommandResult, CommandRunner
+from llm_d_bench.utils.shell import CommandNotFoundError, CommandResult, CommandRunner
 
 from .errors import ClusterStackError
 from .models import (
