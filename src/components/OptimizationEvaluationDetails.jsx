@@ -1,5 +1,7 @@
 import { useEffect, useState } from "react";
-import { AlertTriangle, ArrowLeft, ChevronDown, ChevronRight, FileText, RefreshCw, RotateCcw, Server, Square, Terminal, Trash2 } from "lucide-react";
+import { AlertTriangle, ArrowLeft, ChevronDown, ChevronRight, FileText, RefreshCw, RotateCcw, Send, Server, Square, Terminal, TrendingUp, Trash2 } from "lucide-react";
+import { CartesianGrid, ResponsiveContainer, Scatter, ScatterChart, Tooltip as RechartsTooltip, XAxis, YAxis } from "recharts";
+import { getParetoFrontier } from "../utils/dashboardHelpers";
 
 const terminalStatuses = new Set(["succeeded", "failed", "cancelled", "cleaned"]);
 
@@ -49,6 +51,171 @@ function deploymentCases(details) {
         deploymentRunId: details.deployment.id,
         evaluationCase: details.workflow,
     }));
+}
+
+function extractBenchmarks(details) {
+    const items = [];
+    if (details.cases) {
+        for (const entry of details.cases) {
+            const metrics = entry.case?.metrics;
+            if (!metrics) continue;
+            const spec = entry.case.spec || {};
+            items.push({
+                id: entry.case.id,
+                name: `${spec.model || "model"} · ${spec.guide || entry.case.kind || ""}`.trim(),
+                model: spec.model,
+                guide: spec.guide,
+                replicas: spec.decode_replicas || spec.replicas,
+                tp: spec.decode_tensor_parallel_size || spec.tensor_parallel_size,
+                metrics,
+            });
+        }
+    } else if (details.evaluation?.metrics) {
+        const workflow = details.workflow || {};
+        items.push({
+            id: details.evaluation.id || workflow.id,
+            name: `${workflow.model || "model"} · ${workflow.harness || ""}`.trim(),
+            model: workflow.model,
+            guide: workflow.harness,
+            replicas: workflow.replicas,
+            tp: workflow.tensor_parallel_size,
+            metrics: details.evaluation.metrics,
+        });
+    }
+    return items;
+}
+
+const METRIC_FIELDS = [
+    { key: "throughput_tps", label: "Output throughput", unit: "tok/s", betterHigher: true },
+    { key: "throughput_rps", label: "Request rate", unit: "req/s", betterHigher: true },
+    { key: "ttft_ms", label: "TTFT (median)", unit: "ms", betterHigher: false },
+    { key: "tpot_ms", label: "TPOT (median)", unit: "ms", betterHigher: false },
+    { key: "benchmark_time_seconds", label: "Benchmark time", unit: "s", betterHigher: false },
+];
+
+function formatMetric(value) {
+    if (typeof value !== "number" || Number.isNaN(value)) return "-";
+    if (value >= 1000) return value.toLocaleString(undefined, { maximumFractionDigits: 0 });
+    if (value >= 10) return value.toLocaleString(undefined, { maximumFractionDigits: 1 });
+    return value.toLocaleString(undefined, { maximumFractionDigits: 2 });
+}
+
+function deltaTone(delta, betterHigher) {
+    if (typeof delta !== "number" || Number.isNaN(delta) || delta === 0) return "text-slate-400";
+    const improved = betterHigher ? delta > 0 : delta < 0;
+    return improved ? "text-emerald-300" : "text-red-300";
+}
+
+function BenchmarkPanel({ benchmarks }) {
+    const withMetrics = benchmarks.filter((item) => item.metrics && METRIC_FIELDS.some((field) => typeof item.metrics[field.key] === "number"));
+    if (!withMetrics.length) return null;
+    return <section className="space-y-3">
+        <h2 className="flex items-center gap-2 text-sm font-semibold"><FileText className="h-4 w-4 text-cyan-300" />Performance</h2>
+        <div className="grid gap-3 lg:grid-cols-2 xl:grid-cols-3">
+            {withMetrics.map((item) => <article key={item.id} className="border border-slate-800 bg-slate-950/40 p-4">
+                <div className="flex items-start justify-between gap-2">
+                    <b className="min-w-0 flex-1 truncate text-sm">{item.name || item.model || item.id}</b>
+                    {item.guide && <span className="shrink-0 border border-cyan-500/30 bg-cyan-500/10 px-2 py-0.5 text-[10px] text-cyan-200">{item.guide}</span>}
+                </div>
+                <div className="mt-2 flex flex-wrap gap-2 text-[10px] text-slate-500">
+                    {item.tp != null && <span className="border border-slate-700 px-1.5 py-0.5">TP {item.tp}</span>}
+                    {item.replicas != null && <span className="border border-slate-700 px-1.5 py-0.5">Replicas {item.replicas}</span>}
+                </div>
+                <div className="mt-3 grid grid-cols-2 gap-3">
+                    {METRIC_FIELDS.map((field) => <div key={field.key}>
+                        <p className="text-[10px] uppercase text-slate-500">{field.label}</p>
+                        <p className="mt-0.5 text-sm text-slate-200">{formatMetric(item.metrics[field.key])}<span className="ml-1 text-[10px] text-slate-500">{typeof item.metrics[field.key] === "number" ? field.unit : ""}</span></p>
+                    </div>)}
+                </div>
+            </article>)}
+        </div>
+    </section>;
+}
+
+function FrontierTooltip({ active, payload }) {
+    if (!active || !payload?.length) return null;
+    const point = payload[0].payload;
+    return <div className="border border-slate-700 bg-slate-900 p-2 text-xs">
+        <p className="text-slate-200">{point.name}</p>
+        {point.onFrontier && <p className="text-amber-300">On optimal frontier</p>}
+        <p className="mt-1 text-slate-400">{point.xLabel} {formatMetric(point.vx)} ms</p>
+        <p className="text-slate-400">Throughput {formatMetric(point.vy)} tok/s</p>
+    </div>;
+}
+
+const FRONTIER_X_OPTIONS = [
+    { key: "ttft_ms", label: "TTFT" },
+    { key: "tpot_ms", label: "TPOT" },
+];
+
+function FrontierChart({ benchmarks }) {
+    const [xMetric, setXMetric] = useState("ttft_ms");
+    const xLabel = FRONTIER_X_OPTIONS.find((option) => option.key === xMetric)?.label || "TTFT";
+    const points = benchmarks
+        .filter((item) => item.metrics && typeof item.metrics[xMetric] === "number" && typeof item.metrics.throughput_tps === "number")
+        .map((item) => ({ vx: item.metrics[xMetric], vy: item.metrics.throughput_tps, name: item.name || item.model || item.id, guide: item.guide, id: item.id, xLabel }));
+    if (points.length < 2) return null;
+    const frontier = getParetoFrontier(points, true, true);
+    const frontierIds = new Set(frontier.map((point) => point.id));
+    const base = points.filter((point) => !frontierIds.has(point.id));
+    const frontierPoints = frontier.map((point) => ({ ...point, onFrontier: true }));
+    return <section className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="flex items-center gap-2 text-sm font-semibold"><TrendingUp className="h-4 w-4 text-cyan-300" />Performance frontier</h2>
+            <div className="flex items-center gap-1">
+                {FRONTIER_X_OPTIONS.map((option) => <button key={option.key} onClick={() => setXMetric(option.key)} className={`border px-2 py-1 text-[10px] uppercase ${xMetric === option.key ? "border-cyan-500/50 bg-cyan-500/10 text-cyan-200" : "border-slate-700 text-slate-400 hover:border-slate-500"}`}>{option.label}</button>)}
+            </div>
+        </div>
+        <p className="text-[11px] text-slate-500">Lower {xLabel} and higher throughput is better. Points marked ★ sit on the optimal frontier — no other configuration is faster and higher-throughput at the same time.</p>
+        <div className="border border-slate-800 bg-slate-950/40 p-4" style={{ height: 360 }}>
+            <ResponsiveContainer width="100%" height="100%">
+                <ScatterChart margin={{ top: 10, right: 24, bottom: 28, left: 8 }}>
+                    <CartesianGrid stroke="#1e293b" />
+                    <XAxis type="number" dataKey="vx" name={xLabel} unit=" ms" stroke="#64748b" tick={{ fontSize: 11, fill: "#94a3b8" }} label={{ value: `${xLabel} (ms) — lower is better`, position: "bottom", fill: "#64748b", fontSize: 11 }} />
+                    <YAxis type="number" dataKey="vy" name="Throughput" unit=" tok/s" stroke="#64748b" tick={{ fontSize: 11, fill: "#94a3b8" }} width={70} label={{ value: "Throughput (tok/s)", angle: -90, position: "insideLeft", fill: "#64748b", fontSize: 11 }} />
+                    <RechartsTooltip content={<FrontierTooltip />} cursor={{ strokeDasharray: "3 3", stroke: "#475569" }} />
+                    <Scatter data={base} fill="#38bdf8" />
+                    <Scatter data={frontierPoints} fill="#facc15" shape="star" line={{ stroke: "#facc15", strokeWidth: 1 }} />
+                </ScatterChart>
+            </ResponsiveContainer>
+        </div>
+    </section>;
+}
+
+function ComparisonTable({ report }) {
+    const comparisons = report?.comparisons || [];
+    if (!comparisons.length) return null;
+    return <section className="space-y-3">
+        <h2 className="flex items-center gap-2 text-sm font-semibold"><FileText className="h-4 w-4 text-emerald-300" />Baseline comparison</h2>
+        <div className="overflow-auto border border-slate-800 bg-slate-950/40">
+            <table className="w-full min-w-[720px] border-collapse text-xs">
+                <thead>
+                    <tr className="border-b border-slate-800 text-left text-[10px] uppercase text-slate-500">
+                        <th className="p-3 font-medium">Guide</th>
+                        {METRIC_FIELDS.filter((field) => field.key !== "benchmark_time_seconds").map((field) => <th key={field.key} className="p-3 font-medium">{field.label} <span className="text-slate-600">({field.unit})</span></th>)}
+                    </tr>
+                </thead>
+                <tbody>
+                    {comparisons.map((row) => <tr key={row.guide_case_id} className="border-b border-slate-900 last:border-0">
+                        <td className="p-3 align-top">
+                            <p className="text-slate-200">{row.guide}</p>
+                            <p className="mt-0.5 font-mono text-[10px] text-slate-500">{row.workload_id}</p>
+                        </td>
+                        {METRIC_FIELDS.filter((field) => field.key !== "benchmark_time_seconds").map((field) => {
+                            const guideValue = row.guide_metrics?.[field.key];
+                            const baselineValue = row.baseline_metrics?.[field.key];
+                            const delta = row.delta_percent?.[field.key];
+                            return <td key={field.key} className="p-3 align-top">
+                                <p className="text-slate-200">{formatMetric(guideValue)}</p>
+                                <p className="mt-0.5 text-[10px] text-slate-500">base {formatMetric(baselineValue)}</p>
+                                {typeof delta === "number" && <p className={`mt-0.5 text-[10px] ${deltaTone(delta, field.betterHigher)}`}>{delta > 0 ? "+" : ""}{delta}%</p>}
+                            </td>;
+                        })}
+                    </tr>)}
+                </tbody>
+            </table>
+        </div>
+    </section>;
 }
 
 export default function OptimizationEvaluationDetails({ onNavigate }) {
@@ -114,6 +281,12 @@ export default function OptimizationEvaluationDetails({ onNavigate }) {
     };
 
     const cases = details ? deploymentCases(details) : [];
+    const benchmarks = details ? extractBenchmarks(details) : [];
+    const sendToSimulate = () => {
+        if (!benchmarks.length) return;
+        sessionStorage.setItem("prism_simulate_benchmarks", JSON.stringify(benchmarks));
+        onNavigate("optimization-simulate");
+    };
     const toggleLogs = (item) => {
         const key = `${item.deploymentRunId}:${item.id}`;
         setExpandedLogs((current) => ({ ...current, [key]: !current[key] }));
@@ -151,7 +324,10 @@ export default function OptimizationEvaluationDetails({ onNavigate }) {
                 <button title="Back to evaluations" onClick={() => onNavigate("optimization-evaluate")} className="inline-flex h-9 w-9 items-center justify-center border border-slate-700 text-slate-300 hover:border-cyan-500 hover:text-cyan-200"><ArrowLeft className="h-4 w-4" /></button>
                 <div><p className="text-xs font-semibold uppercase text-emerald-400">Optimization / Evaluate</p><h1 className="mt-1 text-2xl font-semibold">Evaluation details</h1><p className="mt-1 font-mono text-xs text-slate-500">{evaluationId || "No evaluation selected"}</p></div>
             </div>
-            <button title="Refresh deployment status and details" onClick={() => loadDetails({ refreshDeployments: true })} className="inline-flex h-9 w-9 items-center justify-center border border-slate-700 text-slate-300 hover:border-cyan-500 hover:text-cyan-200"><RefreshCw className={`h-4 w-4 ${loading ? "animate-spin" : ""}`} /></button>
+            <div className="flex items-center gap-2">
+                <button title="Send benchmark results to Simulate & TCO" disabled={!benchmarks.length} onClick={sendToSimulate} className="inline-flex h-9 items-center gap-2 border border-emerald-500/40 px-3 text-xs text-emerald-200 hover:border-emerald-400 disabled:opacity-40"><Send className="h-4 w-4" /> Send to Simulate &amp; TCO</button>
+                <button title="Refresh deployment status and details" onClick={() => loadDetails({ refreshDeployments: true })} className="inline-flex h-9 w-9 items-center justify-center border border-slate-700 text-slate-300 hover:border-cyan-500 hover:text-cyan-200"><RefreshCw className={`h-4 w-4 ${loading ? "animate-spin" : ""}`} /></button>
+            </div>
         </header>
         {error && <div className="flex gap-2 border border-red-500/30 bg-red-500/10 p-3 text-sm text-red-200"><AlertTriangle className="h-4 w-4" />{error}</div>}
         {loading && !details ? <p className="text-sm text-slate-500">Loading evaluation details...</p> : details && <>
@@ -162,6 +338,9 @@ export default function OptimizationEvaluationDetails({ onNavigate }) {
                 <div><p className="text-[11px] uppercase text-slate-500">Cases</p><p className="mt-1 text-sm text-slate-300">{cases.length}</p></div>
             </section>
             {details.workflow.error && <div className="border border-red-500/30 bg-red-500/10 p-3 text-sm text-red-200">{details.workflow.error}</div>}
+            <BenchmarkPanel benchmarks={benchmarks} />
+            <FrontierChart benchmarks={benchmarks} />
+            <ComparisonTable report={details.report} />
             <section className="space-y-4">
                 <h2 className="flex items-center gap-2 text-sm font-semibold"><Server className="h-4 w-4 text-emerald-300" />Deployments</h2>
                 {cases.length ? cases.map((item) => {
@@ -186,7 +365,6 @@ export default function OptimizationEvaluationDetails({ onNavigate }) {
                     </article>;
                 }) : <p className="border border-slate-800 p-4 text-sm text-slate-500">No deployment cases are available for this evaluation.</p>}
             </section>
-            {details.report && <section className="border border-slate-800 bg-slate-950/40 p-4"><h2 className="mb-3 text-sm font-semibold">Baseline comparison report</h2><pre className="max-h-96 overflow-auto bg-black/30 p-3 text-[11px] text-slate-400">{JSON.stringify(details.report, null, 2)}</pre></section>}
         </>}
     </section>;
 }

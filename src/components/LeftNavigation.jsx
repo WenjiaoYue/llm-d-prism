@@ -63,9 +63,8 @@ const MENU_GROUPS = [
         items: [
             { id: 'optimization-cluster', label: 'Cluster overview', icon: Network, view: 'optimization-cluster' },
             { id: 'cluster-monitoring-stack', label: 'Observability', icon: Webcam, view: 'cluster-monitoring-stack' },
+            { id: 'optimization-explore', label: 'Configuration', icon: ClipboardCheck, view: 'optimization-explore' },
             { id: 'optimization-evaluate', label: 'Evaluate', icon: Search, view: 'optimization-evaluate' },
-            { id: 'optimization-explore', label: 'Explore', icon: Compass, view: 'optimization-explore' },
-            { id: 'optimization-deploy', label: 'Plan & Deploy', icon: ClipboardCheck, view: 'optimization-deploy' },
             { id: 'optimization-simulate', label: 'Simulate & TCO', icon: FlaskConical, view: 'optimization-simulate' }
         ]
     }

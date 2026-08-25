@@ -736,6 +736,32 @@ async def reconcile_evaluate_runs() -> None:
         _workflow_tasks[workflow["id"]] = asyncio.create_task(_execute_workflow(workflow["id"]))
 
 
+@router.get("/deployments")
+async def list_ready_deployments() -> dict:
+    """Ready deployment executions that a benchmark-only run can target."""
+    items = []
+    for run in _store.list_runs():
+        for case in run.cases:
+            if not case.execution_id:
+                continue
+            execution = _store.get_execution(case.execution_id)
+            if execution is None or execution.status != DeploymentStatus.READY or execution.endpoint is None:
+                continue
+            created_at = getattr(run, "created_at", None)
+            items.append({
+                "deployment_execution_id": case.execution_id,
+                "deployment_run_id": run.id,
+                "model": _execution_model(execution),
+                "namespace": execution.namespace,
+                "endpoint": execution.endpoint.url,
+                "guide": case.provider_ref,
+                "cluster_session_id": execution.provenance.get("cluster_session_id"),
+                "created_at": created_at.isoformat() if hasattr(created_at, "isoformat") else created_at,
+            })
+    items.sort(key=lambda item: str(item.get("created_at") or ""), reverse=True)
+    return {"items": items}
+
+
 @router.get("/runs")
 async def list_runs() -> dict:
     return {"items": sorted(_records("benchmark"), key=lambda run: run["created_at"], reverse=True)}

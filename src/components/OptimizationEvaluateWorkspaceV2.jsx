@@ -565,7 +565,36 @@ export default function OptimizationEvaluateWorkspaceV2({ onNavigate }) {
     });
     const [resolvedSource, setResolvedSource] = useState(null);
     const [runtime, setRuntime] = useState(defaultRuntime);
-    const [workloads, setWorkloads] = useState([newWorkload("workload-1")]);
+    const [prefilledCount] = useState(() => {
+        try {
+            const raw = sessionStorage.getItem("prism_evaluate_prefill_workloads");
+            if (raw) {
+                const parsed = JSON.parse(raw);
+                return Array.isArray(parsed) ? parsed.length : 0;
+            }
+        } catch {
+            // Ignore malformed prefill payloads.
+        }
+        return 0;
+    });
+    const [prefillDismissed, setPrefillDismissed] = useState(false);
+    const [workloads, setWorkloads] = useState(() => {
+        try {
+            const raw = sessionStorage.getItem("prism_evaluate_prefill_workloads");
+            if (raw) {
+                sessionStorage.removeItem("prism_evaluate_prefill_workloads");
+                const parsed = JSON.parse(raw);
+                if (Array.isArray(parsed) && parsed.length)
+                    return parsed.map((item, index) => ({
+                        ...newWorkload(item.id || `workload-${index + 1}`),
+                        ...item,
+                    }));
+            }
+        } catch {
+            // Ignore malformed prefill payloads and fall back to a blank workload.
+        }
+        return [newWorkload("workload-1")];
+    });
     const [runs, setRuns] = useState([]);
     const [session, setSession] = useState(null);
     const [busy, setBusy] = useState(false);
@@ -573,6 +602,56 @@ export default function OptimizationEvaluateWorkspaceV2({ onNavigate }) {
     const [sourceError, setSourceError] = useState("");
     const [error, setError] = useState("");
     const sessionId = sessionStorage.getItem("prism_cluster_session_id") || "";
+
+    // Mode B — benchmark an already-deployed service (no redeploy) via POST /runs.
+    const [readyDeployments, setReadyDeployments] = useState([]);
+    const [benchTargetId, setBenchTargetId] = useState("");
+    const [benchParams, setBenchParams] = useState({
+        harness: "inference-perf",
+        workload: "sanity_random.yaml",
+        parallelism: 1,
+    });
+    const [benchBusy, setBenchBusy] = useState(false);
+    const [benchNotice, setBenchNotice] = useState("");
+
+    const loadReadyDeployments = async () => {
+        try {
+            const payload = await api("/api/v1/evaluate/deployments");
+            const items = payload.items || [];
+            setReadyDeployments(items);
+            setBenchTargetId((current) =>
+                items.some((item) => item.deployment_execution_id === current)
+                    ? current
+                    : items[0]?.deployment_execution_id || "",
+            );
+        } catch {
+            // Non-fatal: the existing-deployment picker just stays empty.
+        }
+    };
+
+    const runExistingBenchmark = async () => {
+        if (!benchTargetId) return;
+        setBenchBusy(true);
+        setError("");
+        setBenchNotice("");
+        try {
+            await api("/api/v1/evaluate/runs", {
+                method: "POST",
+                body: JSON.stringify({
+                    deployment_execution_id: benchTargetId,
+                    harness: benchParams.harness,
+                    workload: benchParams.workload,
+                    parallelism: Number(benchParams.parallelism),
+                }),
+            });
+            setBenchNotice("Benchmark started against the selected deployment.");
+            await loadRuns();
+        } catch (nextError) {
+            setError(nextError.message);
+        } finally {
+            setBenchBusy(false);
+        }
+    };
 
     const loadRuns = async () =>
         setRuns((await api("/api/v1/evaluate/workflow-runs")).items || []);
@@ -599,6 +678,7 @@ export default function OptimizationEvaluateWorkspaceV2({ onNavigate }) {
     useEffect(() => {
         Promise.all([
             loadRuns(),
+            loadReadyDeployments(),
             resolveSource(),
             sessionId
                 ? api(
@@ -612,6 +692,7 @@ export default function OptimizationEvaluateWorkspaceV2({ onNavigate }) {
             return undefined;
         const timer = window.setInterval(() => {
             loadRuns();
+            loadReadyDeployments();
         }, 5000);
         return () => window.clearInterval(timer);
     }, [runs]);
@@ -686,6 +767,77 @@ export default function OptimizationEvaluateWorkspaceV2({ onNavigate }) {
                     {error}
                 </div>
             )}
+            {prefilledCount > 0 && !prefillDismissed && (
+                <div className="flex items-center justify-between gap-2 border border-cyan-500/30 bg-cyan-500/10 p-3 text-sm text-cyan-200">
+                    <span>Prefilled {prefilledCount} workload{prefilledCount > 1 ? "s" : ""} from Configuration.</span>
+                    <button type="button" onClick={() => setPrefillDismissed(true)} className="text-cyan-300 hover:text-cyan-100">
+                        <X className="h-4 w-4" />
+                    </button>
+                </div>
+            )}
+            {!session && (
+                <div className="flex flex-wrap items-center justify-between gap-3 border border-amber-500/30 bg-amber-500/10 p-4">
+                    <div className="flex items-start gap-2">
+                        <Server className="mt-0.5 h-4 w-4 text-amber-300" />
+                        <div>
+                            <p className="text-sm font-semibold text-amber-100">No cluster connected</p>
+                            <p className="mt-0.5 text-xs text-amber-200/80">
+                                Evaluate deploys and benchmarks on a connected cluster. Connect one in Cluster overview to enable deploy and benchmark.
+                            </p>
+                        </div>
+                    </div>
+                    <button type="button" onClick={() => onNavigate("optimization-cluster")} className="inline-flex h-9 items-center gap-2 border border-amber-500/50 bg-amber-500/10 px-3 text-xs text-amber-100 hover:border-amber-400">
+                        <Server className="h-4 w-4" /> Connect cluster
+                    </button>
+                </div>
+            )}
+            <section className="border border-slate-800 bg-slate-950/40 p-4">
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                        <h2 className="text-sm font-semibold">Benchmark an existing deployment</h2>
+                        <p className="mt-0.5 text-xs text-slate-400">Run llm-d-benchmark against an already-deployed service — no redeploy.</p>
+                    </div>
+                    <button type="button" onClick={loadReadyDeployments} className="inline-flex h-8 items-center gap-2 border border-slate-700 px-2 text-xs text-slate-300">
+                        <RefreshCw className="h-3.5 w-3.5" /> Refresh
+                    </button>
+                </div>
+                {readyDeployments.length === 0 ? (
+                    <div className="border border-dashed border-slate-700 bg-slate-900/30 p-3 text-xs text-slate-500">
+                        No ready deployments yet. Start an evaluation below to deploy one, or generate a configuration first.
+                    </div>
+                ) : (
+                    <div className="grid gap-3 md:grid-cols-2">
+                        <div className="md:col-span-2">
+                            <span className="text-[11px] font-medium uppercase tracking-wide text-slate-400">Deployment</span>
+                            <select className={inputClass} value={benchTargetId} onChange={(event) => setBenchTargetId(event.target.value)}>
+                                {readyDeployments.map((item) => (
+                                    <option key={item.deployment_execution_id} value={item.deployment_execution_id}>
+                                        {item.model} · {item.namespace || "default"} · {item.endpoint}
+                                    </option>
+                                ))}
+                            </select>
+                        </div>
+                        <div>
+                            <span className="text-[11px] font-medium uppercase tracking-wide text-slate-400">Harness</span>
+                            <input className={inputClass} value={benchParams.harness} onChange={(event) => setBenchParams((previous) => ({ ...previous, harness: event.target.value }))} />
+                        </div>
+                        <div>
+                            <span className="text-[11px] font-medium uppercase tracking-wide text-slate-400">Workload</span>
+                            <input className={inputClass} value={benchParams.workload} onChange={(event) => setBenchParams((previous) => ({ ...previous, workload: event.target.value }))} />
+                        </div>
+                        <div>
+                            <span className="text-[11px] font-medium uppercase tracking-wide text-slate-400">Parallelism</span>
+                            <input type="number" min="1" max="32" className={inputClass} value={benchParams.parallelism} onChange={(event) => setBenchParams((previous) => ({ ...previous, parallelism: event.target.value }))} />
+                        </div>
+                        <div className="flex items-end justify-end">
+                            <button type="button" disabled={benchBusy || !benchTargetId} onClick={runExistingBenchmark} className="inline-flex h-9 items-center gap-2 border border-emerald-500 bg-emerald-500/10 px-3 text-xs text-emerald-200 disabled:opacity-40">
+                                <Play className="h-4 w-4" /> Run benchmark
+                            </button>
+                        </div>
+                    </div>
+                )}
+                {benchNotice && <p className="mt-2 text-xs text-emerald-300">{benchNotice}</p>}
+            </section>
             <div className="grid gap-5 xl:grid-cols-[minmax(0,1.15fr)_minmax(420px,0.85fr)]">
                 <form
                     onSubmit={(event) => {

@@ -7,6 +7,9 @@ export default defineConfig({
   plugins: [react(), tailwindcss()],
   envPrefix: ['VITE_', 'REACT_APP_'],
   server: {
+    watch: {
+      ignored: ['**/.venv/**', '**/node_modules/**', '**/dist/**', '**/.git/**', '**/server/results/**'],
+    },
     proxy: {
       '/api/auth': {
         target: process.env.VITE_AUTH_PROXY_TARGET || 'http://localhost:3000',

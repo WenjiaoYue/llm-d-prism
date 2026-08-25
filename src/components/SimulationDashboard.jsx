@@ -548,6 +548,19 @@ function responseStatusGuidance(statusCode) {
 }
 
 export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav, embedded = false }) {
+    const [receivedBenchmarks, setReceivedBenchmarks] = useState(() => {
+        try {
+            const raw = sessionStorage.getItem('prism_simulate_benchmarks');
+            if (raw) {
+                sessionStorage.removeItem('prism_simulate_benchmarks');
+                const parsed = JSON.parse(raw);
+                if (Array.isArray(parsed)) return parsed;
+            }
+        } catch {
+            // Ignore malformed handoff payloads.
+        }
+        return [];
+    });
     const [backends, setBackends] = useState([]);
     const [scenarios, setScenarios] = useState(FALLBACK_SCENARIOS);
     const [datasets, setDatasets] = useState([]);
@@ -1786,6 +1799,39 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
             />}
 
             <div className={`w-full space-y-5 px-6 lg:px-8 lg:pl-28 ${embedded ? '' : 'py-6'}`}>
+                {receivedBenchmarks.length > 0 && (
+                    <div className="rounded-lg border border-cyan-500/30 bg-cyan-500/10 p-4">
+                        <div className="mb-2 flex items-center justify-between">
+                            <span className="text-sm font-semibold text-cyan-100">Benchmark results from Evaluate</span>
+                            <Button variant="outline" size="sm" onClick={() => setReceivedBenchmarks([])}>Clear</Button>
+                        </div>
+                        <div className="overflow-x-auto">
+                            <table className="w-full text-xs">
+                                <thead>
+                                    <tr className="text-left text-slate-400">
+                                        <th className="py-1 pr-4">Config</th>
+                                        <th className="pr-4">TPS</th>
+                                        <th className="pr-4">RPS</th>
+                                        <th className="pr-4">TTFT (ms)</th>
+                                        <th className="pr-4">TPOT (ms)</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    {receivedBenchmarks.map((item) => (
+                                        <tr key={item.id} className="border-t border-slate-800 text-slate-200">
+                                            <td className="py-1 pr-4 font-mono">{item.name}{item.replicas ? ` · ${item.replicas}×TP${item.tp}` : ''}</td>
+                                            <td className="pr-4">{item.metrics?.throughput_tps ?? '—'}</td>
+                                            <td className="pr-4">{item.metrics?.throughput_rps ?? '—'}</td>
+                                            <td className="pr-4">{item.metrics?.ttft_ms ?? '—'}</td>
+                                            <td className="pr-4">{item.metrics?.tpot_ms ?? '—'}</td>
+                                        </tr>
+                                    ))}
+                                </tbody>
+                            </table>
+                        </div>
+                        <p className="mt-2 text-[10px] text-slate-500">Handed over from Evaluate for cost/performance analysis.</p>
+                    </div>
+                )}
                 {embedded && (
                     <div className="flex justify-end gap-2">
                         <Button variant="outline" size="sm" onClick={refreshAll} disabled={catalogLoading || listLoading}>
