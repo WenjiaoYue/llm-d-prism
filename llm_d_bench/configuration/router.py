@@ -9,8 +9,10 @@
 """FastAPI routes for Prism configuration processing."""
 
 import logging
+from pathlib import Path
 
 from fastapi import APIRouter, HTTPException
+from fastapi.responses import FileResponse
 from llm_d_bench.deploy.capabilities import deployment_capabilities
 
 from .errors import ConfigurationError
@@ -70,3 +72,20 @@ async def get_artifact(artifact_id: str) -> ConfigurationArtifactRecord:
     if artifact is None:
         raise HTTPException(status_code=404, detail="configuration artifact not found")
     return artifact
+
+
+@router.get("/artifacts/{artifact_id}/manifest")
+async def download_artifact_manifest(artifact_id: str) -> FileResponse:
+    artifact = get_configuration_artifact(artifact_id)
+    if artifact is None:
+        raise HTTPException(status_code=404, detail="configuration artifact not found")
+    from .service import CONFIGURATION_OUTPUT_DIR
+
+    path = (CONFIGURATION_OUTPUT_DIR / artifact.configuration_file.file_name).resolve()
+    if path.parent != CONFIGURATION_OUTPUT_DIR or not path.is_file():
+        raise HTTPException(status_code=404, detail="configuration manifest file not found")
+    return FileResponse(
+        Path(path),
+        media_type="application/yaml",
+        filename=artifact.configuration_file.file_name,
+    )

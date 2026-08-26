@@ -16,12 +16,11 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from llm_d_bench.cluster import deployment_runtime_overrides
-from llm_d_bench.configuration.models import SaveRequest
-from llm_d_bench.configuration.service import get_configuration_artifact, save_configuration
+from llm_d_bench.configuration.service import get_configuration_artifact
 from llm_d_bench.deploy.application import deployment_run_manager
-from llm_d_bench.deploy.configuration_adapter import configuration_checksum
 from llm_d_bench.deploy.contracts import DeployableConfiguration, DeploymentRunCreateRequest, DeploymentStatus, RuntimeBinding
 from llm_d_bench.evaluate.models import EvaluationCreateRequest
+from llm_d_bench.utils.artifacts import configuration_checksum
 
 router = APIRouter(prefix="/api/v1/evaluate", tags=["evaluate"])
 _store = deployment_run_manager.store
@@ -101,6 +100,9 @@ def _evaluation_cases(request: EvaluationCreateRequest, artifacts: dict) -> list
 
 
 def _case_configuration(workflow: dict, case: dict) -> DeployableConfiguration:
+    embedded = case.get("deployment_configuration")
+    if isinstance(embedded, dict):
+        return DeployableConfiguration.model_validate(embedded)
     artifact_id = case.get("configuration_artifact_id")
     legacy_artifact_id = workflow.get("configuration_artifact_id") if not artifact_id else None
     artifact_id = artifact_id or legacy_artifact_id
@@ -357,6 +359,10 @@ async def _execute_evaluation(workflow_id: str) -> None:
     workflow = _get("workflow", workflow_id)
     if workflow is None:
         return
+    current_task = asyncio.current_task()
+    registered_task = _workflow_tasks.get(workflow_id)
+    if registered_task is not None and registered_task is not current_task and not registered_task.done():
+        return
     workflow["status"] = "running"
     workflow["started_at"] = workflow.get("started_at") or _now()
     _save(workflow)
@@ -597,7 +603,10 @@ async def _kubectl_json(arguments: list[str], environment: dict[str, str]) -> di
     try:
         stdout, _ = await asyncio.wait_for(process.communicate(), timeout=5)
     except TimeoutError:
-        process.kill()
+        try:
+            process.kill()
+        except ProcessLookupError:
+            pass
         await process.wait()
         return None
     if process.returncode:
@@ -959,7 +968,7 @@ async def create_evaluation(request: EvaluationCreateRequest) -> dict:
         baseline = DeployableConfiguration(
             type="baseline",
             provider_ref="baseline-vllm",
-            format="manifest",
+            format="helm",
             content=baseline_content,
             checksum=configuration_checksum(baseline_content),
             provenance={
@@ -968,12 +977,7 @@ async def create_evaluation(request: EvaluationCreateRequest) -> dict:
                 "derived_from_configuration_artifact_id": source_artifact_id,
             },
         )
-        saved = save_configuration(SaveRequest(
-            deployable_configuration=baseline,
-            file={"name": f"baseline-{workflow['id']}-{case['id']}.yaml"},
-        ))
-        case["configuration_artifact_id"] = saved.artifact.artifact_id
-        workflow["configuration_artifacts"][saved.artifact.artifact_id] = baseline.checksum
+        case["deployment_configuration"] = baseline.model_dump(mode="json")
     try:
         _save(workflow)
         _workflow_tasks[workflow["id"]] = asyncio.create_task(_execute_evaluation(workflow["id"]))

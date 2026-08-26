@@ -10,7 +10,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, ChevronRight, Cpu, FileCode, Loader2, Send, WandSparkles } from 'lucide-react';
 import { loadGuideCatalog, planGuideDeployment } from './OptimizationWorkspace/guidePlanningBackend';
-import { checkOptimalBenchSupport, searchOptimalBenchCandidates } from './OptimizationWorkspace/candidateBackend';
+import { checkAicSupport, searchAicCandidates } from './OptimizationWorkspace/candidateBackend';
 import { loadClusters, selectCluster } from './OptimizationWorkspace/clusterBackend';
 import { loadConfigurationCapabilities, renderConfiguration, saveConfiguration } from './OptimizationWorkspace/configurationBackend';
 
@@ -71,7 +71,6 @@ async function resolveClusterSession(clusterId) {
 }
 
 export default function OptimizationConfiguration({ onNavigate }) {
-    const [sourceMode, setSourceMode] = useState('guide');
     const [clusters, setClusters] = useState([]);
     const [clustersLoading, setClustersLoading] = useState(true);
     const [clusterSessionLoading, setClusterSessionLoading] = useState(false);
@@ -90,6 +89,11 @@ export default function OptimizationConfiguration({ onNavigate }) {
     const [catalogLoading, setCatalogLoading] = useState(true);
     const [catalogError, setCatalogError] = useState('');
     const [selection, setSelection] = useState({ guide: '', accelerator: '', modelServer: '' });
+    const [guideSourceMode, setGuideSourceMode] = useState('official');
+    const [localGuidePath, setLocalGuidePath] = useState('');
+    const [remoteGuideRepository, setRemoteGuideRepository] = useState('llm-d/llm-d');
+    const [remoteGuideRef, setRemoteGuideRef] = useState('main');
+    const [remoteGuidePath, setRemoteGuidePath] = useState('');
     const [replicas, setReplicas] = useState(1);
     const [tensorParallelSize, setTensorParallelSize] = useState(1);
     const [prefillReplicas, setPrefillReplicas] = useState(1);
@@ -234,13 +238,16 @@ export default function OptimizationConfiguration({ onNavigate }) {
 
     const canGenerate = useMemo(
         () => Boolean(connectedCluster?.sessionId && selection.guide && selection.accelerator && selection.modelServer && model.trim())
+            && (guideSourceMode === 'official'
+                || (guideSourceMode === 'local' && localGuidePath.trim())
+                || (guideSourceMode === 'remote' && remoteGuideRepository.trim() && remoteGuideRef.trim() && remoteGuidePath.trim()))
             && Number.isInteger(Number(replicas)) && Number(replicas) >= 1
             && Number.isInteger(Number(tensorParallelSize)) && Number(tensorParallelSize) >= 1
             && (selection.guide !== 'pd-disaggregation' || (
                 Number.isInteger(Number(prefillReplicas)) && Number(prefillReplicas) >= 1
                 && Number.isInteger(Number(prefillTensorParallelSize)) && Number(prefillTensorParallelSize) >= 1
             )),
-        [connectedCluster, selection, model, replicas, tensorParallelSize, prefillReplicas, prefillTensorParallelSize],
+        [connectedCluster, selection, model, guideSourceMode, localGuidePath, remoteGuideRepository, remoteGuideRef, remoteGuidePath, replicas, tensorParallelSize, prefillReplicas, prefillTensorParallelSize],
     );
 
     const requireSelectedCluster = async () => {
@@ -264,6 +271,11 @@ export default function OptimizationConfiguration({ onNavigate }) {
             const current = await requireSelectedCluster();
             const result = await planGuideDeployment({
                 ...selection,
+                source: guideSourceMode === 'local'
+                    ? { mode: 'local', path: localGuidePath.trim() }
+                    : guideSourceMode === 'remote'
+                        ? { mode: 'remote', repository: remoteGuideRepository.trim(), ref: remoteGuideRef.trim(), path: remoteGuidePath.trim() }
+                        : { mode: 'official' },
                 model: model.trim(),
                 replicas: Number(replicas),
                 tensorParallelSize: Number(tensorParallelSize),
@@ -317,6 +329,7 @@ export default function OptimizationConfiguration({ onNavigate }) {
                     session_id: targetCluster.sessionId,
                     connection: targetCluster.transport,
                 },
+                deployment: planResult.deployment,
             });
             const saved = await saveConfiguration(
                 rendered.deployable_configuration,
@@ -358,7 +371,7 @@ export default function OptimizationConfiguration({ onNavigate }) {
         publishWorkload(workload, 'manual');
     };
 
-    const runAic = async () => {
+    const runAic = async (pdOnly = false) => {
         setAicLoading(true);
         setAicError('');
         setAicCandidates(null);
@@ -370,9 +383,9 @@ export default function OptimizationConfiguration({ onNavigate }) {
             totalGpus: Number(aicGpus),
         };
         try {
-            await checkOptimalBenchSupport(workload, searchConfig);
-            const candidates = await searchOptimalBenchCandidates(workload, ['aic'], searchConfig, null);
-            setAicCandidates(pdRecommendation || selection.guide === 'pd-disaggregation'
+            await checkAicSupport(workload, searchConfig);
+            const candidates = await searchAicCandidates(workload, ['aic'], searchConfig, null);
+            setAicCandidates(pdOnly || pdRecommendation || selection.guide === 'pd-disaggregation'
                 ? candidates.filter((candidate) => candidate.topologyMode === 'disagg')
                 : candidates);
         } catch (error) {
@@ -399,7 +412,6 @@ export default function OptimizationConfiguration({ onNavigate }) {
         setReplicas(candidate.decodeReplicas || 1);
         setTensorParallelSize(candidate.decodeTp || 1);
         setAicCandidates(null);
-        setSourceMode('guide');
         setPlanResult(null);
         setPlanError('AIC topology applied. Generate to render and validate the official Guide YAML for the selected cluster.');
     };
@@ -490,22 +502,6 @@ export default function OptimizationConfiguration({ onNavigate }) {
                 )}
             </section>
 
-            <div className="flex flex-wrap gap-2">
-                {[
-                    ['guide', 'Guide template'],
-                    ['aic', 'AIC prediction'],
-                ].map(([mode, label]) => (
-                    <button
-                        key={mode}
-                        type="button"
-                        onClick={() => setSourceMode(mode)}
-                        className={`h-9 border px-3 text-xs ${sourceMode === mode ? 'border-cyan-500 bg-cyan-500/10 text-cyan-200' : 'border-slate-700 text-slate-400 hover:border-slate-600'}`}
-                    >
-                        {label}
-                    </button>
-                ))}
-            </div>
-
             <div className="grid gap-3 border border-slate-800 bg-slate-950/40 p-4 sm:grid-cols-2">
                 <div className="sm:col-span-2">
                     <span className={labelClass}>Model</span>
@@ -529,8 +525,7 @@ export default function OptimizationConfiguration({ onNavigate }) {
                 </div>}
             </div>
 
-            {sourceMode === 'guide' && (
-                <div className="space-y-4">
+            <div className="space-y-4">
                     <section className="border border-slate-800 bg-slate-950/40 p-4">
                         <h2 className="mb-3 text-sm font-semibold">Guide template</h2>
                         {catalogError && (
@@ -565,6 +560,39 @@ export default function OptimizationConfiguration({ onNavigate }) {
                                 </div>
                             </div>
                         )}
+                        <div className="mt-3 grid gap-3 md:grid-cols-3">
+                            <div>
+                                <span className={labelClass}>Reference source</span>
+                                <select className={inputClass} value={guideSourceMode} onChange={(event) => { setGuideSourceMode(event.target.value); setPlanResult(null); }}>
+                                    <option value="official">Official llm-d repository</option>
+                                    <option value="remote">Remote GitHub repository</option>
+                                    <option value="local">Local YAML / Kustomize path</option>
+                                </select>
+                            </div>
+                            {guideSourceMode === 'local' && <div className="md:col-span-2">
+                                <span className={labelClass}>Local YAML or Kustomize path</span>
+                                <input className={inputClass} value={localGuidePath} placeholder="/root/wenxin/llm-d/guides/.../kustomization.yaml"
+                                    onChange={(event) => { setLocalGuidePath(event.target.value); setPlanResult(null); }} />
+                                <p className="mt-1 text-[10px] text-slate-500">The server only accepts paths under configured allowlisted roots.</p>
+                            </div>}
+                            {guideSourceMode === 'remote' && <>
+                                <div>
+                                    <span className={labelClass}>GitHub repository</span>
+                                    <input className={inputClass} value={remoteGuideRepository} placeholder="owner/repository"
+                                        onChange={(event) => { setRemoteGuideRepository(event.target.value); setPlanResult(null); }} />
+                                </div>
+                                <div>
+                                    <span className={labelClass}>Branch / tag / commit</span>
+                                    <input className={inputClass} value={remoteGuideRef} placeholder="main"
+                                        onChange={(event) => { setRemoteGuideRef(event.target.value); setPlanResult(null); }} />
+                                </div>
+                                <div className="md:col-span-3">
+                                    <span className={labelClass}>YAML or Kustomization path in repository</span>
+                                    <input className={inputClass} value={remoteGuidePath} placeholder="guides/optimized-baseline/modelserver/xpu/vllm/kustomization.yaml"
+                                        onChange={(event) => { setRemoteGuidePath(event.target.value); setPlanResult(null); }} />
+                                </div>
+                            </>}
+                        </div>
                         <div className="mt-3 grid gap-3 md:grid-cols-2">
                             {selection.guide === 'pd-disaggregation' && <><div>
                                 <span className={labelClass}>Prefill replicas</span>
@@ -583,7 +611,7 @@ export default function OptimizationConfiguration({ onNavigate }) {
                                 <input type="number" min="1" className={inputClass} value={tensorParallelSize} onChange={(event) => setTensorParallelSize(event.target.value)} />
                             </div>
                         </div>
-                        {catalog && (
+                        {catalog && guideSourceMode === 'official' && (
                             <p className="mt-3 text-[10px] text-slate-500">
                                 Source: {catalog.repository || 'llm-d/llm-d'}@{catalog.ref || 'main'} / guides / {selection.guide} / {selection.accelerator} / {selection.modelServer}
                             </p>
@@ -596,7 +624,20 @@ export default function OptimizationConfiguration({ onNavigate }) {
                                 Generate
                             </button>
                         </div>
-                        {selection.guide === 'pd-disaggregation' && <div className="mt-4 flex items-center justify-between border border-violet-500/30 bg-violet-500/5 p-3"><div><p className="text-xs text-violet-200">AIC P/D recommendation</p><p className="mt-1 text-[10px] text-slate-500">Ask AIC for disaggregated prefill/decode topology, then render it on the official pd-disaggregation YAML.</p></div><button type="button" onClick={() => { setPdRecommendation(true); setSourceMode('aic'); setAicCandidates(null); }} className="border border-violet-500 px-3 py-2 text-xs text-violet-200">Use AIC for PD</button></div>}
+                        {selection.guide === 'pd-disaggregation' && <div className="mt-4 border border-violet-500/30 bg-violet-500/5 p-3">
+                            <div className="flex items-center justify-between gap-3"><div><p className="text-xs text-violet-200">AIC P/D recommendation</p><p className="mt-1 text-[10px] text-slate-500">Run AIC now, select a recommendation below, and fill the prefill/decode fields on this page.</p></div><button type="button" disabled={aicLoading || !model.trim()} onClick={() => { setPdRecommendation(true); runAic(true); }} className="inline-flex items-center gap-2 border border-violet-500 px-3 py-2 text-xs text-violet-200 disabled:opacity-40">{aicLoading ? <Loader2 className="h-4 w-4 animate-spin" /> : <WandSparkles className="h-4 w-4" />}Use AIC for PD</button></div>
+                            {aicError && <div className="mt-3 border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-200">{aicError}</div>}
+                            {aicCandidates && <div className="mt-3 space-y-2">
+                                {aicCandidates.length === 0 && <p className="text-xs text-slate-500">AIC returned no deployable P/D candidates.</p>}
+                                {aicCandidates.map((candidate) => <div key={candidate.id} className="flex flex-wrap items-center gap-3 border border-slate-800 bg-slate-950/60 p-3 text-xs">
+                                    <span className="font-mono text-slate-200">{candidate.name || candidate.id}</span>
+                                    <span className="font-mono text-slate-400">P {candidate.prefillTp || 1}×{candidate.prefillReplicas || 1}</span>
+                                    <span className="font-mono text-slate-400">D {candidate.decodeTp || 1}×{candidate.decodeReplicas || 1}</span>
+                                    {candidate.predicted && <span className="text-slate-500">TTFT {candidate.predicted.ttftMs}ms · {candidate.predicted.throughputTps} tok/s</span>}
+                                    <button type="button" disabled={candidate.deployable === false} onClick={() => applyAicCandidate(candidate)} className="ml-auto border border-cyan-500 px-2 py-1.5 text-cyan-200 disabled:opacity-40">Use this topology</button>
+                                </div>)}
+                            </div>}
+                        </div>}
                     </section>
 
                     {planError && (
@@ -637,73 +678,6 @@ export default function OptimizationConfiguration({ onNavigate }) {
                         </section>
                     )}
                 </div>
-            )}
-
-            {sourceMode === 'aic' && (
-                <div className="space-y-4">
-                    <section className="border border-slate-800 bg-slate-950/40 p-4">
-                        <h2 className="mb-3 text-sm font-semibold">AIC prediction</h2>
-                        <div className="grid gap-3 md:grid-cols-3">
-                            <div>
-                                <span className={labelClass}>Hardware profile</span>
-                                <input className={inputClass} value={aicSystem} placeholder="b60 / h100_sxm" onChange={(event) => setAicSystem(event.target.value)} />
-                            </div>
-                            <div>
-                                <span className={labelClass}>Serving backend</span>
-                                <select className={inputClass} value={aicBackend} onChange={(event) => setAicBackend(event.target.value)}>
-                                    <option value="vllm">vLLM</option>
-                                    <option value="sglang">SGLang</option>
-                                    <option value="trtllm">TRT-LLM</option>
-                                </select>
-                            </div>
-                            <div>
-                                <span className={labelClass}>Available accelerators</span>
-                                <input type="number" min="1" max="64" className={inputClass} value={aicGpus} onChange={(event) => setAicGpus(event.target.value)} />
-                            </div>
-                        </div>
-                        <div className="mt-4 flex justify-end">
-                            <button type="button" disabled={aicLoading || !model.trim() || !aicSystem.trim()} onClick={runAic}
-                                className="inline-flex h-9 items-center gap-2 border border-cyan-500 bg-cyan-500/10 px-3 text-xs text-cyan-200 disabled:opacity-40">
-                                {aicLoading ? <Loader2 className="h-4 w-4 animate-spin" /> : <WandSparkles className="h-4 w-4" />}
-                                Predict candidates
-                            </button>
-                        </div>
-                    </section>
-
-                    {aicError && (
-                        <div className="flex items-center gap-2 border border-red-500/30 bg-red-500/10 p-3 text-sm text-red-200">
-                            <AlertTriangle className="h-4 w-4" /> {aicError}
-                        </div>
-                    )}
-
-                    {aicCandidates && (
-                        <section className="border border-slate-800 bg-slate-950/40 p-4">
-                            <h2 className="mb-3 text-sm font-semibold">Predicted candidates</h2>
-                            {aicCandidates.length === 0 && <p className="text-xs text-slate-500">No candidates returned.</p>}
-                            <div className="space-y-2">
-                                {aicCandidates.map((candidate) => {
-                                    const deployable = candidate.deployable !== false;
-                                    return (
-                                        <div key={candidate.id} className="flex flex-wrap items-center gap-3 border border-slate-800 bg-slate-900/40 p-3 text-xs">
-                                            <span className="font-mono text-slate-200">{candidate.name || candidate.id}</span>
-                                            <span className="text-slate-500">{candidate.sourceLabel || candidate.source}</span>
-                                            <span className="text-slate-400"><Cpu className="mr-1 inline h-3 w-3" />{candidate.totalGpus ?? '—'} GPU</span>
-                                            {candidate.prefillTp > 0 && <span className="font-mono text-slate-500">P {candidate.prefillTp}×{candidate.prefillReplicas}</span>}
-                                            <span className="font-mono text-slate-500">D {candidate.decodeTp || candidate.tensorParallelSize || 1}×{candidate.decodeReplicas || candidate.replicas || 1}</span>
-                                            {candidate.predicted && <span className="text-slate-400">TTFT {candidate.predicted.ttftMs}ms · {candidate.predicted.throughputTps} tok/s</span>}
-                                            {!deployable && <span className="text-red-300">{candidate.deploymentNote || 'not deployable'}</span>}
-                                            <button type="button" disabled={!deployable} onClick={() => applyAicCandidate(candidate)}
-                                                className="ml-auto inline-flex h-8 items-center gap-2 border border-cyan-500 bg-cyan-500/10 px-2 text-cyan-200 disabled:opacity-40">
-                                                <WandSparkles className="h-3.5 w-3.5" /> Apply to official {candidate.topologyMode === 'disagg' ? 'PD' : 'optimized-baseline'} Guide
-                                            </button>
-                                        </div>
-                                    );
-                                })}
-                            </div>
-                        </section>
-                    )}
-                </div>
-            )}
 
             <div className="flex items-center justify-between border border-slate-800 bg-slate-900/40 px-4 py-3 text-xs text-slate-500">
                 <span>Configuration publishes an immutable artifact; deployment and benchmark status live in Evaluate.</span>

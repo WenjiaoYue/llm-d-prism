@@ -13,6 +13,7 @@ import {
     Trash2,
     X,
 } from "lucide-react";
+import { loadConfigurationArtifacts } from "./OptimizationWorkspace/configurationBackend";
 
 const terminalStatuses = new Set(["succeeded", "failed", "cancelled"]);
 const ARTIFACT_KEY = "prism_evaluate_configuration_artifact";
@@ -416,7 +417,7 @@ export default function OptimizationEvaluateWorkspaceV2({ onNavigate }) {
     });
     const [runs, setRuns] = useState([]);
     const [benchmarkRuns, setBenchmarkRuns] = useState([]);
-    const [configurationArtifact] = useState(() => {
+    const [configurationArtifact, setConfigurationArtifact] = useState(() => {
         try {
             const raw = sessionStorage.getItem(ARTIFACT_KEY);
             return raw ? JSON.parse(raw) : null;
@@ -427,6 +428,8 @@ export default function OptimizationEvaluateWorkspaceV2({ onNavigate }) {
     const [session, setSession] = useState(null);
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState("");
+    const [savedArtifacts, setSavedArtifacts] = useState([]);
+    const [artifactsLoading, setArtifactsLoading] = useState(false);
     const sessionId = sessionStorage.getItem("prism_cluster_session_id") || "";
 
     // Mode B — benchmark an already-deployed service (no redeploy) via POST /runs.
@@ -453,6 +456,25 @@ export default function OptimizationEvaluateWorkspaceV2({ onNavigate }) {
         } catch {
             // Non-fatal: the existing-deployment picker just stays empty.
         }
+    };
+
+    const loadSavedArtifacts = async () => {
+        setArtifactsLoading(true);
+        try {
+            setSavedArtifacts(await loadConfigurationArtifacts());
+        } catch (nextError) {
+            setError(nextError.message);
+        } finally {
+            setArtifactsLoading(false);
+        }
+    };
+
+    const selectSavedArtifact = (artifactId) => {
+        const artifact = savedArtifacts.find((item) => item.artifact_id === artifactId) || null;
+        setConfigurationArtifact(artifact);
+        if (!artifact) return;
+        setWorkloads((items) => items.map((item) => ({ ...item, configuration_artifact_id: artifact.artifact_id })));
+        sessionStorage.setItem(ARTIFACT_KEY, JSON.stringify(artifact));
     };
 
     const runExistingBenchmark = async () => {
@@ -488,6 +510,7 @@ export default function OptimizationEvaluateWorkspaceV2({ onNavigate }) {
             loadRuns(),
             loadBenchmarkRuns(),
             loadReadyDeployments(),
+            loadSavedArtifacts(),
             sessionId
                 ? api(
                       `/api/cluster-overview/sessions/${encodeURIComponent(sessionId)}`,
@@ -604,6 +627,25 @@ export default function OptimizationEvaluateWorkspaceV2({ onNavigate }) {
                     {configurationArtifact || workloads.some((item) => item.configuration_artifact_id) ? "Change configuration" : "Create configuration"}
                 </button>
             </div>
+            <section className="border border-slate-800 bg-slate-950/40 p-4">
+                <div className="flex flex-wrap items-end gap-3">
+                    <label className="min-w-[320px] flex-1 text-xs text-slate-400">
+                        Reuse a previously saved deployment YAML
+                        <select className={inputClass} disabled={artifactsLoading} value={configurationArtifact?.artifact_id || ""} onChange={(event) => selectSavedArtifact(event.target.value)}>
+                            <option value="">Select a saved YAML artifact</option>
+                            {savedArtifacts.map((artifact) => {
+                                const configuration = artifact.deployable_configuration || {};
+                                const cluster = configuration.provenance?.cluster_ref || {};
+                                const modelName = configuration.content?.model?.name || configuration.type;
+                                return <option key={artifact.artifact_id} value={artifact.artifact_id}>{modelName} · {configuration.provider_ref} · cluster {cluster.name || cluster.id || 'unknown'} · {new Date(artifact.created_at).toLocaleString()}</option>;
+                            })}
+                        </select>
+                    </label>
+                    <button type="button" onClick={loadSavedArtifacts} disabled={artifactsLoading} className="h-9 border border-slate-700 px-3 text-xs text-slate-300 disabled:opacity-40">{artifactsLoading ? "Loading…" : "Refresh YAML files"}</button>
+                    {configurationArtifact && <a href={`/api/v1/configurations/artifacts/${configurationArtifact.artifact_id}/manifest`} download className="inline-flex h-9 items-center border border-cyan-500/50 px-3 text-xs text-cyan-200">Download YAML</a>}
+                </div>
+                {configurationArtifact && <p className="mt-2 text-[10px] text-slate-500">Bound target: {configurationArtifact.deployable_configuration?.provenance?.cluster_ref?.name || configurationArtifact.deployable_configuration?.provenance?.cluster_ref?.id} · session {configurationArtifact.deployable_configuration?.provenance?.cluster_ref?.session_id}. Deploy refuses a different cluster session.</p>}
+            </section>
             {error && (
                 <div className="flex gap-2 border border-red-500/30 bg-red-500/10 p-3 text-sm text-red-200">
                     <AlertTriangle className="h-4 w-4" />

@@ -8,10 +8,8 @@
 
 """Configuration resolve, render, and persistence operations."""
 
-import hashlib
 import os
 import re
-import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -19,8 +17,14 @@ from uuid import UUID, uuid4
 
 import yaml
 
-from llm_d_bench.deploy.configuration_adapter import configuration_checksum
+from llm_d_bench.cluster import require_active_session
 from llm_d_bench.deploy.contracts import DeployableConfiguration
+from llm_d_bench.utils.artifacts import (
+    configuration_checksum,
+    deployment_manifest,
+    text_checksum,
+    validate_configuration_cluster_binding,
+)
 
 from .capability import check_capability
 from .errors import ConfigurationPersistenceError
@@ -40,7 +44,7 @@ from .normalizers import normalize_configuration
 from .validators import validate_candidate
 
 CONFIGURATION_OUTPUT_DIR = Path(
-    os.getenv("CONFIGURATION_OUTPUT_DIR", str(Path(tempfile.gettempdir()) / "prism-configurations"))
+    os.getenv("CONFIGURATION_OUTPUT_DIR", str(Path.home() / ".cache" / "llm-d-bench" / "configurations"))
 ).resolve()
 CONFIGURATION_ARTIFACT_DIR = Path(
     os.getenv("CONFIGURATION_ARTIFACT_DIR", str(CONFIGURATION_OUTPUT_DIR / ".artifacts"))
@@ -93,10 +97,11 @@ def _component_content(component: dict[str, Any] | None) -> dict[str, Any] | Non
         component.get("tensor_parallel_size") is None and component.get("replicas") is None
     ):
         return None
-    content = {
-        "replicaCount": component.get("replicas", 1),
-        "tensorParallelSize": component.get("tensor_parallel_size", 1),
-    }
+    replicas = component.get("replicas")
+    tensor_parallel_size = component.get("tensor_parallel_size")
+    if replicas is None or tensor_parallel_size is None:
+        raise ValueError("component replicas and tensor_parallel_size must both be explicit")
+    content = {"replicaCount": replicas, "tensorParallelSize": tensor_parallel_size}
     if component.get("batch_size") is not None:
         content["batchSize"] = component["batch_size"]
     return content
@@ -104,6 +109,9 @@ def _component_content(component: dict[str, Any] | None) -> dict[str, Any] | Non
 
 def render_configuration(request: RenderRequest) -> RenderResponse:
     candidate = request.candidate_config
+    session = require_active_session(request.render.cluster_ref.session_id)
+    if session.server_id != request.render.cluster_ref.id:
+        raise ValueError("cluster_ref.id does not match the active cluster session")
     serving = candidate.serving or {}
     content: dict[str, Any] = {
         "deploymentType": candidate.type,
@@ -130,20 +138,23 @@ def render_configuration(request: RenderRequest) -> RenderResponse:
         content["network"] = candidate.network
     if candidate.runtime:
         content["runtime"] = candidate.runtime
-    if request.render.rendered_manifest:
-        content["officialGuide"] = {
-            "source": request.render.guide_source or {},
-            "renderedManifest": request.render.rendered_manifest,
-            "cluster": request.render.cluster_ref or {},
-        }
+    rendered_manifest = request.render.rendered_manifest
+    content["officialGuide"] = {
+        "source": request.render.guide_source.model_dump(mode="json", by_alias=True),
+        "renderedManifest": rendered_manifest,
+        "manifestChecksum": text_checksum(rendered_manifest),
+        "cluster": request.render.cluster_ref.model_dump(mode="json"),
+        "deployment": request.render.deployment.model_dump(mode="json", by_alias=True),
+    }
     content["model"] = {key: value for key, value in content["model"].items() if value is not None}
 
     provenance = {
         "candidate_source": candidate.candidate_source.model_dump(mode="json"),
         "guide_ref": request.render.guide_ref,
         "template_ref": request.render.template_ref,
-        "guide_source": request.render.guide_source,
-        "cluster_ref": request.render.cluster_ref,
+        "guide_source": request.render.guide_source.model_dump(mode="json", by_alias=True),
+        "cluster_ref": request.render.cluster_ref.model_dump(mode="json"),
+        "manifest_checksum": content["officialGuide"]["manifestChecksum"],
         "renderer_version": "1.0",
     }
     return RenderResponse(
@@ -172,6 +183,11 @@ def _safe_file_name(requested: str | None, config_type: str, file_format: str) -
 
 def save_configuration(request: SaveRequest) -> SaveResponse:
     deployable = request.deployable_configuration
+    if deployable.checksum != configuration_checksum(deployable.content):
+        raise ValueError("deployable configuration checksum does not match content")
+    session = require_active_session(deployable.provenance.get("cluster_ref", {}).get("session_id"))
+    validate_configuration_cluster_binding(deployable, session)
+    manifest, manifest_checksum, _deployment = deployment_manifest(deployable)
     file_name = _safe_file_name(request.file.name, deployable.type, deployable.format)
     try:
         CONFIGURATION_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -179,15 +195,11 @@ def save_configuration(request: SaveRequest) -> SaveResponse:
         if output_path.parent != CONFIGURATION_OUTPUT_DIR:
             raise ValueError("Configuration path must remain inside the output directory")
 
-        serialized = yaml.safe_dump(
-            {"deployable_configuration": deployable.model_dump(mode="json")},
-            sort_keys=False,
-            allow_unicode=True,
-        ).encode()
+        serialized = manifest.encode()
         output_path.write_bytes(serialized)
     except OSError as error:
         raise ConfigurationPersistenceError(f"Unable to save configuration: {error}") from error
-    digest = hashlib.sha256(serialized).hexdigest()
+    digest = manifest_checksum.removeprefix("sha256:")
     configuration_file = ConfigurationFile(
             type=deployable.type,
             file_name=file_name,
@@ -213,7 +225,7 @@ def save_configuration(request: SaveRequest) -> SaveResponse:
 def get_configuration_artifact(artifact_id: str) -> ConfigurationArtifactRecord | None:
     try:
         normalized = str(UUID(artifact_id))
-    except ValueError:
+    except (TypeError, ValueError, AttributeError):
         return None
     path = (CONFIGURATION_ARTIFACT_DIR / f"{normalized}.json").resolve()
     if path.parent != CONFIGURATION_ARTIFACT_DIR or not path.is_file():

@@ -6,6 +6,9 @@
 import express from 'express';
 import yaml from 'js-yaml';
 import os from 'node:os';
+import path from 'node:path';
+import fs from 'node:fs';
+import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { clusterSessionKubeconfig } from './clusterSession.ts';
 import { executeRemoteInspection } from './remoteDeploy.ts';
@@ -37,8 +40,9 @@ const FALLBACK_PATHS = [
 
 type JsonRecord = Record<string, any>;
 type CatalogEntry = { id: string; label: string; accelerators: Array<{ id: string; modelServers: Array<{ id: string; variants: string[] }> }> };
+type ManifestSet = { variant: string; files: Array<{ path: string; content: string }>; rendered: string; source: JsonRecord };
 
-let catalogCache: { expiresAt: number; paths: string[]; catalog: CatalogEntry[] } | null = null;
+let catalogCache: { expiresAt: number; paths: string[]; catalog: CatalogEntry[]; commit: string } | null = null;
 
 function githubHeaders(): Record<string, string> {
     const headers: Record<string, string> = { Accept: 'application/vnd.github+json', 'User-Agent': 'llm-d-prism' };
@@ -63,7 +67,7 @@ async function fetchText(url: string): Promise<string> {
     }
 }
 
-async function loadGuidePaths(): Promise<string[]> {
+async function loadGuidePaths(): Promise<{ paths: string[]; commit: string }> {
     try {
         const url = `${GITHUB_API}/repos/${GITHUB_REPOSITORY}/git/trees/${encodeURIComponent(GITHUB_REF)}?recursive=1`;
         let payload: JsonRecord;
@@ -77,10 +81,14 @@ async function loadGuidePaths(): Promise<string[]> {
         const paths = Array.isArray(payload.tree) ? payload.tree
             .filter((item: JsonRecord) => item.type === 'blob' && /^guides\/[^/]+\/modelserver\/.+\.ya?ml$/i.test(String(item.path)))
             .map((item: JsonRecord) => String(item.path)) : [];
-        return paths.length ? paths : FALLBACK_PATHS;
+        const commit = String(payload.sha || '');
+        if (!/^[0-9a-f]{40}$/.test(commit)) throw new Error('GitHub tree did not resolve the requested ref to a commit');
+        return { paths: paths.length ? paths : FALLBACK_PATHS, commit };
     } catch (error) {
         console.warn('[Guide Planning] Using fallback catalog:', error instanceof Error ? error.message : error);
-        return FALLBACK_PATHS;
+        const commit = commandOutput('git', ['-C', process.env.LLM_D_ROOT || '/root/wenxin/llm-d', 'rev-parse', 'HEAD']);
+        if (!/^[0-9a-f]{40}$/.test(commit)) throw error;
+        return { paths: FALLBACK_PATHS, commit };
     }
 }
 
@@ -113,8 +121,8 @@ function catalogFromPaths(paths: string[]): CatalogEntry[] {
 
 async function getCatalog() {
     if (catalogCache && catalogCache.expiresAt > Date.now()) return catalogCache;
-    const paths = await loadGuidePaths();
-    catalogCache = { expiresAt: Date.now() + CATALOG_TTL_MS, paths, catalog: catalogFromPaths(paths) };
+    const { paths, commit } = await loadGuidePaths();
+    catalogCache = { expiresAt: Date.now() + CATALOG_TTL_MS, paths, catalog: catalogFromPaths(paths), commit };
     return catalogCache;
 }
 
@@ -182,15 +190,45 @@ function clusterProfile(version: JsonRecord, nodes: JsonRecord, deviceClasses: J
         totals.cpu += quantityNumber(node.allocatable.cpu);
         totals.memoryGiB += quantityNumber(node.allocatable.memory);
         for (const [resource, value] of Object.entries(node.allocatable)) {
-            if (/gpu|gaudi|xpu|tpu/i.test(resource)) totals.accelerators[resource] = (totals.accelerators[resource] || 0) + quantityNumber(value);
+            if (/gpu|gaudi|xpu|tpu/i.test(resource) && !/monitor/i.test(resource)) {
+                totals.accelerators[resource] = (totals.accelerators[resource] || 0) + quantityNumber(value);
+            }
         }
     }
+    const slices = (resourceSlices?.items || []).map((item: JsonRecord) => ({
+        name: item.metadata?.name,
+        nodeName: item.spec?.nodeName,
+        driver: item.spec?.driver,
+        devices: item.spec?.devices || [],
+    }));
+    const draDevices = slices.flatMap((slice: JsonRecord) =>
+        (slice.devices || []).map((device: JsonRecord) => ({
+            name: device.name,
+            driver: slice.driver,
+            model: device.attributes?.model?.string || device.attributes?.family?.string || null,
+            family: device.attributes?.family?.string || null,
+            pciAddress: device.attributes?.pciAddress?.string || device.attributes?.['resource.kubernetes.io/pciBusID']?.string || null,
+            memoryGiB: quantityNumber(device.capacity?.memory?.value),
+            health: device.attributes?.health?.string || null,
+        })),
+    );
+    const firstDevice = draDevices[0];
+    const firstDriver = String(firstDevice?.driver || '');
+    const accelerator = draDevices.length ? {
+        vendor: /intel/i.test(firstDriver) ? 'intel' : /nvidia/i.test(firstDriver) ? 'nvidia' : /amd/i.test(firstDriver) ? 'amd' : firstDriver || 'unknown',
+        model: firstDevice.model,
+        count: draDevices.length,
+        memoryGiB: firstDevice.memoryGiB || null,
+        devices: draDevices,
+        source: 'kubernetes-dra',
+    } : null;
     return {
         version: version.serverVersion?.gitVersion,
         nodes: nodeProfiles,
         allocatable: totals,
+        accelerator,
         deviceClasses: (deviceClasses?.items || []).map((item: JsonRecord) => item.metadata?.name),
-        resourceSlices: (resourceSlices?.items || []).map((item: JsonRecord) => ({ name: item.metadata?.name, nodeName: item.spec?.nodeName, driver: item.spec?.driver })),
+        resourceSlices: slices.map((slice: JsonRecord) => ({ name: slice.name, nodeName: slice.nodeName, driver: slice.driver, deviceCount: slice.devices.length })),
         preflightPassed: true,
     };
 }
@@ -292,8 +330,20 @@ function planDocuments(documents: any[], model: string, machine: JsonRecord, clu
     const warnings: string[] = [];
     const errors: string[] = [];
     const modelEstimate = estimateModel(model);
-    const clusterAccelerators = cluster ? Object.values(cluster.allocatable?.accelerators || {}).reduce((sum: number, value) => sum + Number(value), 0) : 0;
-    const availableAccelerators = clusterAccelerators || Number(machine.accelerator?.count || 0);
+    const clusterAccelerators = cluster
+        ? Number(cluster.accelerator?.count || 0)
+            || Object.values(cluster.allocatable?.accelerators || {}).reduce((sum: number, value) => sum + Number(value), 0)
+        : 0;
+    const clusterDevices: JsonRecord[] = cluster?.accelerator?.devices || [];
+    const clusterPciAddresses = new Set(clusterDevices.map((device) => String(device.pciAddress || '')).filter(Boolean));
+    const configuredDevices = String(process.env.PRISM_GPU_PCI_ALLOWLIST || '').split(',').map((item) => item.trim()).filter(Boolean);
+    const invalidConfiguredDevices = configuredDevices.filter((address) => !clusterPciAddresses.has(address));
+    if (cluster && invalidConfiguredDevices.length) {
+        errors.push(`Configured GPU PCI address(es) are not present in the selected cluster: ${invalidConfiguredDevices.join(', ')}`);
+    }
+    const validConfiguredDevices = configuredDevices.filter((address) => clusterPciAddresses.has(address));
+    const availableAccelerators = validConfiguredDevices.length || clusterAccelerators || Number(machine.accelerator?.count || 0);
+    const claimCountByRole: Record<string, number> = {};
     let guideReplicas = 0;
     let plannedReplicas = 0;
     let tensorParallelSize = 1;
@@ -306,6 +356,41 @@ function planDocuments(documents: any[], model: string, machine: JsonRecord, clu
         patches.push({ op: 'replace', path: pointer, from: container[key], value, reason });
         container[key] = value;
     };
+    const resourceRole = (value: JsonRecord, fallback = 'serving') => {
+        const labelRole = String(value.metadata?.labels?.['llm-d.ai/role'] || '').toLowerCase();
+        const resourceName = String(value.metadata?.name || '').toLowerCase();
+        if (labelRole === 'prefill' || resourceName.includes('prefill')) return 'prefill';
+        if (labelRole === 'decode' || resourceName.includes('decode')) return 'decode';
+        return fallback;
+    };
+    documents.forEach((document, documentIndex) => {
+        if (document?.kind !== 'ResourceClaimTemplate') return;
+        const role = resourceRole(document);
+        const requestedTp = Number(requested[`${role}TensorParallelSize`] || (role === 'serving' ? requested.tensorParallelSize : 0));
+        const requests = document.spec?.spec?.devices?.requests || [];
+        if (!requests.length) errors.push(`ResourceClaimTemplate ${document.metadata?.name || documentIndex} has no DRA device requests.`);
+        for (let requestIndex = 0; requestIndex < requests.length; requestIndex += 1) {
+            const exactly = requests[requestIndex]?.exactly;
+            if (!exactly) {
+                errors.push(`ResourceClaimTemplate ${document.metadata?.name || documentIndex} uses an unsupported DRA request shape.`);
+                continue;
+            }
+            const deviceClassName = String(exactly.deviceClassName || '');
+            if (cluster && deviceClassName && !cluster.deviceClasses?.includes(deviceClassName)) {
+                errors.push(`DRA device class ${deviceClassName} is not available in the selected cluster.`);
+            }
+            if (requestedTp > 0 && Number(exactly.count) !== requestedTp) {
+                replace(exactly, 'count', requestedTp, `/documents/${documentIndex}/spec/spec/devices/requests/${requestIndex}/exactly/count`, 'match accelerator claim to requested tensor parallel size');
+            }
+            const claimCount = requestedTp > 0 ? requestedTp : Number(exactly.count || 0);
+            claimCountByRole[role] = Math.max(claimCountByRole[role] || 0, claimCount);
+            if (validConfiguredDevices.length) {
+                const attributeDomain = String(cluster?.accelerator?.devices?.[0]?.driver || 'gpu.intel.com');
+                const selectors = [{ cel: { expression: `device.attributes[${JSON.stringify(attributeDomain)}].pciAddress in [${validConfiguredDevices.map((item) => JSON.stringify(item)).join(', ')}]` } }];
+                replace(exactly, 'selectors', selectors, `/documents/${documentIndex}/spec/spec/devices/requests/${requestIndex}/exactly/selectors`, 'restrict allocation to configured devices present in the selected cluster');
+            }
+        }
+    });
     const walk = (value: any, pointer = '', inheritedRole = 'serving') => {
         if (Array.isArray(value)) {
             value.forEach((item, index) => {
@@ -320,18 +405,7 @@ function planDocuments(documents: any[], model: string, machine: JsonRecord, clu
             return;
         }
         if (!value || typeof value !== 'object') return;
-        const resourceName = String(value.metadata?.name || '').toLowerCase();
-        const currentRole = resourceName.includes('prefill') ? 'prefill' : resourceName.includes('decode') ? 'decode' : inheritedRole;
-        if (value.kind === 'ResourceClaimTemplate') {
-            const requestedTp = Number(requested[`${currentRole}TensorParallelSize`] || (currentRole === 'serving' ? requested.tensorParallelSize : 0));
-            const requests = value.spec?.spec?.devices?.requests || [];
-            for (let index = 0; index < requests.length; index += 1) {
-                const exactly = requests[index]?.exactly;
-                if (requestedTp > 0 && exactly && Number(exactly.count) !== requestedTp) {
-                    replace(exactly, 'count', requestedTp, `${pointer}/spec/spec/devices/requests/${index}/exactly/count`, 'match accelerator claim to tensor parallel size');
-                }
-            }
-        }
+        const currentRole = resourceRole(value, inheritedRole);
         if (value.kind === 'Deployment' && value.spec) {
             const role = currentRole;
             guideReplicas += Number(value.spec.replicas || 1);
@@ -340,25 +414,45 @@ function planDocuments(documents: any[], model: string, machine: JsonRecord, clu
             let deploymentCpu = 0;
             let deploymentMemory = 0;
             for (const container of containers) {
+                const proxyVariables = [
+                    ['HTTP_PROXY', process.env.HTTP_PROXY || process.env.http_proxy],
+                    ['HTTPS_PROXY', process.env.HTTPS_PROXY || process.env.https_proxy],
+                    ['NO_PROXY', process.env.NO_PROXY || process.env.no_proxy],
+                ].filter((entry) => entry[1]);
+                if (proxyVariables.length) {
+                    const env = Array.isArray(container.env) ? container.env : [];
+                    if (!Array.isArray(container.env)) replace(container, 'env', env, `${pointer}/spec/template/spec/containers/${containers.indexOf(container)}/env`, 'add runtime environment');
+                    for (const [name, proxyValue] of proxyVariables) {
+                        const existing = env.find((item: JsonRecord) => item?.name === name);
+                        if (existing) replace(existing, 'value', proxyValue, `${pointer}/spec/template/spec/containers/${containers.indexOf(container)}/env/${env.indexOf(existing)}/value`, 'apply deployment network proxy');
+                        else {
+                            env.push({ name, value: proxyValue });
+                            patches.push({ op: 'add', path: `${pointer}/spec/template/spec/containers/${containers.indexOf(container)}/env/-`, value: { name, value: proxyValue }, reason: 'apply deployment network proxy' });
+                        }
+                    }
+                }
                 const limits = container.resources?.limits || container.resources?.requests || {};
                 const accelerator = acceleratorResource(limits);
                 if (accelerator) perReplica += accelerator[1];
                 deploymentCpu += quantityNumber(limits.cpu);
                 deploymentMemory += quantityNumber(limits.memory);
             }
+            perReplica = Math.max(perReplica, claimCountByRole[role] || claimCountByRole.serving || 0);
             acceleratorsPerReplica = Math.max(acceleratorsPerReplica, perReplica);
             cpuPerReplica = Math.max(cpuPerReplica, deploymentCpu);
             memoryPerReplicaGiB = Math.max(memoryPerReplicaGiB, deploymentMemory);
             const guideCount = Number(value.spec.replicas || 1);
             const requestedReplicas = Number(requested[`${role}Replicas`] || (role === 'serving' ? requested.replicas : 0));
-            let capacity = guideCount;
+            let capacity = Number.POSITIVE_INFINITY;
             if (availableAccelerators > 0 && perReplica > 0) capacity = Math.min(capacity, Math.floor(availableAccelerators / perReplica));
             const availableCpu = cluster?.allocatable?.cpu || machine.cpu?.logicalCores;
             const availableMemory = cluster?.allocatable?.memoryGiB || machine.memoryGiB;
             if (deploymentCpu > 0) capacity = Math.min(capacity, Math.floor(availableCpu / deploymentCpu));
             if (deploymentMemory > 0) capacity = Math.min(capacity, Math.floor(availableMemory / deploymentMemory));
-            capacity = Math.max(1, capacity);
-            const plannedCount = requestedReplicas > 0 ? Math.min(requestedReplicas, capacity) : capacity;
+            if (!Number.isFinite(capacity)) capacity = guideCount;
+            capacity = Math.max(0, capacity);
+            const plannedCount = requestedReplicas > 0 ? Math.min(requestedReplicas, capacity) : Math.min(guideCount, capacity);
+            if (requestedReplicas > capacity) warnings.push(`${role} replicas were reduced from ${requestedReplicas} to ${plannedCount} to fit selected cluster capacity.`);
             if (plannedCount !== guideCount) replace(value.spec, 'replicas', plannedCount, `${pointer}/spec/replicas`, requestedReplicas > 0 ? 'apply requested topology within cluster capacity' : 'fit detected machine or cluster capacity');
             plannedReplicas += plannedCount;
         }
@@ -374,6 +468,10 @@ function planDocuments(documents: any[], model: string, machine: JsonRecord, clu
                     if (requestedTp > 0) {
                         const tpIndex = child.findIndex((item) => typeof item === 'string' && /^--(?:tensor-parallel-size|tensor_parallel_size)(?:=|$)/.test(item));
                         if (tpIndex >= 0) replace(child, tpIndex, `--tensor-parallel-size=${requestedTp}`, `${pointer}/args/${tpIndex}`, 'apply requested tensor parallel size');
+                        else if (requestedTp > 1) {
+                            child.push(`--tensor-parallel-size=${requestedTp}`);
+                            patches.push({ op: 'add', path: `${pointer}/args/-`, value: `--tensor-parallel-size=${requestedTp}`, reason: 'apply requested tensor parallel size' });
+                        }
                         tensorParallelSize = requestedTp;
                     }
                 }
@@ -385,8 +483,10 @@ function planDocuments(documents: any[], model: string, machine: JsonRecord, clu
     if (!guideReplicas) warnings.push('No Deployment replica field was found; replica capacity was inherited from the guide unchanged.');
     if (!availableAccelerators) warnings.push('No local or Kubernetes accelerator was detected; accelerator requests were inherited from the guide and replicas were limited only by CPU/RAM.');
     if (acceleratorsPerReplica && tensorParallelSize !== acceleratorsPerReplica) warnings.push(`Guide TP=${tensorParallelSize}, while the manifest requests ${acceleratorsPerReplica} accelerator(s) per replica.`);
-    if (modelEstimate.estimatedWeightMemoryGiB && machine.accelerator?.memoryGiB) {
-        const availableMemory = machine.accelerator.memoryGiB * tensorParallelSize;
+    if (tensorParallelSize > 1 && !Object.keys(claimCountByRole).length) errors.push(`Requested TP=${tensorParallelSize}, but the selected Guide has no usable DRA ResourceClaimTemplate.`);
+    if (modelEstimate.estimatedWeightMemoryGiB && (cluster?.accelerator?.memoryGiB || machine.accelerator?.memoryGiB)) {
+        const acceleratorMemory = Number(cluster?.accelerator?.memoryGiB || machine.accelerator.memoryGiB);
+        const availableMemory = acceleratorMemory * tensorParallelSize;
         if (modelEstimate.estimatedWeightMemoryGiB > availableMemory) errors.push(`Estimated model weight memory ${modelEstimate.estimatedWeightMemoryGiB} GiB exceeds TP=${tensorParallelSize} accelerator memory ${availableMemory} GiB.`);
     } else warnings.push(modelEstimate.assumption);
     if (cluster && !cluster.preflightPassed) errors.push('Kubernetes preflight did not pass.');
@@ -394,7 +494,46 @@ function planDocuments(documents: any[], model: string, machine: JsonRecord, clu
         documents,
         planningPatch: patches,
         validation: { status: errors.length ? 'invalid' : warnings.length ? 'warnings' : 'valid', errors, warnings },
-        summary: { guideReplicas, plannedReplicas: plannedReplicas || guideReplicas || null, tensorParallelSize, acceleratorsPerReplica, cpuPerReplica, memoryPerReplicaGiB, availableAccelerators, modelEstimate },
+        summary: {
+            guideReplicas,
+            plannedReplicas: plannedReplicas || guideReplicas || null,
+            tensorParallelSize,
+            acceleratorsPerReplica,
+            cpuPerReplica,
+            memoryPerReplicaGiB,
+            availableAccelerators,
+            acceleratorSource: validConfiguredDevices.length ? 'validated-pci-allowlist' : cluster?.accelerator?.source || 'machine-discovery',
+            selectedDevicePciAddresses: validConfiguredDevices,
+            modelEstimate,
+        },
+    };
+}
+
+function deploymentContract(documents: any[], guide: string): JsonRecord {
+    const deployments = documents.filter((item) => item?.kind === 'Deployment' && item.metadata?.name);
+    if (!deployments.length) throw Object.assign(new Error('Generated Guide YAML contains no Deployment'), { status: 422 });
+    const readinessDeployments = deployments.map((item) => String(item.metadata.name));
+    let service = documents.find((item) => item?.kind === 'Service' && item.metadata?.name && item.spec?.ports?.length);
+    if (!service) {
+        const serving = deployments.find((item) => ['decode', 'serving'].includes(String(item.metadata?.labels?.['llm-d.ai/role'] || ''))) || deployments[0];
+        const containerPort = serving.spec?.template?.spec?.containers?.flatMap((container: JsonRecord) => container.ports || [])
+            .find((port: JsonRecord) => Number(port.containerPort) > 0);
+        const port = Number(containerPort?.containerPort || 8000);
+        service = {
+            apiVersion: 'v1',
+            kind: 'Service',
+            metadata: { name: `${guide}-modelserver`, labels: { 'llm-d.ai/guide': guide } },
+            spec: {
+                selector: serving.spec?.selector?.matchLabels || serving.spec?.template?.metadata?.labels || {},
+                ports: [{ name: 'http', port, targetPort: containerPort?.name || port }],
+            },
+        };
+        documents.push(service);
+    }
+    const endpointPort = Number(service.spec.ports[0].port);
+    return {
+        readinessDeployments,
+        endpoint: { protocol: 'http', serviceName: String(service.metadata.name), port: endpointPort },
     };
 }
 
@@ -417,7 +556,96 @@ async function loadManifests(guide: string, accelerator: string, modelServer: st
     if (!rendered) {
         throw Object.assign(new Error('Could not render the selected official guide with kubectl kustomize'), { status: 502 });
     }
-    return { variant, files, rendered };
+    return {
+        variant,
+        files,
+        rendered,
+        source: { repository: GITHUB_REPOSITORY, requestedRef: GITHUB_REF, commit: cache.commit },
+    };
+}
+
+function normalizedRepository(value: string): string {
+    const trimmed = value.trim().replace(/\/$/, '').replace(/\.git$/, '');
+    const match = trimmed.match(/^(?:https:\/\/github\.com\/)?([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)$/i);
+    if (!match) throw Object.assign(new Error('Remote repository must be a GitHub owner/repository name or https://github.com/owner/repository URL'), { status: 400 });
+    return match[1];
+}
+
+function normalizedRepositoryPath(value: string): string {
+    const normalized = value.trim().replace(/^\/+/, '').replace(/\\/g, '/');
+    if (!normalized || normalized.split('/').includes('..')) {
+        throw Object.assign(new Error('Repository YAML path must be a relative path without .. segments'), { status: 400 });
+    }
+    return normalized;
+}
+
+async function loadRemoteManifest(source: JsonRecord): Promise<ManifestSet> {
+    const repository = normalizedRepository(String(source.repository || ''));
+    const requestedRef = String(source.ref || source.branch || 'main').trim();
+    const manifestPath = normalizedRepositoryPath(String(source.path || ''));
+    if (!requestedRef || /[\s\x00-\x1f]/.test(requestedRef)) {
+        throw Object.assign(new Error('Remote branch/ref is invalid'), { status: 400 });
+    }
+    const refPayload = JSON.parse(await fetchText(`${GITHUB_API}/repos/${repository}/commits/${encodeURIComponent(requestedRef)}`)) as JsonRecord;
+    const commit = String(refPayload.sha || '');
+    if (!/^[0-9a-f]{40}$/.test(commit)) throw Object.assign(new Error('Remote branch/ref could not be resolved to a commit'), { status: 404 });
+    const rawUrl = `${RAW_GITHUB}/${repository}/${commit}/${manifestPath}`;
+    const content = await fetchText(rawUrl);
+    const fileName = path.posix.basename(manifestPath).toLowerCase();
+    const kustomizePath = ['kustomization.yaml', 'kustomization.yml'].includes(fileName)
+        ? path.posix.dirname(manifestPath)
+        : null;
+    const rendered = kustomizePath
+        ? commandOutput('kubectl', ['kustomize', `https://github.com/${repository}//${kustomizePath}?ref=${commit}`], 60_000)
+        : content;
+    return {
+        variant: 'custom-remote',
+        files: [{ path: manifestPath, content }],
+        rendered,
+        source: { repository, requestedRef, commit },
+    };
+}
+
+function allowedLocalRoots(): string[] {
+    const configured = process.env.PRISM_GUIDE_LOCAL_ROOTS
+        || [process.env.LLM_D_ROOT || '/root/wenxin/llm-d', process.cwd()].join(path.delimiter);
+    return configured.split(path.delimiter).filter(Boolean).map((item) => path.resolve(item));
+}
+
+function loadLocalManifest(source: JsonRecord): ManifestSet {
+    const requestedPath = path.resolve(String(source.path || '').trim());
+    const allowed = allowedLocalRoots();
+    if (!allowed.some((root) => requestedPath === root || requestedPath.startsWith(`${root}${path.sep}`))) {
+        throw Object.assign(new Error(`Local YAML path must be under an allowed root: ${allowed.join(', ')}`), { status: 403 });
+    }
+    if (!fs.existsSync(requestedPath)) throw Object.assign(new Error('Local YAML/Kustomize path does not exist'), { status: 404 });
+    const stat = fs.statSync(requestedPath);
+    const kustomization = stat.isDirectory()
+        ? ['kustomization.yaml', 'kustomization.yml'].map((name) => path.join(requestedPath, name)).find((item) => fs.existsSync(item) && fs.statSync(item).isFile())
+        : ['kustomization.yaml', 'kustomization.yml'].includes(path.basename(requestedPath).toLowerCase()) ? requestedPath : null;
+    const inputFile = kustomization || requestedPath;
+    if (!fs.statSync(inputFile).isFile() || !/\.ya?ml$/i.test(inputFile)) {
+        throw Object.assign(new Error('Local source must be a YAML file or a directory containing kustomization.yaml'), { status: 400 });
+    }
+    const content = fs.readFileSync(inputFile, 'utf8');
+    const rendered = kustomization ? commandOutput('kubectl', ['kustomize', path.dirname(kustomization)], 60_000) : content;
+    const gitRoot = commandOutput('git', ['-C', path.dirname(inputFile), 'rev-parse', '--show-toplevel']);
+    const gitCommit = commandOutput('git', ['-C', path.dirname(inputFile), 'rev-parse', 'HEAD']);
+    const commit = /^[0-9a-f]{40}$/.test(gitCommit) ? gitCommit : crypto.createHash('sha1').update(rendered).digest('hex');
+    return {
+        variant: 'custom-local',
+        files: [{ path: inputFile, content }],
+        rendered,
+        source: { repository: gitRoot || path.dirname(inputFile), requestedRef: String(source.ref || 'working-tree'), commit },
+    };
+}
+
+async function loadSelectedManifests(guide: string, accelerator: string, modelServer: string, source: JsonRecord): Promise<ManifestSet> {
+    const mode = String(source.mode || 'official');
+    if (mode === 'local') return loadLocalManifest(source);
+    if (mode === 'remote') return loadRemoteManifest(source);
+    if (mode !== 'official') throw Object.assign(new Error('Guide source mode must be official, local, or remote'), { status: 400 });
+    return loadManifests(guide, accelerator, modelServer);
 }
 
 guidePlanningRouter.get('/api/guide-planning/catalog', async (_req, res) => {
@@ -450,21 +678,26 @@ guidePlanningRouter.post('/api/guide-planning/plan', async (req, res) => {
         if (!remote && kubernetesMode !== 'disabled' && clusterSessionId && !sessionKubeconfig) {
             throw Object.assign(new Error('The selected cluster session is no longer active'), { status: 409 });
         }
-        const [manifestSet, localMachine] = await Promise.all([loadManifests(guide, accelerator, modelServer), Promise.resolve(remote ? null : machineProfile())]);
-        const machine = remote?.machine || localMachine!;
+        const guideSource = req.body?.source && typeof req.body.source === 'object' ? req.body.source : { mode: 'official' };
+        const [manifestSet, localMachine] = await Promise.all([loadSelectedManifests(guide, accelerator, modelServer, guideSource), Promise.resolve(remote ? null : machineProfile())]);
+        const detectedMachine = remote?.machine || localMachine!;
         const detectedCluster = kubernetesMode === 'disabled' ? null : remote ? remote.cluster : discoverLocalCluster(sessionKubeconfig);
         if (kubernetesMode === 'required' && !detectedCluster?.preflightPassed) {
             throw Object.assign(new Error('No accessible Kubernetes cluster was found in the selected machine\'s current kubectl context'), { status: 400 });
         }
         const cluster = kubernetesMode === 'disabled' ? null : detectedCluster;
+        const machine = cluster?.accelerator
+            ? { ...detectedMachine, accelerator: cluster.accelerator }
+            : detectedMachine;
         const documents: any[] = [];
         yaml.loadAll(manifestSet.rendered, (document) => { if (document) documents.push(document); });
         const planned = planDocuments(documents, model, machine, cluster, req.body || {});
+        const deployment = deploymentContract(planned.documents, guide);
         const plannedYaml = planned.documents.map((document) => yaml.dump(document, { noRefs: true, lineWidth: 120 })).join('---\n');
         const status = cluster?.preflightPassed && !planned.validation.errors.length ? 'VERIFIED' : 'PLANNED';
         return res.json({
             status,
-            source: { repository: GITHUB_REPOSITORY, ref: GITHUB_REF, guide, accelerator, modelServer, variant: manifestSet.variant, files: manifestSet.files.map((file) => file.path) },
+            source: { ...manifestSet.source, guide, accelerator, modelServer, variant: manifestSet.variant, files: manifestSet.files.map((file) => file.path) },
             environment: { machineMode: environment.mode === 'remote' ? 'remote' : 'current', kubernetesMode, kubernetesDetected: Boolean(detectedCluster?.preflightPassed), clusterSessionId: clusterSessionId || null },
             baseManifest: manifestSet.files.map((file) => ({ path: file.path, content: file.content })),
             machineProfile: machine,
@@ -472,6 +705,7 @@ guidePlanningRouter.post('/api/guide-planning/plan', async (req, res) => {
             modelConfig: planned.summary.modelEstimate,
             planningPatch: planned.planningPatch,
             plannedDeployment: { format: 'yaml', content: plannedYaml },
+            deployment,
             validation: planned.validation,
             summary: planned.summary,
         });

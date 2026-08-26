@@ -6,6 +6,7 @@
 #
 #     https://www.apache.org/licenses/LICENSE-2.0
 
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -90,6 +91,25 @@ async def test_resolve_returns_invalid_result_for_unsupported_hardware(monkeypat
 def test_render_and_save_preserve_deployment_type(monkeypatch, tmp_path):
     monkeypatch.setattr("llm_d_bench.configuration.service.CONFIGURATION_OUTPUT_DIR", tmp_path)
     monkeypatch.setattr("llm_d_bench.configuration.service.CONFIGURATION_ARTIFACT_DIR", tmp_path / ".artifacts")
+    monkeypatch.setattr(
+        "llm_d_bench.configuration.service.require_active_session",
+        lambda _session_id: SimpleNamespace(
+            id="00000000-0000-0000-0000-000000000001", server_id="cluster-1"
+        ),
+    )
+    manifest = """apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pd-prefill
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: pd-modelserver
+spec:
+  ports:
+    - port: 8000
+"""
     render_request = RenderRequest.model_validate(
         {
             "candidate_config": {
@@ -111,18 +131,30 @@ def test_render_and_save_preserve_deployment_type(monkeypatch, tmp_path):
                 "runtime": {"image": "registry/model:v1", "imageMode": "use-upstream-image"},
             },
             "render": {
-                "format": "helm",
+                "format": "manifest",
                 "guide_ref": "pd-disaggregation",
                 "template_ref": "guides/pd-disaggregation/modelserver/xpu/vllm/kustomization.yaml",
                 "guide_source": {
                     "repository": "llm-d/llm-d",
-                    "ref": "main",
+                    "requestedRef": "main",
+                    "commit": "0123456789abcdef0123456789abcdef01234567",
                     "guide": "pd-disaggregation",
                     "accelerator": "xpu",
                     "modelServer": "vllm",
+                    "variant": "base",
+                    "files": ["guides/pd-disaggregation/modelserver/xpu/vllm/kustomization.yaml"],
                 },
-                "rendered_manifest": "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: pd-prefill\n",
-                "cluster_ref": {"id": "cluster-1", "name": "B60 cluster"},
+                "rendered_manifest": manifest,
+                "cluster_ref": {
+                    "id": "cluster-1",
+                    "name": "B60 cluster",
+                    "session_id": "00000000-0000-0000-0000-000000000001",
+                    "connection": "managed-kubeconfig",
+                },
+                "deployment": {
+                    "readinessDeployments": ["pd-prefill"],
+                    "endpoint": {"protocol": "http", "serviceName": "pd-modelserver", "port": 8000},
+                },
             },
         }
     )
@@ -147,9 +179,8 @@ def test_render_and_save_preserve_deployment_type(monkeypatch, tmp_path):
     assert rendered.metadata["guide_source"]["repository"] == "llm-d/llm-d"
     assert "serving" not in rendered.deployable_configuration.content
     assert saved.configuration_file.file_name == "pd-example.yaml"
-    stored = yaml.safe_load((tmp_path / "pd-example.yaml").read_text())
-    assert stored["deployable_configuration"]["type"] == "pd"
-    assert stored["deployable_configuration"]["provider_ref"] == "pd-disaggregation"
+    stored = list(yaml.safe_load_all((tmp_path / "pd-example.yaml").read_text()))
+    assert [document["kind"] for document in stored] == ["Deployment", "Service"]
     assert len(saved.configuration_file.sha256) == 64
     assert saved.artifact.deployable_configuration == rendered.deployable_configuration
     assert get_configuration_artifact(saved.artifact.artifact_id) == saved.artifact

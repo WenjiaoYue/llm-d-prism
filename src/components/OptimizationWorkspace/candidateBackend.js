@@ -25,11 +25,11 @@ async function postCandidateApi(path, body) {
     return payload;
 }
 
-export async function checkOptimalBenchSupport(workload, searchConfig) {
+export async function checkAicSupport(workload, searchConfig) {
     return postCandidateApi('/api/candidate-support', { workload, searchConfig });
 }
 
-export async function searchOptimalBenchCandidates(workload, sourceIds, searchConfig, manualConfig) {
+export async function searchAicCandidates(workload, sourceIds, searchConfig, manualConfig) {
     const payload = await postCandidateApi('/api/candidate-search', { workload, sourceIds, searchConfig, manualConfig });
     return payload.candidates || [];
 }

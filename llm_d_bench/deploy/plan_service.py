@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from llm_d_bench.deploy.configuration_adapter import DeploymentConfigurationPlanner
-from llm_d_bench.deploy.configuration_adapter import configuration_checksum
 from llm_d_bench.deploy.contracts import (
     DeploymentCase,
     DeploymentCaseStatus,
@@ -12,6 +11,7 @@ from llm_d_bench.deploy.contracts import (
     DeploymentRunStatus,
 )
 from llm_d_bench.deploy.run_store import JsonDeploymentRunStore
+from llm_d_bench.utils.artifacts import configuration_checksum
 
 
 class DeploymentPlanService:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 from pathlib import Path
 
 from llm_d_bench.cluster import deployment_runtime_overrides, require_active_session
@@ -45,6 +46,18 @@ class DeploymentRunManager:
             if requested_server_id and requested_server_id != session.server_id:
                 raise ValueError("cluster_server_id does not match the active cluster session")
             request.provenance["cluster_server_id"] = session.server_id
+            for configuration in request.configurations:
+                if configuration.format != "manifest":
+                    continue
+                cluster_ref = configuration.provenance.get("cluster_ref")
+                if not isinstance(cluster_ref, dict) or not cluster_ref.get("id"):
+                    raise ValueError("manifest configuration requires a target cluster binding")
+                if cluster_ref["id"] != session.server_id:
+                    raise ValueError(
+                        "saved YAML belongs to a different cluster; select its original cluster before deploying"
+                    )
+        elif any(configuration.format == "manifest" for configuration in request.configurations):
+            raise ValueError("manifest deployment requires an explicit active cluster session")
         deployment_source = request.provenance.get("deployment_source")
         if deployment_source is not None and not isinstance(deployment_source, dict):
             raise ValueError("provenance.deployment_source must be an object")
@@ -86,6 +99,36 @@ class DeploymentRunManager:
             return
         worker = self.worker_for_run(run_id)
         asyncio.create_task(worker.execute_run(run_id))
+
+    def reconcile_interrupted_cancellation(self, run_id: str) -> None:
+        """Finish cancellation work that was interrupted before an execution existed."""
+        run = self.store.get_run(run_id)
+        if run is None or run.status != DeploymentRunStatus.CANCELLING:
+            return
+        for case in run.cases:
+            if case.execution_id is None and case.status in {
+                DeploymentCaseStatus.QUEUED,
+                DeploymentCaseStatus.RENDERING,
+                DeploymentCaseStatus.CANCELLING,
+            }:
+                case.status = DeploymentCaseStatus.CANCELLED
+        active = {
+            DeploymentCaseStatus.QUEUED,
+            DeploymentCaseStatus.RENDERING,
+            DeploymentCaseStatus.DEPLOYING,
+            DeploymentCaseStatus.CANCELLING,
+        }
+        if not any(case.status in active for case in run.cases):
+            run.status = DeploymentRunStatus.CANCELLED
+            run.finished_at = datetime.now(timezone.utc)
+        self.store.save_run(run)
+
+    @staticmethod
+    def has_available_source(run) -> bool:
+        """Return whether a persisted run's runtime can still be reconstructed."""
+        source = run.provenance.get("deployment_source")
+        repository = source.get("resolved_repository") if isinstance(source, dict) else None
+        return not repository or Path(str(repository)).is_dir()
 
     def _worker(self, run=None) -> DeploymentRunWorker:
         source = run.provenance.get("deployment_source") if run else None

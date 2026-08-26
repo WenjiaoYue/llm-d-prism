@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 from typing import Protocol
 from uuid import uuid4
@@ -14,12 +13,7 @@ from llm_d_bench.deploy.contracts import (
     DeploymentCreateRequest,
     VersionedPayload,
 )
-
-
-def configuration_checksum(content: dict[str, object]) -> str:
-    """Return the canonical checksum expected on Configuration output."""
-    serialized = json.dumps(content, ensure_ascii=True, separators=(",", ":"), sort_keys=True)
-    return f"sha256:{hashlib.sha256(serialized.encode("utf-8")).hexdigest()}"
+from llm_d_bench.utils.artifacts import configuration_checksum, deployment_manifest
 
 
 class DeployableConfigurationAdapter(Protocol):
@@ -37,10 +31,10 @@ class DeployableConfigurationAdapter(Protocol):
 
 
 class GuideHelmConfigurationAdapter:
-    """Pass one complete Helm configuration to the Guide named by its type."""
+    """Pass one complete published configuration to its registered Guide."""
 
     def supports(self, configuration: DeployableConfiguration) -> bool:
-        return configuration.format == "helm"
+        return configuration.format in {"helm", "manifest"}
 
     def plan(
         self,
@@ -52,10 +46,10 @@ class GuideHelmConfigurationAdapter:
         run_provenance: dict[str, object],
     ) -> list[DeploymentCase]:
         self._validate(configuration)
-        provider_ref = configuration.provider_ref or configuration.type
+        provider_ref = configuration.provider_ref
         artifact = ConfigurationArtifact(
             schema_version=configuration.schema_version,
-            kind="guide-helm-values",
+            kind="configuration-manifest" if configuration.format == "manifest" else "guide-helm-values",
             provider_ref=provider_ref,
             media_type="application/json",
             checksum=configuration.checksum,
@@ -93,7 +87,9 @@ class GuideHelmConfigurationAdapter:
 
     @staticmethod
     def _validate(configuration: DeployableConfiguration) -> None:
-        if configuration.checksum != configuration_checksum(configuration.content):
+        if configuration.format == "manifest":
+            deployment_manifest(configuration)
+        elif configuration.checksum != configuration_checksum(configuration.content):
             raise ValueError("deployable configuration checksum does not match content")
         model = configuration.content.get("model")
         if not isinstance(model, dict) or not isinstance(model.get("name"), str) or not model["name"]:

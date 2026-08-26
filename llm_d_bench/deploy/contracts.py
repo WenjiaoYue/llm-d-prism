@@ -77,7 +77,7 @@ class DeployableConfiguration(BaseModel):
     type: str = Field(min_length=1)
     format: str = Field(min_length=1)
     content: dict[str, Any] = Field(default_factory=dict)
-    provider_ref: str | None = Field(default=None, min_length=1)
+    provider_ref: str = Field(min_length=1)
     checksum: str = Field(min_length=1)
     provenance: dict[str, Any] = Field(default_factory=dict)
 

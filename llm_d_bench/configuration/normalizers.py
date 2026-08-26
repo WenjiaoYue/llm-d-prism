@@ -151,6 +151,7 @@ def normalize_configuration(
     resources = payload.get("resources") if isinstance(payload.get("resources"), dict) else None
     network = payload.get("network") if isinstance(payload.get("network"), dict) else _DEFAULT_NETWORK
     performance = payload.get("performance") if isinstance(payload.get("performance"), dict) else None
+    runtime = payload.get("runtime") if isinstance(payload.get("runtime"), dict) else None
 
     if deployment_type in {"baseline", "tiered_cache"} and serving is None and decode is not None:
         serving, decode = decode, None
@@ -167,4 +168,5 @@ def normalize_configuration(
         resources=resources,
         network=network,
         performance=performance,
+        runtime=runtime,
     )

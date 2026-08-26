@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import stat
+from hmac import compare_digest
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -44,6 +45,21 @@ def register_session(server_id: str, kubeconfig_path: Path, session_id: str | No
     return session
 
 
+def _server_id_for_kubeconfig(kubeconfig: Path) -> str | None:
+    """Recover the durable cluster ID without exposing kubeconfig contents."""
+    try:
+        candidate = kubeconfig.read_bytes()
+    except OSError:
+        return None
+    for registered in cluster_settings.clusters_directory.glob("*.kubeconfig"):
+        try:
+            if compare_digest(candidate, registered.read_bytes()):
+                return registered.stem
+        except OSError:
+            continue
+    return None
+
+
 def close_session(session_id: str) -> bool:
     session = _sessions.pop(session_id, None)
     if session is None:
@@ -78,10 +94,15 @@ def require_active_session(session_id: object) -> ClusterSession:
     value = _session_value(session_id)
     session = _sessions.get(value)
     kubeconfig = session_kubeconfig_path(value)
-    if session is None or not kubeconfig.is_file():
+    if not kubeconfig.is_file():
         raise ValueError("cluster session is no longer active")
     if stat.S_IMODE(kubeconfig.stat().st_mode) & 0o077:
         raise ValueError("cluster session kubeconfig has unsafe permissions")
+    if session is None or session.server_id == "restored":
+        server_id = _server_id_for_kubeconfig(kubeconfig)
+        if server_id is None:
+            raise ValueError("cluster session is no longer active")
+        session = register_session(server_id, kubeconfig, value)
     return session
 
 
