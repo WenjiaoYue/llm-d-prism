@@ -10,7 +10,6 @@ import math
 import os
 import re
 import shutil
-import subprocess
 import tempfile
 import uuid
 from contextlib import suppress
@@ -29,6 +28,7 @@ from ..models import (
 )
 from ..process import CommandResult, RunContext
 from ..traces import BailianTrace, BaseTrace, MooncakeTrace, trace_registry
+from llm_d_bench.utils.shell import run_sync, which
 from .analytics import (
     completion_timeline as _completion_timeline,
 )
@@ -147,7 +147,7 @@ class TraceReplayerBackend(CommandBackend):
         configured = os.environ.get("TRACE_REPLAYER_EXECUTABLE")
         if configured:
             return str(Path(configured).expanduser())
-        return shutil.which("trace-replayer") or str(self.managed_executable_path())
+        return which("trace-replayer") or str(self.managed_executable_path())
 
     @classmethod
     def managed_executable_path(cls) -> Path:
@@ -165,9 +165,9 @@ class TraceReplayerBackend(CommandBackend):
 
     def descriptor(self) -> BackendDescriptor:
         executable = self.executable
-        available = bool(Path(executable).is_file() or shutil.which(executable))
+        available = bool(Path(executable).is_file() or which(executable))
         configured = bool(os.environ.get("TRACE_REPLAYER_EXECUTABLE"))
-        missing = [tool for tool in ("cargo", "git") if shutil.which(tool) is None]
+        missing = [tool for tool in ("cargo", "git") if which(tool) is None]
         return BackendDescriptor(
             name=self.name,
             display_name=self.display_name,
@@ -199,8 +199,8 @@ class TraceReplayerBackend(CommandBackend):
             fcntl.flock(lock, fcntl.LOCK_EX)
             if destination.is_file():
                 return
-            cargo = shutil.which("cargo")
-            git = shutil.which("git")
+            cargo = which("cargo")
+            git = which("git")
             if cargo is None or git is None:
                 missing = [name for name, path in (("cargo", cargo), ("git", git)) if path is None]
                 raise SimulationConfigurationError(
@@ -213,7 +213,7 @@ class TraceReplayerBackend(CommandBackend):
                 )
             )
             try:
-                result = subprocess.run(
+                result = run_sync(
                     [
                         cargo,
                         "install",
@@ -227,11 +227,7 @@ class TraceReplayerBackend(CommandBackend):
                         str(temporary),
                         "--locked",
                     ],
-                    capture_output=True,
-                    text=True,
                     timeout=1800,
-                    shell=False,
-                    check=False,
                     env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
                 )
                 installed = temporary / "bin" / "client"
@@ -240,14 +236,14 @@ class TraceReplayerBackend(CommandBackend):
                     raise SimulationConfigurationError(f"Unable to install Trace-Replayer: {detail[-2000:]}")
                 installed.chmod(0o755)
                 os.replace(installed, destination)
-            except subprocess.TimeoutExpired as error:
+            except TimeoutError as error:
                 raise SimulationConfigurationError("Trace-Replayer installation timed out after 30 minutes") from error
             finally:
                 shutil.rmtree(temporary, ignore_errors=True)
 
     async def prepare_executable(self, context: RunContext) -> str:
         executable = self.executable
-        if Path(executable).is_file() or shutil.which(executable):
+        if Path(executable).is_file() or which(executable):
             return executable
         if os.environ.get("TRACE_REPLAYER_EXECUTABLE"):
             raise SimulationConfigurationError(f"Configured Trace-Replayer executable '{executable}' was not found")

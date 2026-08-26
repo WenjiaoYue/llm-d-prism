@@ -7,8 +7,8 @@ import os
 import re
 from pathlib import Path
 
-from llm_d_bench.monitoring import port_forward
-from llm_d_bench.monitoring.kubernetes import CommandRunner
+from llm_d_bench.utils.kubernetes import PortForwardError, ensure_port_forward, kubeconfig_environment
+from llm_d_bench.utils.shell import CommandRunner, ScopedCommandRunner
 
 from .discovery import discover_cluster_stack
 from .repo import repo_root
@@ -27,6 +27,13 @@ from .operations import ClusterStackOperationManager
 _NAMESPACE = re.compile(r"^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?$")
 runner = CommandRunner()
 operations = ClusterStackOperationManager()
+
+
+def _runner(cluster_id: str | None) -> CommandRunner:
+    """Return a runner scoped to a cluster's kubeconfig (or the ambient runner)."""
+    if cluster_id is None:
+        return runner
+    return ScopedCommandRunner(kubeconfig_environment(cluster_id))
 
 
 def validate_namespace(value: str) -> str:
@@ -62,10 +69,10 @@ async def expected_dashboard_names() -> list[str]:
     return sorted(entry.stem for entry in path.glob("*.json"))
 
 
-async def get_status(namespace: str) -> ClusterStackStatusResponse:
+async def get_status(namespace: str, *, cluster_id: str | None = None) -> ClusterStackStatusResponse:
     namespace = validate_namespace(namespace)
     snapshot = await discover_cluster_stack(
-        namespace, runner, expected_dashboards=await expected_dashboard_names()
+        namespace, _runner(cluster_id), expected_dashboards=await expected_dashboard_names()
     )
     active = operations.active_id(snapshot.cluster.context, namespace)
     if active:
@@ -76,14 +83,14 @@ async def get_status(namespace: str) -> ClusterStackStatusResponse:
     return snapshot
 
 
-async def verify_status(namespace: str) -> ClusterStackStatusResponse:
+async def verify_status(namespace: str, *, cluster_id: str | None = None) -> ClusterStackStatusResponse:
     """Read status without overlaying the operation currently being verified."""
     return await discover_cluster_stack(
-        validate_namespace(namespace), runner, expected_dashboards=await expected_dashboard_names()
+        validate_namespace(namespace), _runner(cluster_id), expected_dashboards=await expected_dashboard_names()
     )
 
 
-async def preflight(request: ClusterStackInstallRequest) -> ClusterStackPreflightResponse:
+async def preflight(request: ClusterStackInstallRequest, *, cluster_id: str | None = None) -> ClusterStackPreflightResponse:
     path = await installer_path()
     kubectl_available = runner.executable("kubectl") is not None
     helm_available = runner.executable("helm") is not None
@@ -110,7 +117,7 @@ async def preflight(request: ClusterStackInstallRequest) -> ClusterStackPrefligh
     if not all(check.passed for check in checks[:2]):
         return ClusterStackPreflightResponse(allowed=False, status="unknown", checks=checks)
     try:
-        snapshot = await get_status(request.namespace)
+        snapshot = await get_status(request.namespace, cluster_id=cluster_id)
     except ClusterStackError as error:
         checks.append(PreflightCheck(name="cluster", passed=False, message=error.message))
         return ClusterStackPreflightResponse(allowed=False, status="unreachable", checks=checks)
@@ -154,8 +161,9 @@ async def install(
     request: ClusterStackInstallRequest,
     *,
     idempotency_key: str | None,
+    cluster_id: str | None = None,
 ) -> ClusterStackOperationResponse:
-    result = await preflight(request)
+    result = await preflight(request, cluster_id=cluster_id)
     if not result.allowed:
         if result.status == "ready":
             raise ClusterStackError("ALREADY_INSTALLED", "Monitoring stack is already installed", status_code=409)
@@ -166,7 +174,7 @@ async def install(
                 status_code=409,
             )
         raise ClusterStackError("PREFLIGHT_FAILED", "Monitoring installation preflight failed", status_code=400)
-    snapshot = await get_status(request.namespace)
+    snapshot = await get_status(request.namespace, cluster_id=cluster_id)
     script = await installer_path()
     if script is None:
         raise ClusterStackError("PREFLIGHT_FAILED", "llm-d monitoring installer is unavailable", status_code=400)
@@ -175,8 +183,9 @@ async def install(
             request,
             context=snapshot.cluster.context,
             script=script,
-            verifier=verify_status,
+            verifier=lambda ns: verify_status(ns, cluster_id=cluster_id),
             idempotency_key=idempotency_key,
+            cluster_id=cluster_id,
         )
     except RuntimeError as error:
         raise ClusterStackError(
@@ -221,10 +230,11 @@ def _find_service(items: list[dict], predicate) -> dict | None:
     return None
 
 
-async def get_links(namespace: str) -> ClusterStackLinksResponse:
+async def get_links(namespace: str, *, cluster_id: str | None = None) -> ClusterStackLinksResponse:
     """Discover Prometheus/Grafana in the Cluster infrastructure stack and open tunnels."""
     namespace = validate_namespace(namespace)
-    result = await runner.run(["kubectl", "get", "services", "-n", namespace, "-o", "json"])
+    scoped = _runner(cluster_id)
+    result = await scoped.run(["kubectl", "get", "services", "-n", namespace, "-o", "json"])
     services = json.loads(result.stdout or "{}").get("items", []) if result.returncode == 0 else []
 
     targets = (
@@ -247,7 +257,9 @@ async def get_links(namespace: str) -> ClusterStackLinksResponse:
         service = _service_name(item)
         port = _service_port(item, default_port)
         try:
-            local_port = await port_forward.ensure(namespace, service, port)
+            local_port = (
+                await ensure_port_forward(namespace, service, port, address="0.0.0.0", cluster_id=cluster_id)
+            ).local_port
             links.append(
                 ObservabilityLink(
                     kind=kind,
@@ -259,7 +271,7 @@ async def get_links(namespace: str) -> ClusterStackLinksResponse:
                     local_port=local_port,
                 )
             )
-        except port_forward.PortForwardError as error:
+        except PortForwardError as error:
             links.append(
                 ObservabilityLink(
                     kind=kind,

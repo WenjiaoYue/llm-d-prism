@@ -51,15 +51,17 @@ export function getAcceleratorCapabilities({ signal } = {}) {
     return requestJson(BASE_PATH, { signal });
 }
 
-export function getAcceleratorStatus(accelerator, { namespace, accessMode, signal } = {}) {
+export function getAcceleratorStatus(accelerator, { namespace, accessMode, signal, clusterId } = {}) {
     const query = new URLSearchParams({ namespace });
     if (accessMode) query.set('access_mode', accessMode);
+    if (clusterId) query.set('cluster_id', clusterId);
     return requestJson(`${BASE_PATH}/${encodeURIComponent(accelerator)}/status?${query.toString()}`, { signal });
 }
 
-export function preflightAcceleratorInstall(request, { signal } = {}) {
+export function preflightAcceleratorInstall(request, { signal, clusterId } = {}) {
     const accelerator = request?.accelerator || 'intel_gpu';
-    return requestJson(`${BASE_PATH}/${encodeURIComponent(accelerator)}/installations/preflight`, {
+    const query = clusterId ? `?cluster_id=${encodeURIComponent(clusterId)}` : '';
+    return requestJson(`${BASE_PATH}/${encodeURIComponent(accelerator)}/installations/preflight${query}`, {
         method: 'POST',
         signal,
         headers: { 'Content-Type': 'application/json' },
@@ -67,9 +69,10 @@ export function preflightAcceleratorInstall(request, { signal } = {}) {
     });
 }
 
-export function installAccelerator(request, idempotencyKey) {
+export function installAccelerator(request, idempotencyKey, clusterId) {
     const accelerator = request?.accelerator || 'intel_gpu';
-    return requestJson(`${BASE_PATH}/${encodeURIComponent(accelerator)}/installations`, {
+    const query = clusterId ? `?cluster_id=${encodeURIComponent(clusterId)}` : '';
+    return requestJson(`${BASE_PATH}/${encodeURIComponent(accelerator)}/installations${query}`, {
         method: 'POST',
         headers: {
             'Content-Type': 'application/json',
@@ -86,6 +89,7 @@ export function getAcceleratorOperation(accelerator, operationId, { signal } = {
     );
 }
 
-export function getAcceleratorLinks(accelerator, { signal } = {}) {
-    return requestJson(`${BASE_PATH}/${encodeURIComponent(accelerator)}/links`, { signal });
+export function getAcceleratorLinks(accelerator, { signal, clusterId } = {}) {
+    const query = clusterId ? `?cluster_id=${encodeURIComponent(clusterId)}` : '';
+    return requestJson(`${BASE_PATH}/${encodeURIComponent(accelerator)}/links${query}`, { signal });
 }

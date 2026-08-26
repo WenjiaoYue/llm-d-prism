@@ -11,7 +11,7 @@ import { getClusterStackStatus } from './clusterMonitoringStackBackend';
 
 const RETRY_DELAYS = [5000, 10000, 20000, 30000];
 
-export function useClusterMonitoringStackStatus(namespace) {
+export function useClusterMonitoringStackStatus(namespace, clusterId) {
     const [data, setData] = useState(null);
     const [error, setError] = useState(null);
     const [loading, setLoading] = useState(true);
@@ -28,7 +28,10 @@ export function useClusterMonitoringStackStatus(namespace) {
         if (!hasDataRef.current) setLoading(true);
 
         try {
-            const snapshot = await getClusterStackStatus(namespace, { signal: controller.signal });
+            const snapshot = await getClusterStackStatus(namespace, {
+                signal: controller.signal,
+                clusterId,
+            });
             if (controller.signal.aborted) return null;
             failureCountRef.current = 0;
             hasDataRef.current = true;
@@ -46,7 +49,7 @@ export function useClusterMonitoringStackStatus(namespace) {
         } finally {
             if (!controller.signal.aborted) setLoading(false);
         }
-    }, [namespace]);
+    }, [namespace, clusterId]);
 
     useEffect(() => {
         setData(null);
@@ -55,7 +58,7 @@ export function useClusterMonitoringStackStatus(namespace) {
         setLoading(true);
         failureCountRef.current = 0;
         hasDataRef.current = false;
-    }, [namespace]);
+    }, [namespace, clusterId]);
 
     useEffect(() => {
         let cancelled = false;

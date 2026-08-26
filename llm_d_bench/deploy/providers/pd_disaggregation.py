@@ -15,6 +15,7 @@ import yaml
 
 from llm_d_bench.common.hashing import stable_hash
 from llm_d_bench.deploy.providers.guide_adapter import GuideDefinition, GuideDeploymentArtifact, ValidationResult
+from llm_d_bench.utils.shell import spawn
 
 
 class PdDisaggregationAdapter:
@@ -55,8 +56,8 @@ class PdDisaggregationAdapter:
         if directory.exists():
             shutil.rmtree(directory)
         directory.mkdir(parents=True)
-        process = await asyncio.create_subprocess_exec(
-            "kubectl", "kustomize", str(self._sources[parameters["variant"]]),
+        process = await spawn(
+            ["kubectl", "kustomize", str(self._sources[parameters["variant"]])],
             env=self._environment, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         )
         stdout, stderr = await process.communicate()
@@ -110,10 +111,10 @@ class PdDisaggregationAdapter:
             raise RuntimeError((stderr or stdout).strip())
         base_values = self._guide_root / "guides/recipes/router/base.values.yaml"
         pd_values = self._guide_root / "guides/pd-disaggregation/router/pd-disaggregation.values.yaml"
-        helm = await asyncio.create_subprocess_exec(
-            str(self._helm_path), "upgrade", "--install", "pd-disaggregation",
-            "oci://ghcr.io/llm-d/charts/llm-d-router-standalone", "--namespace", namespace,
-            "--version", "v0.9.0", "--values", str(base_values), "--values", str(pd_values),
+        helm = await spawn(
+            [str(self._helm_path), "upgrade", "--install", "pd-disaggregation",
+             "oci://ghcr.io/llm-d/charts/llm-d-router-standalone", "--namespace", namespace,
+             "--version", "v0.9.0", "--values", str(base_values), "--values", str(pd_values)],
             env=self._environment, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         )
         helm_stdout, helm_stderr = await helm.communicate()
@@ -161,8 +162,8 @@ class PdDisaggregationAdapter:
         return await self.stop(execution, artifact)
 
     async def cleanup(self, execution, artifact, *, force=False):
-        helm = await asyncio.create_subprocess_exec(
-            str(self._helm_path), "uninstall", "pd-disaggregation", "--namespace", execution["namespace"],
+        helm = await spawn(
+            [str(self._helm_path), "uninstall", "pd-disaggregation", "--namespace", execution["namespace"]],
             env=self._environment, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         )
         await helm.communicate()

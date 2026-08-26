@@ -44,7 +44,7 @@ function display(value) {
     return String(value || 'unknown').replace(/_/g, ' ');
 }
 
-export function AcceleratorObservabilityPanel() {
+export function AcceleratorObservabilityPanel({ clusterId }) {
     const [capabilities, setCapabilities] = useState([]);
     const [capabilitiesError, setCapabilitiesError] = useState(null);
     const [activeType, setActiveType] = useState('intel_gpu');
@@ -58,7 +58,7 @@ export function AcceleratorObservabilityPanel() {
     const [linksError, setLinksError] = useState(null);
     const [openingLink, setOpeningLink] = useState(null);
 
-    const status = useAcceleratorObservability(activeType, namespace, accessMode);
+    const status = useAcceleratorObservability(activeType, namespace, accessMode, clusterId);
     const snapshot = status.data;
     const refreshStatus = status.refresh;
     const snapshotOperationId = snapshot?.active_operation_id;
@@ -166,7 +166,7 @@ export function AcceleratorObservabilityPanel() {
         setOpeningLink(kind);
         setLinksError(null);
         try {
-            const payload = await getAcceleratorLinks(activeType);
+            const payload = await getAcceleratorLinks(activeType, { clusterId });
             const link = (payload?.links || []).find((entry) => entry.kind === kind);
             if (!link?.available || !link.local_port) {
                 setLinksError(link?.message || `${kind} dashboard is not available`);
@@ -396,6 +396,7 @@ export function AcceleratorObservabilityPanel() {
                 defaultNamespace={namespace}
                 status={snapshot}
                 initialAccessMode={accessMode}
+                clusterId={clusterId}
                 onClose={() => setInstallOpen(false)}
                 onOperationStarted={startOperation}
             />

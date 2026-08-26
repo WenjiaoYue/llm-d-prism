@@ -10,7 +10,7 @@ from __future__ import annotations
 from typing import Protocol
 
 from llm_d_bench.monitoring.cluster_stack.models import ClusterStackStatusResponse
-from llm_d_bench.monitoring.kubernetes import CommandRunner
+from llm_d_bench.utils.shell import CommandRunner
 
 from .errors import AcceleratorError
 from .models import (

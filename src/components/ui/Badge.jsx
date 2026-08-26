@@ -64,6 +64,8 @@ const STATUS_MAP = {
     in_review: { tone: 'warning', label: 'In Review' },
     'in-review': { tone: 'warning', label: 'In Review' },
     pending: { tone: 'warning', label: 'Pending' },
+    progressing: { tone: 'warning', label: 'Progressing' },
+    missing: { tone: 'neutral', label: 'Missing' },
     approved: { tone: 'success', label: 'Approved' },
     verified: { tone: 'success', label: 'Verified' },
     ready: { tone: 'success', label: 'Ready' },

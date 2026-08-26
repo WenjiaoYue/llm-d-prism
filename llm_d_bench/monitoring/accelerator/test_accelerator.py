@@ -34,7 +34,7 @@ from llm_d_bench.monitoring.cluster_stack.models import (
     ClusterSummary,
     HelmReleaseSummary,
 )
-from llm_d_bench.monitoring.kubernetes import CommandResult
+from llm_d_bench.utils.shell import CommandResult
 
 
 def _result(argv: list[str], stdout: str = "", stderr: str = "", returncode: int = 0) -> CommandResult:

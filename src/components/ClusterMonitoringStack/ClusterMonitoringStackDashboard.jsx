@@ -21,7 +21,7 @@ import {
     Webcam,
     X,
 } from 'lucide-react';
-import { Badge, Button, EmptyState, Input, Label, LoadingState, SectionLabel, ToggleGroup, WellLitHeader } from '../ui';
+import { Badge, Button, EmptyState, Input, Label, LoadingState, SectionLabel, Select, ToggleGroup, WellLitHeader } from '../ui';
 import { AcceleratorObservabilityPanel } from './AcceleratorObservabilityPanel';
 import { ClusterStackComponentTable } from './ClusterStackComponentTable';
 import { ClusterStackOperationProgress } from './ClusterStackOperationProgress';
@@ -39,9 +39,12 @@ const SERVICE_TABS = [
     { value: 'deployment', label: 'Deployment monitoring' },
 ];
 
-export default function ClusterMonitoringStackDashboard({ onNavigateBack, onToggleMobileNav }) {
+export default function ClusterMonitoringStackDashboard({ onNavigateBack, onToggleMobileNav, initialClusterId }) {
     const [namespaceInput, setNamespaceInput] = useState(DEFAULT_NAMESPACE);
     const [namespace, setNamespace] = useState(DEFAULT_NAMESPACE);
+    const [clusters, setClusters] = useState([]);
+    const [clusterId, setClusterId] = useState('');
+    const [clustersError, setClustersError] = useState(null);
     const [installOpen, setInstallOpen] = useState(false);
     const [activeServiceTab, setActiveServiceTab] = useState('cluster');
     const [operation, setOperation] = useState(null);
@@ -50,7 +53,7 @@ export default function ClusterMonitoringStackDashboard({ onNavigateBack, onTogg
     const [completedOperationId, setCompletedOperationId] = useState(null);
     const [openingLink, setOpeningLink] = useState(null);
     const [linksError, setLinksError] = useState(null);
-    const status = useClusterMonitoringStackStatus(namespace);
+    const status = useClusterMonitoringStackStatus(namespace, clusterId);
     const refreshStatus = status.refresh;
     const snapshot = status.data;
     const snapshotOperationId = snapshot?.active_operation_id;
@@ -111,6 +114,38 @@ export default function ClusterMonitoringStackDashboard({ onNavigateBack, onTogg
         return () => window.clearTimeout(timer);
     }, [installSuccess]);
 
+    useEffect(() => {
+        let cancelled = false;
+        (async () => {
+            try {
+                const token = localStorage.getItem('prism_github_access_token');
+                const headers = new Headers();
+                if (token) headers.set('X-Prism-Github-Token', token);
+                const response = await fetch('/api/cluster/clusters', { headers });
+                if (!response.ok) throw new Error(`Cluster list request failed (${response.status})`);
+                const payload = await response.json();
+                if (cancelled) return;
+                const ready = (payload?.items || []).filter((cluster) => cluster.ready);
+                setClusters(ready);
+                setClustersError(null);
+                if (ready.length === 0) {
+                    setClusterId('');
+                    return;
+                }
+                const preferred = initialClusterId && ready.some((cluster) => cluster.id === initialClusterId)
+                    ? initialClusterId
+                    : ready[0].id;
+                setClusterId(preferred);
+            } catch (error) {
+                if (cancelled) return;
+                setClusters([]);
+                setClusterId('');
+                setClustersError(error);
+            }
+        })();
+        return () => { cancelled = true; };
+    }, []);
+
     const applyNamespace = (event) => {
         event.preventDefault();
         const nextNamespace = namespaceInput.trim();
@@ -129,7 +164,7 @@ export default function ClusterMonitoringStackDashboard({ onNavigateBack, onTogg
         setOpeningLink(kind);
         setLinksError(null);
         try {
-            const payload = await getClusterStackLinks(namespace);
+            const payload = await getClusterStackLinks(namespace, { clusterId });
             const link = (payload?.links || []).find((entry) => entry.kind === kind);
             if (!link?.available || !link.local_port) {
                 setLinksError(link?.message || `${kind} dashboard is not available`);
@@ -191,8 +226,8 @@ export default function ClusterMonitoringStackDashboard({ onNavigateBack, onTogg
                 <section className="relative overflow-hidden border border-slate-800/80 rounded-2xl bg-gradient-to-br from-slate-900/90 via-slate-900/50 to-slate-950/90 p-5 shadow-2xl backdrop-blur-xl group transition-all duration-500 hover:border-cyan-500/30">
                     <div className="absolute -top-24 -right-24 w-64 h-64 bg-cyan-500/10 rounded-full blur-3xl group-hover:bg-cyan-500/20 transition-all duration-700 pointer-events-none" />
                     <div className="relative flex flex-col gap-6">
-                        <div className="flex flex-col justify-between gap-5">
-                            <div>
+                        <div className="flex flex-col justify-between gap-5 lg:flex-row lg:items-start">
+                            <div className="min-w-0">
                                 <SectionLabel>Overview</SectionLabel>
                                 <div className="flex items-start gap-4">
                                     <div className="hidden sm:flex h-12 w-12 shrink-0 items-center justify-center rounded-xl border border-cyan-500/20 bg-cyan-500/10 shadow-[0_0_24px_rgba(34,211,238,0.08)]">
@@ -202,16 +237,38 @@ export default function ClusterMonitoringStackDashboard({ onNavigateBack, onTogg
                                         <h1 className="text-xl font-bold tracking-tight text-white">Cluster observability control plane</h1>
                                     </div>
                                 </div>
+                                <div className="mt-3 flex flex-wrap items-center gap-2 text-[10px]">
+                                    <span className="inline-flex items-center gap-1.5 rounded-md border border-slate-700/70 bg-slate-950/50 px-2.5 py-1.5 font-mono text-slate-300">
+                                        <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
+                                        {context}
+                                    </span>
+                                    <Badge tone={status.stale ? 'warning' : 'success'} size="xs">
+                                        {status.stale ? 'Stale snapshot' : 'Auto refresh · 5s'}
+                                    </Badge>
+                                    <span className="text-slate-500">Updated {lastRefresh}</span>
+                                </div>
                             </div>
-                            <div className="flex flex-wrap items-center gap-2 text-[10px]">
-                                <span className="inline-flex items-center gap-1.5 rounded-md border border-slate-700/70 bg-slate-950/50 px-2.5 py-1.5 font-mono text-slate-300">
-                                    <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
-                                    {context}
-                                </span>
-                                <Badge tone={status.stale ? 'warning' : 'success'} size="xs">
-                                    {status.stale ? 'Stale snapshot' : 'Auto refresh · 5s'}
-                                </Badge>
-                                <span className="text-slate-500">Updated {lastRefresh}</span>
+                            <div className="w-full shrink-0 lg:w-72">
+                                <Label htmlFor="observability-cluster">Target cluster</Label>
+                                <Select
+                                    id="observability-cluster"
+                                    value={clusterId}
+                                    onChange={(event) => setClusterId(event.target.value)}
+                                    disabled={clusters.length === 0}
+                                >
+                                    {clusters.length === 0 && <option value="">No ready clusters</option>}
+                                    {clusters.map((cluster) => (
+                                        <option key={cluster.id} value={cluster.id}>
+                                            {cluster.name || cluster.id}
+                                        </option>
+                                    ))}
+                                </Select>
+                                {clustersError && (
+                                    <p className="mt-1.5 flex items-center gap-1.5 text-[11px] text-red-300/90">
+                                        <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                                        {clustersError.message || 'Unable to load clusters'}
+                                    </p>
+                                )}
                             </div>
                         </div>
 
@@ -451,7 +508,7 @@ export default function ClusterMonitoringStackDashboard({ onNavigateBack, onTogg
                 )}
 
                 {activeServiceTab === 'accelerator' && (
-                    <AcceleratorObservabilityPanel />
+                    <AcceleratorObservabilityPanel clusterId={clusterId} />
                 )}
 
                 {activeServiceTab === 'deployment' && (
@@ -468,6 +525,7 @@ export default function ClusterMonitoringStackDashboard({ onNavigateBack, onTogg
             <InstallClusterStackModal
                 isOpen={installOpen}
                 namespace={namespace}
+                clusterId={clusterId}
                 onClose={() => setInstallOpen(false)}
                 onOperationStarted={startOperation}
             />

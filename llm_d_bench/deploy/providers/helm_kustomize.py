@@ -16,6 +16,7 @@ import yaml
 
 from llm_d_bench.common.hashing import stable_hash
 from llm_d_bench.deploy.providers.guide_adapter import GuideDefinition, GuideDeploymentArtifact, ValidationResult
+from llm_d_bench.utils.shell import spawn
 
 
 @dataclass(frozen=True)
@@ -92,8 +93,8 @@ class HelmKustomizeGuideAdapter:
     async def render(self, definition, overrides: dict[str, Any]) -> GuideDeploymentArtifact:
         parameters = self._parameters(overrides)
         overlay = self._descriptor.variants[parameters["variant"]]
-        process = await asyncio.create_subprocess_exec(
-            str(self._kubectl_path), "kustomize", str(overlay), env=self._environment,
+        process = await spawn(
+            [str(self._kubectl_path), "kustomize", str(overlay)], env=self._environment,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         )
         stdout, stderr = await process.communicate()
@@ -129,8 +130,8 @@ class HelmKustomizeGuideAdapter:
         ]
         for values in self._descriptor.router_values:
             helm_command.extend(["--values", str(values)])
-        helm = await asyncio.create_subprocess_exec(
-            *helm_command, env=self._environment,
+        helm = await spawn(
+            helm_command, env=self._environment,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         )
         helm_stdout, helm_stderr = await helm.communicate()
@@ -190,9 +191,9 @@ class HelmKustomizeGuideAdapter:
         return await self.stop(execution, artifact)
 
     async def cleanup(self, execution, artifact, *, force=False):
-        helm = await asyncio.create_subprocess_exec(
-            str(self._helm_path), "uninstall", self._descriptor.release_name,
-            "--namespace", execution["namespace"], env=self._environment,
+        helm = await spawn(
+            [str(self._helm_path), "uninstall", self._descriptor.release_name,
+             "--namespace", execution["namespace"]], env=self._environment,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         )
         await helm.communicate()

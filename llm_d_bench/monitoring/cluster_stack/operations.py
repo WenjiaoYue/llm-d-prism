@@ -19,6 +19,8 @@ from .models import (
     OperationError,
     OperationLogEntry,
 )
+from llm_d_bench.utils.kubernetes import kubeconfig_environment
+from llm_d_bench.utils.shell import shell
 
 _ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 _SENSITIVE_LOG_VALUE = re.compile(
@@ -96,6 +98,7 @@ class ClusterStackOperationManager:
         script: Path,
         verifier: Verifier,
         idempotency_key: str | None,
+        cluster_id: str | None = None,
     ) -> ClusterStackOperationResponse:
         key = (context or "", request.namespace)
         async with self._lock:
@@ -116,7 +119,7 @@ class ClusterStackOperationManager:
             if idempotency_key:
                 self._idempotency[idempotency_key] = operation.operation_id
             self.store.save(operation)
-            asyncio.create_task(self._run(operation, request, key, script, verifier))
+            asyncio.create_task(self._run(operation, request, key, script, verifier, cluster_id))
             return operation
 
     def _append(self, operation: ClusterStackOperationResponse, message: str, level: str = "info") -> None:
@@ -144,6 +147,7 @@ class ClusterStackOperationManager:
         key: tuple[str, str],
         script: Path,
         verifier: Verifier,
+        cluster_id: str | None = None,
     ) -> None:
         operation.status = "running"
         operation.phase = "invoking_installer"
@@ -159,10 +163,17 @@ class ClusterStackOperationManager:
             for name, value in os.environ.items()
             if name in {"PATH", "HOME", "KUBECONFIG", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "SSL_CERT_FILE"}
         }
+        if cluster_id:
+            try:
+                kubeconfig = kubeconfig_environment(cluster_id).get("KUBECONFIG")
+            except FileNotFoundError:
+                kubeconfig = None
+            if kubeconfig:
+                allowed_env["KUBECONFIG"] = kubeconfig
         timeout = float(os.getenv("MONITORING_INSTALL_TIMEOUT_SECONDS", "900"))
         try:
-            process = await asyncio.create_subprocess_exec(
-                *argv,
+            process = await shell.spawn(
+                argv,
                 cwd=script.parent,
                 env=allowed_env,
                 stdout=asyncio.subprocess.PIPE,

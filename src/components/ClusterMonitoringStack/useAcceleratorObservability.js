@@ -11,7 +11,7 @@ import { getAcceleratorStatus } from './acceleratorObservabilityBackend';
 
 const RETRY_DELAYS = [5000, 10000, 20000, 30000];
 
-export function useAcceleratorObservability(accelerator, namespace, accessMode) {
+export function useAcceleratorObservability(accelerator, namespace, accessMode, clusterId) {
     const [data, setData] = useState(null);
     const [error, setError] = useState(null);
     const [loading, setLoading] = useState(true);
@@ -32,6 +32,7 @@ export function useAcceleratorObservability(accelerator, namespace, accessMode) 
                 namespace,
                 accessMode,
                 signal: controller.signal,
+                clusterId,
             });
             if (controller.signal.aborted) return null;
             failureCountRef.current = 0;
@@ -50,7 +51,7 @@ export function useAcceleratorObservability(accelerator, namespace, accessMode) 
         } finally {
             if (!controller.signal.aborted) setLoading(false);
         }
-    }, [accelerator, namespace, accessMode]);
+    }, [accelerator, namespace, accessMode, clusterId]);
 
     useEffect(() => {
         setData(null);
@@ -59,7 +60,7 @@ export function useAcceleratorObservability(accelerator, namespace, accessMode) 
         setLoading(true);
         failureCountRef.current = 0;
         hasDataRef.current = false;
-    }, [accelerator, namespace, accessMode]);
+    }, [accelerator, namespace, accessMode, clusterId]);
 
     useEffect(() => {
         let cancelled = false;

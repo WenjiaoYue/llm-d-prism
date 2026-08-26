@@ -16,13 +16,14 @@ from __future__ import annotations
 import asyncio
 import os
 import shutil
-import subprocess
 import tarfile
 import tempfile
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+
+from llm_d_bench.utils.shell import run_sync, which
 
 _LLM_D_REPO_URL = "https://github.com/llm-d/llm-d"
 _INSTALLER_RELATIVE = "guides/recipes/observability/install-prometheus-grafana.sh"
@@ -62,20 +63,17 @@ def _is_repo(path: Path) -> bool:
 
 
 def _clone_with_git(dest: Path) -> bool:
-    if shutil.which("git") is None:
+    if which("git") is None:
         return False
     dest.parent.mkdir(parents=True, exist_ok=True)
     if dest.exists():
         shutil.rmtree(dest, ignore_errors=True)
     try:
-        result = subprocess.run(
+        result = run_sync(
             ["git", "clone", "--quiet", "--depth", "1", "--branch", "main", _LLM_D_REPO_URL, str(dest)],
-            capture_output=True,
-            text=True,
             timeout=_CLONE_TIMEOUT_SECONDS,
-            check=False,
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, TimeoutError):
         shutil.rmtree(dest, ignore_errors=True)
         return False
     if result.returncode != 0 or not _is_repo(dest):

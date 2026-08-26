@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-import subprocess
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+
+from llm_d_bench.utils.shell import CommandNotFoundError, run_sync, spawn
 
 from .errors import SimulationCancelledError, SimulationExecutionError
 from .models import BackendAvailability
@@ -36,21 +37,14 @@ class RunContext:
 
 def executable_availability(executable: str) -> BackendAvailability:
     try:
-        probe = subprocess.run(
-            [executable, "--version"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            shell=False,
-            check=False,
-        )
-    except FileNotFoundError:
+        probe = run_sync([executable, "--version"], timeout=10)
+    except CommandNotFoundError:
         return BackendAvailability(
             available=False,
             version=None,
             unavailable_reason=f"Executable '{executable}' was not found in PATH",
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, TimeoutError):
         return BackendAvailability(available=True, version=None, unavailable_reason=None)
     output = (probe.stdout or probe.stderr or "").strip().splitlines()
     version = output[0][:200] if probe.returncode == 0 and output else None
@@ -95,9 +89,8 @@ async def execute_command(
     started_at = utc_now()
     with stdout_path.open("wb") as stdout, stderr_path.open("wb") as stderr:
         try:
-            process = await asyncio.create_subprocess_exec(
-                executable,
-                *args,
+            process = await spawn(
+                [executable, *args],
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,

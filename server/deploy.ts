@@ -27,7 +27,7 @@
 
 import express from 'express';
 import { spawn } from 'child_process';
-import { clusterSessionKubeconfig } from './clusterOverview.ts';
+import { clusterSessionKubeconfig } from './clusterSession.ts';
 
 export const deployRouter = express.Router();
 

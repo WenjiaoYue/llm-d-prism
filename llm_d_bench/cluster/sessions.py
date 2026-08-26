@@ -1,20 +1,20 @@
-"""Private cluster-session kubeconfig resolution for deployment workers."""
+"""Cluster-session registry and private kubeconfig resolution for workers."""
 
 from __future__ import annotations
 
 import re
 import stat
-import json
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
-from urllib.error import HTTPError, URLError
-from urllib.request import urlopen
+from uuid import uuid4
 
 from llm_d_bench.cluster.settings import cluster_settings
 
 _SESSION_ID = re.compile(r"^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$")
 _SESSION_DIRECTORY = cluster_settings.session_directory
-_SESSION_API_URL = cluster_settings.session_manager_url
+
+_sessions: dict[str, ClusterSession] = {}
 
 
 @dataclass(frozen=True)
@@ -32,26 +32,57 @@ def _session_value(session_id: object) -> str:
     return session_value
 
 
+def session_kubeconfig_path(session_id: str) -> Path:
+    return (_SESSION_DIRECTORY / f"{session_id}.yaml").resolve()
+
+
+def register_session(server_id: str, kubeconfig_path: Path, session_id: str | None = None) -> ClusterSession:
+    """Record a connected session and make its kubeconfig resolvable to workers."""
+    value = session_id or str(uuid4())
+    session = ClusterSession(value, server_id, kubeconfig_path.resolve(), datetime.now(UTC).isoformat())
+    _sessions[value] = session
+    return session
+
+
+def close_session(session_id: str) -> bool:
+    session = _sessions.pop(session_id, None)
+    if session is None:
+        return False
+    session.kubeconfig_path.unlink(missing_ok=True)
+    return True
+
+
+def get_session_for_server(server_id: str) -> ClusterSession | None:
+    for session in _sessions.values():
+        if session.server_id == server_id:
+            return session
+    return None
+
+
+def close_session_for_server(server_id: str) -> None:
+    for session_id, session in list(_sessions.items()):
+        if session.server_id == server_id:
+            close_session(session_id)
+
+
+def get_session(session_id: object) -> ClusterSession | None:
+    try:
+        value = _session_value(session_id)
+    except ValueError:
+        return None
+    return _sessions.get(value)
+
+
 def require_active_session(session_id: object) -> ClusterSession:
-    """Resolve a live BFF-managed tunnel session without exposing its kubeconfig."""
-    session_value = _session_value(session_id)
-    kubeconfig = (_SESSION_DIRECTORY / f"{session_value}.yaml").resolve()
-    if kubeconfig.parent != _SESSION_DIRECTORY or not kubeconfig.is_file():
+    """Resolve a live cluster session without exposing its kubeconfig contents."""
+    value = _session_value(session_id)
+    session = _sessions.get(value)
+    kubeconfig = session_kubeconfig_path(value)
+    if session is None or not kubeconfig.is_file():
         raise ValueError("cluster session is no longer active")
     if stat.S_IMODE(kubeconfig.stat().st_mode) & 0o077:
         raise ValueError("cluster session kubeconfig has unsafe permissions")
-    try:
-        with urlopen(f"{_SESSION_API_URL}/{session_value}", timeout=3) as response:
-            details = json.load(response)
-    except HTTPError as error:
-        if error.code == 404:
-            raise ValueError("cluster session is no longer active") from error
-        raise ValueError("cluster session validation failed") from error
-    except (URLError, OSError, ValueError) as error:
-        raise ValueError("cluster session manager is unavailable") from error
-    if details.get("id") != session_value or details.get("status") != "connected":
-        raise ValueError("cluster session is no longer active")
-    return ClusterSession(session_value, str(details.get("serverId") or "unknown"), kubeconfig, str(details.get("createdAt") or ""))
+    return session
 
 
 def deployment_runtime_overrides(session_id: object) -> dict[str, str]:

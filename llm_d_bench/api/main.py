@@ -11,9 +11,12 @@
 from datetime import UTC, datetime
 
 from fastapi import FastAPI
+from fastapi.responses import JSONResponse
 
 from llm_d_bench.api.problems import install_problem_handlers
-from llm_d_bench.cluster.router import router as cluster_router
+from llm_d_bench.cluster.errors import ClusterOverviewError
+from llm_d_bench.cluster.router import legacy_router, router as cluster_management_router
+from llm_d_bench.utils.kubernetes import router as cluster_router
 from llm_d_bench.configuration import router as configuration_router
 from llm_d_bench.deploy.router import router as deploy_router
 from llm_d_bench.evaluate import router as evaluate_router
@@ -30,8 +33,21 @@ app = FastAPI(
     openapi_url="/api/simulation/openapi.json",
 )
 install_problem_handlers(app)
+
+
+@app.exception_handler(ClusterOverviewError)
+async def cluster_overview_problem(_request, error: ClusterOverviewError) -> JSONResponse:
+    return JSONResponse(
+        status_code=error.status_code,
+        content=error.problem(),
+        media_type="application/problem+json",
+    )
+
+
 app.include_router(simulation_router)
 app.include_router(cluster_router)
+app.include_router(cluster_management_router)
+app.include_router(legacy_router)
 app.include_router(configuration_router)
 app.include_router(deploy_router)
 app.include_router(evaluate_router)
