@@ -5,18 +5,18 @@
 //
 // Configuration resource page (GPUStack-style). Produce a deployable
 // configuration from an llm-d guide template (primary) or an AIC prediction
-// (optional recommendation), then hand the parameters to Evaluate.
-//
-// Handoff strategy: parameter handoff ("方案 1"). The rendered YAML is a
-// read-only preview; Evaluate deploys from the structured parameters and the
-// deploy provider re-renders the guide template at deploy time.
+// (optional recommendation), then publish an immutable artifact for Evaluate.
 
 import { useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, ChevronRight, Cpu, FileCode, Loader2, Send, WandSparkles } from 'lucide-react';
 import { loadGuideCatalog, planGuideDeployment } from './OptimizationWorkspace/guidePlanningBackend';
 import { checkOptimalBenchSupport, searchOptimalBenchCandidates } from './OptimizationWorkspace/candidateBackend';
+import { loadClusters, selectCluster } from './OptimizationWorkspace/clusterBackend';
+import { loadConfigurationCapabilities, renderConfiguration, saveConfiguration } from './OptimizationWorkspace/configurationBackend';
 
 const PREFILL_KEY = 'prism_evaluate_prefill_workloads';
+const ARTIFACT_KEY = 'prism_evaluate_configuration_artifact';
+const INTENT_KEY = 'prism_evaluate_pending_intent';
 
 const inputClass =
     'mt-1 h-9 w-full border border-slate-700 bg-slate-950 px-2 text-xs text-slate-100 outline-none focus:border-cyan-500';
@@ -37,13 +37,50 @@ function slug(value) {
         .slice(0, 40) || 'workload';
 }
 
-function sendWorkloadsToEvaluate(workloads, onNavigate) {
+function sendWorkloadsToEvaluate(workloads, artifact, onNavigate) {
     sessionStorage.setItem(PREFILL_KEY, JSON.stringify(workloads));
+    sessionStorage.setItem(ARTIFACT_KEY, JSON.stringify(artifact));
+    sessionStorage.removeItem(INTENT_KEY);
     onNavigate('optimization-evaluate');
+}
+
+function persistClusterSession(cluster) {
+    if (!cluster) {
+        sessionStorage.removeItem('prism_cluster_session_id');
+        sessionStorage.removeItem('prism_cluster_server_id');
+        sessionStorage.removeItem('prism_cluster_connection');
+        return;
+    }
+    sessionStorage.setItem('prism_cluster_session_id', cluster.sessionId);
+    sessionStorage.setItem('prism_cluster_server_id', cluster.serverId);
+    sessionStorage.setItem('prism_cluster_connection', JSON.stringify(cluster));
+}
+
+async function resolveClusterSession(clusterId) {
+    const payload = await selectCluster(clusterId);
+    if (!payload?.sessionId || !payload?.cluster?.id) {
+        throw new Error('Cluster API did not return an active session');
+    }
+    const cluster = {
+        sessionId: payload.sessionId,
+        serverId: payload.cluster.id,
+        name: payload.cluster.name || payload.cluster.id,
+        transport: 'managed-kubeconfig',
+    };
+    return cluster;
 }
 
 export default function OptimizationConfiguration({ onNavigate }) {
     const [sourceMode, setSourceMode] = useState('guide');
+    const [clusters, setClusters] = useState([]);
+    const [clustersLoading, setClustersLoading] = useState(true);
+    const [clusterSessionLoading, setClusterSessionLoading] = useState(false);
+    const [clusterError, setClusterError] = useState('');
+    const [clusterReloadToken, setClusterReloadToken] = useState(0);
+    const [selectedClusterId, setSelectedClusterId] = useState(
+        () => sessionStorage.getItem('prism_cluster_server_id') || '',
+    );
+    const [connectedCluster, setConnectedCluster] = useState(null);
 
     // Shared model context.
     const [model, setModel] = useState('Qwen/Qwen3-0.6B');
@@ -55,6 +92,11 @@ export default function OptimizationConfiguration({ onNavigate }) {
     const [selection, setSelection] = useState({ guide: '', accelerator: '', modelServer: '' });
     const [replicas, setReplicas] = useState(1);
     const [tensorParallelSize, setTensorParallelSize] = useState(1);
+    const [prefillReplicas, setPrefillReplicas] = useState(1);
+    const [prefillTensorParallelSize, setPrefillTensorParallelSize] = useState(1);
+    const [imageMode, setImageMode] = useState('use-upstream-image');
+    const [image, setImage] = useState('ghcr.io/llm-d/llm-d-xpu:v0.8.0');
+    const [buildSourceUrl, setBuildSourceUrl] = useState('');
     const [planning, setPlanning] = useState(false);
     const [planResult, setPlanResult] = useState(null);
     const [planError, setPlanError] = useState('');
@@ -66,15 +108,97 @@ export default function OptimizationConfiguration({ onNavigate }) {
     const [aicLoading, setAicLoading] = useState(false);
     const [aicError, setAicError] = useState('');
     const [aicCandidates, setAicCandidates] = useState(null);
+    const [pdRecommendation, setPdRecommendation] = useState(false);
+    const [publishing, setPublishing] = useState(false);
+    const [publishError, setPublishError] = useState('');
+    const [pendingIntent] = useState(() => {
+        try {
+            return JSON.parse(sessionStorage.getItem(INTENT_KEY) || 'null');
+        } catch {
+            return null;
+        }
+    });
+
+    useEffect(() => {
+        let active = true;
+        setClustersLoading(true);
+        loadClusters()
+            .then((payload) => {
+                if (!active) return;
+                const items = Array.isArray(payload?.items) ? payload.items : [];
+                setClusters(items);
+                setSelectedClusterId((current) => {
+                    if (items.some((cluster) => cluster.id === current && cluster.ready)) return current;
+                    return items.find((cluster) => cluster.ready)?.id || '';
+                });
+                setClusterError('');
+            })
+            .catch((error) => {
+                if (!active) return;
+                setClusters([]);
+                setSelectedClusterId('');
+                setConnectedCluster(null);
+                persistClusterSession(null);
+                setClusterError(error.message || 'Could not load created clusters');
+            })
+            .finally(() => active && setClustersLoading(false));
+        return () => { active = false; };
+    }, [clusterReloadToken]);
+
+    useEffect(() => {
+        if (!selectedClusterId) {
+            setConnectedCluster(null);
+            persistClusterSession(null);
+            return undefined;
+        }
+        let active = true;
+        setConnectedCluster(null);
+        setClusterSessionLoading(true);
+        setClusterError('');
+        resolveClusterSession(selectedClusterId)
+            .then((cluster) => {
+                if (!active) return;
+                persistClusterSession(cluster);
+                setConnectedCluster(cluster);
+            })
+            .catch((error) => {
+                if (!active) return;
+                persistClusterSession(null);
+                setClusterError(error.message || 'Could not activate the selected cluster');
+            })
+            .finally(() => active && setClusterSessionLoading(false));
+        return () => { active = false; };
+    }, [selectedClusterId]);
+
+    useEffect(() => {
+        const requested = pendingIntent?.workloads?.[0];
+        if (!requested) return;
+        setModel(requested.model || 'Qwen/Qwen3-0.6B');
+        setReplicas(requested.decode_replicas || requested.replicas || 1);
+        setTensorParallelSize(requested.decode_tensor_parallel_size || requested.tensor_parallel_size || 1);
+        setImageMode(pendingIntent?.runtime?.image_mode || 'use-upstream-image');
+        setImage((current) => pendingIntent?.runtime?.image || pendingIntent?.runtime?.build_image_name || current);
+        setBuildSourceUrl(pendingIntent?.runtime?.build_source_url || '');
+    }, [pendingIntent]);
 
     useEffect(() => {
         let active = true;
         setCatalogLoading(true);
-        loadGuideCatalog()
-            .then((payload) => {
+        Promise.all([loadGuideCatalog(), loadConfigurationCapabilities()])
+            .then(([payload, capabilityPayload]) => {
                 if (!active) return;
-                setCatalog(payload);
-                const guide = payload.guides?.[0];
+                const supported = new Map((capabilityPayload.providers || []).map((item) => [item.id, item]));
+                const annotated = {
+                    ...payload,
+                    guides: (payload.guides || []).map((guide) => ({
+                        ...guide,
+                        deploymentCapability: supported.get(guide.id) || null,
+                    })),
+                };
+                setCatalog(annotated);
+                const requestedGuide = pendingIntent?.workloads?.[0]?.guide;
+                const guide = annotated.guides.find((item) => item.id === requestedGuide && item.deploymentCapability)
+                    || annotated.guides.find((item) => item.deploymentCapability);
                 const accelerator = guide?.accelerators?.[0];
                 const modelServer = accelerator?.modelServers?.[0];
                 setSelection({
@@ -86,7 +210,7 @@ export default function OptimizationConfiguration({ onNavigate }) {
             .catch((error) => active && setCatalogError(error.message || 'Could not load guide catalog'))
             .finally(() => active && setCatalogLoading(false));
         return () => { active = false; };
-    }, []);
+    }, [pendingIntent]);
 
     const guides = catalog?.guides || [];
     const selectedGuide = guides.find((item) => item.id === selection.guide);
@@ -109,29 +233,105 @@ export default function OptimizationConfiguration({ onNavigate }) {
     };
 
     const canGenerate = useMemo(
-        () => Boolean(selection.guide && selection.accelerator && selection.modelServer && model.trim())
+        () => Boolean(connectedCluster?.sessionId && selection.guide && selection.accelerator && selection.modelServer && model.trim())
             && Number.isInteger(Number(replicas)) && Number(replicas) >= 1
-            && Number.isInteger(Number(tensorParallelSize)) && Number(tensorParallelSize) >= 1,
-        [selection, model, replicas, tensorParallelSize],
+            && Number.isInteger(Number(tensorParallelSize)) && Number(tensorParallelSize) >= 1
+            && (selection.guide !== 'pd-disaggregation' || (
+                Number.isInteger(Number(prefillReplicas)) && Number(prefillReplicas) >= 1
+                && Number.isInteger(Number(prefillTensorParallelSize)) && Number(prefillTensorParallelSize) >= 1
+            )),
+        [connectedCluster, selection, model, replicas, tensorParallelSize, prefillReplicas, prefillTensorParallelSize],
     );
+
+    const requireSelectedCluster = async () => {
+        if (!selectedClusterId) throw new Error('Select an available cluster before generating a configuration');
+        try {
+            const current = await resolveClusterSession(selectedClusterId);
+            persistClusterSession(current);
+            setConnectedCluster(current);
+            return current;
+        } catch (error) {
+            setConnectedCluster(null);
+            throw error;
+        }
+    };
 
     const generate = async () => {
         setPlanning(true);
         setPlanError('');
         setPlanResult(null);
         try {
+            const current = await requireSelectedCluster();
             const result = await planGuideDeployment({
                 ...selection,
                 model: model.trim(),
                 replicas: Number(replicas),
                 tensorParallelSize: Number(tensorParallelSize),
-                environment: { mode: 'current', kubernetesMode: 'disabled' },
+                prefillReplicas: Number(prefillReplicas),
+                prefillTensorParallelSize: Number(prefillTensorParallelSize),
+                decodeReplicas: Number(replicas),
+                decodeTensorParallelSize: Number(tensorParallelSize),
+                clusterSessionId: current.sessionId,
+                environment: { mode: 'current', kubernetesMode: 'required' },
             });
             setPlanResult(result);
         } catch (error) {
             setPlanError(error.message || 'Guide planning failed');
         } finally {
             setPlanning(false);
+        }
+    };
+
+    const publishWorkload = async (workload, sourceName) => {
+        setPublishing(true);
+        setPublishError('');
+        try {
+            if (!planResult?.plannedDeployment?.content || planResult.source?.guide !== workload.guide) {
+                throw new Error('Generate and validate the official Guide YAML before publishing');
+            }
+            const isPd = workload.guide === 'pd-disaggregation';
+            const targetCluster = await requireSelectedCluster();
+            const candidateConfig = {
+                schema_version: '1.0',
+                type: isPd ? 'pd' : 'baseline',
+                candidate_source: { name: sourceName },
+                target: { model: workload.model, cluster_id: targetCluster.serverId, cluster_name: targetCluster.name },
+                serving: { replicas: workload.replicas, tensor_parallel_size: workload.tensor_parallel_size },
+                prefill: isPd ? { replicas: workload.prefill_replicas, tensor_parallel_size: workload.prefill_tensor_parallel_size } : null,
+                decode: { replicas: workload.decode_replicas || workload.replicas, tensor_parallel_size: workload.decode_tensor_parallel_size || workload.tensor_parallel_size },
+                runtime: {
+                    image,
+                    imageMode,
+                    buildSourceUrl,
+                    mountPath: workload.mount_path || '',
+                },
+            };
+            const rendered = await renderConfiguration(candidateConfig, {
+                guide_ref: workload.guide,
+                template_ref: planResult?.source?.files?.[0],
+                guide_source: planResult?.source,
+                rendered_manifest: planResult?.plannedDeployment?.content,
+                cluster_ref: {
+                    id: targetCluster.serverId,
+                    name: targetCluster.name,
+                    session_id: targetCluster.sessionId,
+                    connection: targetCluster.transport,
+                },
+            });
+            const saved = await saveConfiguration(
+                rendered.deployable_configuration,
+                `${slug(workload.guide)}-${Date.now().toString(36)}.yaml`,
+            );
+            sendWorkloadsToEvaluate([{
+                id: workload.id,
+                configuration_artifact_id: saved.artifact.artifact_id,
+                include_baseline: workload.include_baseline,
+                benchmark: workload.benchmark,
+            }], saved.artifact, onNavigate);
+        } catch (error) {
+            setPublishError(error.message || 'Could not publish configuration');
+        } finally {
+            setPublishing(false);
         }
     };
 
@@ -147,15 +347,15 @@ export default function OptimizationConfiguration({ onNavigate }) {
             mount_path: '',
             replicas: reps,
             tensor_parallel_size: tp,
-            prefill_replicas: isPd ? reps : null,
-            prefill_tensor_parallel_size: isPd ? tp : null,
+            prefill_replicas: isPd ? Number(prefillReplicas) : null,
+            prefill_tensor_parallel_size: isPd ? Number(prefillTensorParallelSize) : null,
             decode_replicas: isPd ? reps : null,
             decode_tensor_parallel_size: isPd ? tp : null,
             include_baseline: true,
             custom_parameters: [],
             benchmark: defaultBenchmark(),
         };
-        sendWorkloadsToEvaluate([workload], onNavigate);
+        publishWorkload(workload, 'manual');
     };
 
     const runAic = async () => {
@@ -172,7 +372,9 @@ export default function OptimizationConfiguration({ onNavigate }) {
         try {
             await checkOptimalBenchSupport(workload, searchConfig);
             const candidates = await searchOptimalBenchCandidates(workload, ['aic'], searchConfig, null);
-            setAicCandidates(candidates);
+            setAicCandidates(pdRecommendation || selection.guide === 'pd-disaggregation'
+                ? candidates.filter((candidate) => candidate.topologyMode === 'disagg')
+                : candidates);
         } catch (error) {
             setAicError(error.message || 'AIC prediction failed');
         } finally {
@@ -180,27 +382,26 @@ export default function OptimizationConfiguration({ onNavigate }) {
         }
     };
 
-    const sendCandidateToEvaluate = (candidate) => {
-        const decodeReplicas = candidate.decodeReplicas || candidate.replicas || 1;
-        const decodeTp = candidate.decodeTp || candidate.tensorParallelSize || 1;
-        const isPd = Boolean(candidate.prefillTp || candidate.prefillReplicas);
-        const workload = {
-            id: `${slug(candidate.name || candidate.id)}-${Date.now().toString(36)}`,
-            guide: isPd ? 'pd-disaggregation' : 'optimized-baseline',
-            guide_variant: isPd ? (['vllm', 'vllm-rdma'].includes(candidate.topologyMode) ? candidate.topologyMode : 'vllm') : '',
-            model: model.trim(),
-            mount_path: '',
-            replicas: decodeReplicas,
-            tensor_parallel_size: decodeTp,
-            prefill_replicas: isPd ? (candidate.prefillReplicas || 1) : null,
-            prefill_tensor_parallel_size: isPd ? (candidate.prefillTp || 1) : null,
-            decode_replicas: isPd ? decodeReplicas : null,
-            decode_tensor_parallel_size: isPd ? decodeTp : null,
-            include_baseline: false,
-            custom_parameters: [],
-            benchmark: defaultBenchmark(),
-        };
-        sendWorkloadsToEvaluate([workload], onNavigate);
+    const applyAicCandidate = (candidate) => {
+        const isPd = candidate.topologyMode === 'disagg' || Boolean(candidate.prefillTp || candidate.prefillReplicas);
+        const guideId = isPd ? 'pd-disaggregation' : 'optimized-baseline';
+        const guide = guides.find((item) => item.id === guideId && item.deploymentCapability);
+        const preferredAccelerator = /bmg|max_|xpu|b60|pvc/i.test(aicSystem) ? 'xpu' : 'gpu';
+        const accelerator = guide?.accelerators?.find((item) => item.id === preferredAccelerator) || guide?.accelerators?.[0];
+        const modelServer = accelerator?.modelServers?.find((item) => item.id === aicBackend) || accelerator?.modelServers?.[0];
+        if (!guide || !accelerator || !modelServer) {
+            setAicError(`No deployable official ${guideId} Guide matches ${preferredAccelerator}/${aicBackend}`);
+            return;
+        }
+        setSelection({ guide: guide.id, accelerator: accelerator.id, modelServer: modelServer.id });
+        setPrefillReplicas(isPd ? candidate.prefillReplicas || 1 : 1);
+        setPrefillTensorParallelSize(isPd ? candidate.prefillTp || 1 : 1);
+        setReplicas(candidate.decodeReplicas || 1);
+        setTensorParallelSize(candidate.decodeTp || 1);
+        setAicCandidates(null);
+        setSourceMode('guide');
+        setPlanResult(null);
+        setPlanError('AIC topology applied. Generate to render and validate the official Guide YAML for the selected cluster.');
     };
 
     const summary = planResult?.summary || {};
@@ -218,6 +419,76 @@ export default function OptimizationConfiguration({ onNavigate }) {
                     </p>
                 </div>
             </header>
+
+            {pendingIntent && (
+                <div className="flex items-center justify-between gap-3 border border-cyan-500/30 bg-cyan-500/10 p-3 text-sm text-cyan-100">
+                    <span>Complete a deployment configuration to resume “{pendingIntent.name || 'Evaluation'}”.</span>
+                    <button type="button" onClick={() => { sessionStorage.removeItem(INTENT_KEY); onNavigate('optimization-evaluate'); }} className="text-xs underline">
+                        Cancel and return
+                    </button>
+                </div>
+            )}
+
+            {publishError && (
+                <div className="flex items-center gap-2 border border-red-500/30 bg-red-500/10 p-3 text-sm text-red-200">
+                    <AlertTriangle className="h-4 w-4" /> {publishError}
+                </div>
+            )}
+
+            <section className="border border-slate-800 bg-slate-950/40 p-4">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div>
+                        <h2 className="text-sm font-semibold">Target cluster</h2>
+                        <p className="mt-1 text-[11px] text-slate-500">Created clusters are loaded from the Cluster API. Selecting one activates its deployment session.</p>
+                    </div>
+                    <div className="flex gap-2">
+                        <button type="button" onClick={() => setClusterReloadToken((value) => value + 1)} disabled={clustersLoading} className="border border-slate-700 px-3 py-1.5 text-xs text-slate-300 disabled:opacity-50">Refresh</button>
+                        <button type="button" onClick={() => onNavigate('optimization-cluster')} className="border border-slate-700 px-3 py-1.5 text-xs text-slate-300">Manage clusters</button>
+                    </div>
+                </div>
+                {clustersLoading ? (
+                    <div className="mt-3 flex items-center gap-2 border border-slate-800 p-3 text-xs text-slate-400">
+                        <Loader2 className="h-4 w-4 animate-spin" /> Loading created clusters…
+                    </div>
+                ) : (
+                    <label className="mt-3 block">
+                        <span className={labelClass}>Created cluster</span>
+                        <select
+                            className={inputClass}
+                            value={selectedClusterId}
+                            onChange={(event) => {
+                                setSelectedClusterId(event.target.value);
+                                setPlanResult(null);
+                                setPlanError('');
+                            }}
+                        >
+                            <option value="">Select a ready cluster</option>
+                            {clusters.map((cluster) => (
+                                <option key={cluster.id} value={cluster.id} disabled={!cluster.ready}>
+                                    {cluster.name} ({cluster.id}){cluster.ready ? '' : ' — unavailable'}
+                                </option>
+                            ))}
+                        </select>
+                    </label>
+                )}
+                {clusterError && (
+                    <div className="mt-3 border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-200">{clusterError}</div>
+                )}
+                {!clustersLoading && !clusterError && clusters.length === 0 && (
+                    <div className="mt-3 border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-100">No created clusters are available. Create one in Cluster overview first.</div>
+                )}
+                {clusterSessionLoading && (
+                    <div className="mt-3 flex items-center gap-2 border border-cyan-500/20 bg-cyan-500/5 p-3 text-xs text-cyan-200">
+                        <Loader2 className="h-4 w-4 animate-spin" /> Activating cluster session…
+                    </div>
+                )}
+                {connectedCluster && !clusterSessionLoading && (
+                    <div className="mt-3 border border-emerald-500/30 bg-emerald-500/10 p-3">
+                        <p className="text-xs font-semibold text-emerald-200">{connectedCluster.name} ready</p>
+                        <p className="mt-1 font-mono text-[10px] text-emerald-300/80">{connectedCluster.serverId} · session {connectedCluster.sessionId}</p>
+                    </div>
+                )}
+            </section>
 
             <div className="flex flex-wrap gap-2">
                 {[
@@ -241,6 +512,21 @@ export default function OptimizationConfiguration({ onNavigate }) {
                     <input className={inputClass} value={model} placeholder="Organization/model-name"
                         onChange={(event) => setModel(event.target.value)} />
                 </div>
+                <div>
+                    <span className={labelClass}>Image mode</span>
+                    <select className={inputClass} value={imageMode} onChange={(event) => setImageMode(event.target.value)}>
+                        <option value="use-upstream-image">Use image</option>
+                        <option value="build-from-source">Build source</option>
+                    </select>
+                </div>
+                <div>
+                    <span className={labelClass}>{imageMode === 'build-from-source' ? 'Build image name' : 'Runtime image'}</span>
+                    <input className={inputClass} value={image} onChange={(event) => setImage(event.target.value)} />
+                </div>
+                {imageMode === 'build-from-source' && <div className="sm:col-span-2">
+                    <span className={labelClass}>Build source URL</span>
+                    <input className={inputClass} value={buildSourceUrl} onChange={(event) => setBuildSourceUrl(event.target.value)} />
+                </div>}
             </div>
 
             {sourceMode === 'guide' && (
@@ -261,8 +547,9 @@ export default function OptimizationConfiguration({ onNavigate }) {
                                 <div>
                                     <span className={labelClass}>Guide</span>
                                     <select className={inputClass} value={selection.guide} onChange={(event) => selectGuide(event.target.value)}>
-                                        {guides.map((guide) => <option key={guide.id} value={guide.id}>{guide.label || guide.id}</option>)}
+                                        {guides.map((guide) => <option key={guide.id} value={guide.id} disabled={!guide.deploymentCapability}>{guide.label || guide.id}{guide.deploymentCapability ? '' : ' (not deployable)'}</option>)}
                                     </select>
+                                    {selectedGuide && !selectedGuide.deploymentCapability && <p className="mt-1 text-[10px] text-amber-300">No end-to-end Deploy provider is registered.</p>}
                                 </div>
                                 <div>
                                     <span className={labelClass}>Accelerator</span>
@@ -279,12 +566,20 @@ export default function OptimizationConfiguration({ onNavigate }) {
                             </div>
                         )}
                         <div className="mt-3 grid gap-3 md:grid-cols-2">
+                            {selection.guide === 'pd-disaggregation' && <><div>
+                                <span className={labelClass}>Prefill replicas</span>
+                                <input type="number" min="1" className={inputClass} value={prefillReplicas} onChange={(event) => setPrefillReplicas(event.target.value)} />
+                            </div>
                             <div>
-                                <span className={labelClass}>Replicas</span>
+                                <span className={labelClass}>Prefill tensor parallel size</span>
+                                <input type="number" min="1" className={inputClass} value={prefillTensorParallelSize} onChange={(event) => setPrefillTensorParallelSize(event.target.value)} />
+                            </div></>}
+                            <div>
+                                <span className={labelClass}>{selection.guide === 'pd-disaggregation' ? 'Decode replicas' : 'Replicas'}</span>
                                 <input type="number" min="1" className={inputClass} value={replicas} onChange={(event) => setReplicas(event.target.value)} />
                             </div>
                             <div>
-                                <span className={labelClass}>Tensor parallel size</span>
+                                <span className={labelClass}>{selection.guide === 'pd-disaggregation' ? 'Decode tensor parallel size' : 'Tensor parallel size'}</span>
                                 <input type="number" min="1" className={inputClass} value={tensorParallelSize} onChange={(event) => setTensorParallelSize(event.target.value)} />
                             </div>
                         </div>
@@ -301,6 +596,7 @@ export default function OptimizationConfiguration({ onNavigate }) {
                                 Generate
                             </button>
                         </div>
+                        {selection.guide === 'pd-disaggregation' && <div className="mt-4 flex items-center justify-between border border-violet-500/30 bg-violet-500/5 p-3"><div><p className="text-xs text-violet-200">AIC P/D recommendation</p><p className="mt-1 text-[10px] text-slate-500">Ask AIC for disaggregated prefill/decode topology, then render it on the official pd-disaggregation YAML.</p></div><button type="button" onClick={() => { setPdRecommendation(true); setSourceMode('aic'); setAicCandidates(null); }} className="border border-violet-500 px-3 py-2 text-xs text-violet-200">Use AIC for PD</button></div>}
                     </section>
 
                     {planError && (
@@ -327,15 +623,15 @@ export default function OptimizationConfiguration({ onNavigate }) {
                             {(validation.warnings || []).map((warning) => <p key={warning} className="mb-1 text-xs text-amber-300">Warning: {warning}</p>)}
                             <div className="mt-3">
                                 <div className="mb-1 flex items-center gap-2 text-[11px] text-slate-400">
-                                    <FileCode className="h-3.5 w-3.5" /> Rendered YAML (preview — Evaluate deploys from the parameters above)
+                                    <FileCode className="h-3.5 w-3.5" /> Deployment configuration preview (published artifact is the deployment source)
                                 </div>
                                 <textarea readOnly value={planResult.plannedDeployment?.content || ''} rows={18} spellCheck={false}
                                     className="w-full resize-y border border-slate-800 bg-slate-950 p-3 font-mono text-[10px] leading-relaxed text-slate-300 outline-none" />
                             </div>
                             <div className="mt-4 flex justify-end">
-                                <button type="button" disabled={validation.status === 'invalid'} onClick={sendGuideToEvaluate}
+                                <button type="button" disabled={validation.status === 'invalid' || publishing} onClick={sendGuideToEvaluate}
                                     className="inline-flex h-9 items-center gap-2 border border-emerald-500 bg-emerald-500/10 px-3 text-xs text-emerald-200 disabled:opacity-40">
-                                    <Send className="h-4 w-4" /> Send to Evaluate
+                                    {publishing ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />} Publish and return to Evaluate
                                 </button>
                             </div>
                         </section>
@@ -396,9 +692,9 @@ export default function OptimizationConfiguration({ onNavigate }) {
                                             <span className="font-mono text-slate-500">D {candidate.decodeTp || candidate.tensorParallelSize || 1}×{candidate.decodeReplicas || candidate.replicas || 1}</span>
                                             {candidate.predicted && <span className="text-slate-400">TTFT {candidate.predicted.ttftMs}ms · {candidate.predicted.throughputTps} tok/s</span>}
                                             {!deployable && <span className="text-red-300">{candidate.deploymentNote || 'not deployable'}</span>}
-                                            <button type="button" disabled={!deployable} onClick={() => sendCandidateToEvaluate(candidate)}
-                                                className="ml-auto inline-flex h-8 items-center gap-2 border border-emerald-500 bg-emerald-500/10 px-2 text-emerald-200 disabled:opacity-40">
-                                                <Send className="h-3.5 w-3.5" /> Send to Evaluate
+                                            <button type="button" disabled={!deployable} onClick={() => applyAicCandidate(candidate)}
+                                                className="ml-auto inline-flex h-8 items-center gap-2 border border-cyan-500 bg-cyan-500/10 px-2 text-cyan-200 disabled:opacity-40">
+                                                <WandSparkles className="h-3.5 w-3.5" /> Apply to official {candidate.topologyMode === 'disagg' ? 'PD' : 'optimized-baseline'} Guide
                                             </button>
                                         </div>
                                     );
@@ -410,7 +706,7 @@ export default function OptimizationConfiguration({ onNavigate }) {
             )}
 
             <div className="flex items-center justify-between border border-slate-800 bg-slate-900/40 px-4 py-3 text-xs text-slate-500">
-                <span>Configuration hands parameters to Evaluate; deployment and status live in Evaluate.</span>
+                <span>Configuration publishes an immutable artifact; deployment and benchmark status live in Evaluate.</span>
                 <button onClick={() => onNavigate('optimization-evaluate')} className="inline-flex items-center gap-1 text-slate-400 hover:text-slate-200">
                     Open Evaluate <ChevronRight className="h-3 w-3" />
                 </button>

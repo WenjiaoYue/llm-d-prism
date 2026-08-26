@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import signal
+import shutil
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -14,12 +16,12 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from llm_d_bench.cluster import deployment_runtime_overrides
+from llm_d_bench.configuration.models import SaveRequest
+from llm_d_bench.configuration.service import get_configuration_artifact, save_configuration
 from llm_d_bench.deploy.application import deployment_run_manager
 from llm_d_bench.deploy.configuration_adapter import configuration_checksum
-from llm_d_bench.deploy.contracts import DeployableConfiguration, DeploymentRunCreateRequest, DeploymentStatus
-from llm_d_bench.evaluate.models import EvaluationCreateRequest, SourceSpec
-from llm_d_bench.evaluate.source import discover_guides, resolve_source
-from llm_d_bench.utils.shell import spawn, which
+from llm_d_bench.deploy.contracts import DeployableConfiguration, DeploymentRunCreateRequest, DeploymentStatus, RuntimeBinding
+from llm_d_bench.evaluate.models import EvaluationCreateRequest
 
 router = APIRouter(prefix="/api/v1/evaluate", tags=["evaluate"])
 _store = deployment_run_manager.store
@@ -41,6 +43,9 @@ class EvaluateRunRequest(BaseModel):
     workload: str = Field(default="sanity_random.yaml", pattern=r"^[A-Za-z0-9._-]+$")
     parallelism: int = Field(default=1, ge=1, le=32)
     wait_timeout_seconds: int = Field(default=7200, ge=1, le=14400)
+    http_proxy: str = Field(default="", max_length=1000)
+    https_proxy: str = Field(default="", max_length=1000)
+    no_proxy: str = Field(default="", max_length=2000)
 
 
 class EvaluateWorkflowRequest(BaseModel):
@@ -54,65 +59,103 @@ class EvaluateWorkflowRequest(BaseModel):
     parallelism: int = Field(default=1, ge=1, le=32)
 
 
-def _baseline_key(workload, runtime) -> str:
+def _baseline_key(configuration: DeployableConfiguration, benchmark: dict) -> str:
+    content = configuration.content
     payload = {
-        "model": workload.model,
-        "replicas": workload.replicas,
-        "tensor_parallel_size": workload.tensor_parallel_size,
-        "image": runtime.build_image_name if runtime.image_mode == "build-from-source" else runtime.image,
-        "mount_path": workload.mount_path,
-        "benchmark": workload.benchmark.model_dump(mode="json"),
+        "model": content.get("model"),
+        "decode": content.get("decode") or content.get("serving"),
+        "runtime": content.get("runtime"),
+        "custom_parameters": content.get("customParameters"),
+        "benchmark": benchmark,
     }
     return configuration_checksum(payload)
 
 
-def _evaluation_cases(request: EvaluationCreateRequest) -> list[dict]:
+def _evaluation_cases(request: EvaluationCreateRequest, artifacts: dict) -> list[dict]:
     cases: list[dict] = []
     baseline_ids: dict[str, str] = {}
-    for ordinal, workload in enumerate(request.workloads):
+    for ordinal, plan in enumerate(request.benchmark_plans):
+        artifact = artifacts[plan.configuration_artifact_id]
+        benchmark = plan.benchmark.model_dump(mode="json")
         baseline_id = None
-        if workload.include_baseline:
-            key = _baseline_key(workload, request.runtime)
+        if plan.include_baseline:
+            key = _baseline_key(artifact.deployable_configuration, benchmark)
             baseline_id = baseline_ids.get(key)
             if baseline_id is None:
                 baseline_id = f"baseline-{len(baseline_ids) + 1}"
                 baseline_ids[key] = baseline_id
                 cases.append({
-                    "id": baseline_id, "kind": "baseline", "status": "queued", "workload_ids": [workload.id],
-                    "spec": workload.model_dump(mode="json"), "deployment_run_id": None, "evaluation_run_id": None,
+                    "id": baseline_id, "kind": "baseline", "status": "queued", "workload_ids": [plan.id],
+                    "benchmark": benchmark, "deployment_run_id": None, "evaluation_run_id": None,
+                    "configuration_artifact_id": None,
                 })
             else:
-                next(item for item in cases if item["id"] == baseline_id)["workload_ids"].append(workload.id)
+                next(item for item in cases if item["id"] == baseline_id)["workload_ids"].append(plan.id)
         cases.append({
-            "id": f"guide-{ordinal + 1}", "kind": "guide", "status": "queued", "workload_ids": [workload.id],
-            "baseline_case_id": baseline_id, "spec": workload.model_dump(mode="json"),
+            "id": f"guide-{ordinal + 1}", "kind": "guide", "status": "queued", "workload_ids": [plan.id],
+            "baseline_case_id": baseline_id, "benchmark": benchmark,
             "deployment_run_id": None, "evaluation_run_id": None,
+            "configuration_artifact_id": plan.configuration_artifact_id,
         })
     return cases
 
 
 def _case_configuration(workflow: dict, case: dict) -> DeployableConfiguration:
+    artifact_id = case.get("configuration_artifact_id")
+    legacy_artifact_id = workflow.get("configuration_artifact_id") if not artifact_id else None
+    artifact_id = artifact_id or legacy_artifact_id
+    if artifact_id:
+        artifact = get_configuration_artifact(artifact_id)
+        if artifact is None:
+            raise ValueError("the selected configuration artifact is no longer available")
+        configuration = artifact.deployable_configuration
+        content = configuration.content
+        runtime_source = "configuration"
+        if legacy_artifact_id and not content.get("runtime"):
+            spec = case.get("spec", {})
+            runtime = workflow.get("runtime", {})
+            image = runtime.get("build_image_name") if runtime.get("image_mode") == "build-from-source" else runtime.get("image")
+            content = {
+                **content,
+                "runtime": {
+                    "image": image,
+                    "imageMode": runtime.get("image_mode"),
+                    "buildSourceUrl": runtime.get("build_source_url", ""),
+                    "mountPath": spec.get("mount_path", ""),
+                },
+            }
+            runtime_source = "legacy-evaluation-overlay"
+        return configuration.model_copy(update={
+            "content": content,
+            "checksum": configuration_checksum(content),
+            "provenance": {
+                **configuration.provenance,
+                "configuration_artifact_id": artifact.artifact_id,
+                "evaluation_id": workflow["id"],
+                "evaluation_case_id": case["id"],
+                "runtime_source": runtime_source,
+            },
+        })
+    # Compatibility path for workflow records created before artifact-first evaluations.
     spec = case["spec"]
     runtime = workflow["runtime"]
     image = runtime["build_image_name"] if runtime["image_mode"] == "build-from-source" else runtime["image"]
+    legacy_deployment_runtime = {
+        "image": image,
+        "imageMode": runtime["image_mode"],
+        "buildSourceUrl": runtime["build_source_url"],
+        "mountPath": spec["mount_path"],
+    }
     provider = "baseline-vllm" if case["kind"] == "baseline" else spec["guide"]
     decode = {
-        "replicaCount": spec["decode_replicas"] or spec["replicas"],
-        "tensorParallelSize": spec["decode_tensor_parallel_size"] or spec["tensor_parallel_size"],
+        "replicaCount": spec.get("decode_replicas") or spec.get("replicas"),
+        "tensorParallelSize": spec.get("decode_tensor_parallel_size") or spec.get("tensor_parallel_size"),
     }
     content = {
         "model": {"name": spec["model"]},
         "decode": decode,
-        "runtime": {
-            "image": image,
-            "imageMode": runtime["image_mode"],
-            "buildSourceUrl": runtime["build_source_url"],
-            "mountPath": spec["mount_path"],
-            "environment": {
-                "HTTP_PROXY": runtime["http_proxy"], "HTTPS_PROXY": runtime["https_proxy"], "NO_PROXY": runtime["no_proxy"],
-            },
-        },
-        "customParameters": spec["custom_parameters"],
+        "runtime": legacy_deployment_runtime,
+        "customParameters": spec.get("custom_parameters", []),
         "guideVariant": spec.get("guide_variant") or None,
     }
     if spec["guide"] == "pd-disaggregation":
@@ -127,13 +170,70 @@ def _case_configuration(workflow: dict, case: dict) -> DeployableConfiguration:
     )
 
 
+def _runtime_binding(workflow: dict) -> RuntimeBinding:
+    runtime = workflow["runtime"]
+    return RuntimeBinding(
+        cluster_session_id=workflow["cluster_session_id"],
+        environment={
+            key: value
+            for key, value in {
+                "HTTP_PROXY": runtime.get("http_proxy", ""),
+                "HTTPS_PROXY": runtime.get("https_proxy", ""),
+                "NO_PROXY": runtime.get("no_proxy", ""),
+            }.items()
+            if value
+        },
+    )
+
+
 def _benchmark_specification(case: dict) -> str:
     configured = os.environ.get("LLM_D_BENCH_SPECIFICATION_FILE")
     if configured:
         return configured
     if case["kind"] == "baseline":
         return "guides/optimized-baseline"
+    artifact = get_configuration_artifact(case.get("configuration_artifact_id", ""))
+    if artifact is not None:
+        return f"guides/{artifact.deployable_configuration.provider_ref}"
     return f"guides/{case['spec']['guide']}"
+
+
+def _configuration_facts(case: dict) -> dict:
+    artifact = get_configuration_artifact(case.get("configuration_artifact_id", ""))
+    if artifact is None:
+        return case.get("spec", {})
+    configuration = artifact.deployable_configuration
+    content = configuration.content
+    decode = content.get("decode") or content.get("serving") or {}
+    prefill = content.get("prefill") or {}
+    return {
+        "configuration_artifact_id": artifact.artifact_id,
+        "model": (content.get("model") or {}).get("name"),
+        "guide": configuration.provider_ref,
+        "replicas": decode.get("replicaCount"),
+        "tensor_parallel_size": decode.get("tensorParallelSize"),
+        "decode_replicas": decode.get("replicaCount"),
+        "decode_tensor_parallel_size": decode.get("tensorParallelSize"),
+        "prefill_replicas": prefill.get("replicaCount"),
+        "prefill_tensor_parallel_size": prefill.get("tensorParallelSize"),
+        "benchmark": case.get("benchmark") or case.get("spec", {}).get("benchmark", {}),
+    }
+
+
+def _deployment_source(case: dict) -> dict:
+    artifact = get_configuration_artifact(case.get("configuration_artifact_id", ""))
+    if artifact is None:
+        return {}
+    guide_source = artifact.deployable_configuration.provenance.get("guide_source")
+    if not isinstance(guide_source, dict):
+        return {}
+    repository = str(guide_source.get("repository") or "").strip()
+    if repository and "://" not in repository and repository.count("/") == 1:
+        repository = f"https://github.com/{repository}"
+    return {
+        "repository": repository,
+        "branch": guide_source.get("ref") or guide_source.get("branch") or "main",
+    }
 
 
 def _ready_deployment_case(workflow_id: str, evaluation_case: dict):
@@ -236,14 +336,17 @@ def _comparison_report(workflow: dict) -> dict:
         baseline_metrics = baseline.get("metrics") if baseline else {}
         comparisons.append({
             "workload_id": case["workload_ids"][0],
-            "guide": case["spec"]["guide"],
+            "guide": _configuration_facts(case).get("guide"),
             "guide_case_id": case["id"],
             "baseline_case_id": case.get("baseline_case_id"),
             "guide_metrics": guide_metrics,
             "baseline_metrics": baseline_metrics or {},
             "delta_percent": {
                 metric: round((guide_metrics[metric] - baseline_metrics[metric]) / baseline_metrics[metric] * 100, 2)
-                for metric in ("throughput_tps", "throughput_rps", "ttft_ms", "tpot_ms")
+                for metric in (
+                    "throughput_tps", "input_throughput_tps", "throughput_rps",
+                    "ttft_ms", "itl_ms", "tpot_ms", "request_latency_ms", "error_rate",
+                )
                 if isinstance(guide_metrics.get(metric), (int, float)) and isinstance((baseline_metrics or {}).get(metric), (int, float)) and baseline_metrics[metric]
             },
         })
@@ -292,9 +395,12 @@ async def _execute_evaluation(workflow_id: str) -> None:
                     configuration = _case_configuration(workflow, case)
                     deployment = await deployment_run_manager.start_run(DeploymentRunCreateRequest(
                         configurations=[configuration],
+                        runtime_binding=_runtime_binding(workflow),
                         provenance={
                             "cluster_session_id": workflow["cluster_session_id"],
-                            "deployment_source": {"resolved_repository": workflow["source"]["resolved_root"]},
+                            "deployment_source": _deployment_source(case) or {
+                                "resolved_repository": workflow.get("source", {}).get("resolved_root")
+                            },
                             "evaluate_workflow": True,
                         },
                     ))
@@ -304,17 +410,24 @@ async def _execute_evaluation(workflow_id: str) -> None:
                     _deployment, ready_case = await _wait_for_deployment(deployment.id)
                     case.update(status="benchmarking", deployment_case_id=ready_case.id, execution_id=ready_case.execution_id)
                 _save(workflow)
-                benchmark_spec = case["spec"]["benchmark"]
+                benchmark_spec = case.get("benchmark") or case["spec"]["benchmark"]
                 benchmark = await create_run(EvaluateRunRequest(
                     deployment_execution_id=ready_case.execution_id,
                     specification_file=_benchmark_specification(case),
                     harness=benchmark_spec["harness"], workload=benchmark_spec["workload"],
                     parallelism=benchmark_spec["parallelism"], wait_timeout_seconds=benchmark_spec["wait_timeout_seconds"],
+                    http_proxy=workflow["runtime"].get("http_proxy", ""),
+                    https_proxy=workflow["runtime"].get("https_proxy", ""),
+                    no_proxy=workflow["runtime"].get("no_proxy", ""),
                 ))
                 case["evaluation_run_id"] = benchmark["id"]
                 _save(workflow)
                 result = await _wait_for_benchmark(benchmark["id"])
                 case.update(status=result["status"], metrics=result.get("metrics", {}), result_output=result.get("output"), error=result.get("error"), finished_at=_now())
+                execution = _store.get_execution(ready_case.execution_id) if ready_case.execution_id else None
+                case["resource_snapshot"] = await _kubernetes_resource_snapshot(
+                    workflow.get("cluster_session_id"), execution.namespace if execution else None,
+                )
                 _save(workflow)
                 if result["status"] != "succeeded":
                     raise ValueError(result.get("error") or f"case {case['id']} failed")
@@ -405,13 +518,41 @@ def _metric_summary(result_root: Path) -> dict:
         return {}
     payload = json.loads(max(summaries, key=lambda item: item.stat().st_mtime).read_text(encoding="utf-8"))
     successes = payload.get("successes") or {}
+    failures = payload.get("failures") or {}
+    load = payload.get("load_summary") or {}
     latency = successes.get("latency") or {}
     throughput = successes.get("throughput") or {}
+    success_count = successes.get("count") if isinstance(successes.get("count"), int) else 0
+    failure_count = failures.get("count") if isinstance(failures.get("count"), int) else 0
+    total_count = success_count + failure_count
+    distributions = {
+        name: _latency_distribution(latency.get(source) or {})
+        for name, source in {
+            "request_latency": "request_latency",
+            "ttft": "time_to_first_token",
+            "itl": "inter_token_latency",
+            "tpot": "time_per_output_token",
+            "ntpot": "normalized_time_per_output_token",
+        }.items()
+    }
     return {
         "throughput_tps": throughput.get("output_tokens_per_sec"),
+        "input_throughput_tps": throughput.get("input_tokens_per_sec"),
+        "total_throughput_tps": throughput.get("total_tokens_per_sec"),
         "throughput_rps": throughput.get("requests_per_sec"),
-        "ttft_ms": _seconds_to_ms((latency.get("time_to_first_token") or {}).get("median")),
-        "tpot_ms": _seconds_to_ms((latency.get("inter_token_latency") or {}).get("median")),
+        "ttft_ms": distributions["ttft"].get("p50_ms"),
+        "tpot_ms": distributions["tpot"].get("p50_ms"),
+        "itl_ms": distributions["itl"].get("p50_ms"),
+        "ntpot_ms": distributions["ntpot"].get("p50_ms"),
+        "request_latency_ms": distributions["request_latency"].get("p50_ms"),
+        "latency_distributions": distributions,
+        "success_count": success_count,
+        "failure_count": failure_count,
+        "request_count": total_count,
+        "success_rate": round(success_count / total_count * 100, 3) if total_count else None,
+        "error_rate": round(failure_count / total_count * 100, 3) if total_count else None,
+        "scheduled_request_count": load.get("count"),
+        "schedule_delay": _latency_distribution(load.get("schedule_delay") or {}),
         "benchmark_time_seconds": payload.get("benchmark_time_seconds"),
         "summary_path": str(summaries[-1]),
     }
@@ -421,9 +562,180 @@ def _seconds_to_ms(value):
     return round(float(value) * 1000, 3) if isinstance(value, (int, float)) else None
 
 
+def _latency_distribution(values: dict) -> dict:
+    return {
+        key: converted
+        for key, source in {
+            "mean_ms": "mean", "min_ms": "min", "max_ms": "max", "p50_ms": "median",
+            "p75_ms": "p75", "p90_ms": "p90", "p95_ms": "p95", "p99_ms": "p99",
+        }.items()
+        if (converted := _seconds_to_ms(values.get(source))) is not None
+    }
+
+
+def _backfill_metric_summary(record: dict) -> bool:
+    metrics = record.get("metrics")
+    if not isinstance(metrics, dict) or metrics.get("latency_distributions"):
+        return False
+    summary_path = metrics.get("summary_path")
+    if not isinstance(summary_path, str) or not Path(summary_path).is_file():
+        return False
+    expanded = _metric_summary(Path(summary_path).parent)
+    if not expanded:
+        return False
+    record["metrics"] = expanded
+    return True
+
+
+async def _kubectl_json(arguments: list[str], environment: dict[str, str]) -> dict | None:
+    process = await asyncio.create_subprocess_exec(
+        "kubectl", *arguments, "-o", "json",
+        env={**os.environ, **environment},
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    try:
+        stdout, _ = await asyncio.wait_for(process.communicate(), timeout=5)
+    except TimeoutError:
+        process.kill()
+        await process.wait()
+        return None
+    if process.returncode:
+        return None
+    try:
+        return json.loads(stdout)
+    except json.JSONDecodeError:
+        return None
+
+
+async def _kubectl_raw(path: str, environment: dict[str, str]) -> str | None:
+    process = await asyncio.create_subprocess_exec(
+        "kubectl", "get", "--raw", path,
+        env={**os.environ, **environment},
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    try:
+        stdout, _ = await asyncio.wait_for(process.communicate(), timeout=5)
+    except TimeoutError:
+        process.kill()
+        await process.wait()
+        return None
+    return stdout.decode() if process.returncode == 0 else None
+
+
+def _parse_xpumd_metrics(payload: str | None) -> dict | None:
+    if not payload:
+        return None
+    wanted = {
+        "hw_gpu_utilization_ratio": "utilization_ratio",
+        "hw_memory_usage_bytes": "memory_used_bytes",
+        "hw_memory_size_bytes": "memory_total_bytes",
+        "hw_memory_utilization_ratio": "memory_utilization_ratio",
+        "hw_power_watts": "power_watts",
+        "hw_temperature_celsius": "temperature_celsius",
+    }
+    devices: dict[str, dict] = {}
+    pattern = re.compile(r'^(\w+)\{([^}]*)\}\s+([-+\deE.]+)$')
+    for line in payload.splitlines():
+        match = pattern.match(line)
+        if not match or match.group(1) not in wanted:
+            continue
+        labels = dict(re.findall(r'(\w+)="([^"]*)"', match.group(2)))
+        device_id = labels.get("pci_bdf") or labels.get("hw_id")
+        if not device_id:
+            continue
+        device = devices.setdefault(device_id, {"id": device_id, "name": labels.get("hw_name")})
+        device[wanted[match.group(1)]] = float(match.group(3))
+    if not devices:
+        return None
+    values = list(devices.values())
+    utilization = [item["utilization_ratio"] for item in values if "utilization_ratio" in item]
+    return {
+        "source": "xpumd-direct", "captured_at": _now(), "scope": "cluster-device",
+        "device_count": len(values), "devices": values,
+        "average_utilization_ratio": sum(utilization) / len(utilization) if utilization else None,
+        "maximum_utilization_ratio": max(utilization) if utilization else None,
+    }
+
+
+async def _kubernetes_resource_snapshot(session_id: str | None, namespace: str | None) -> dict | None:
+    """Return configured allocation/capacity, not runtime utilization."""
+    if not session_id:
+        return None
+    try:
+        environment = deployment_runtime_overrides(session_id)
+    except ValueError:
+        return None
+    pods = await _kubectl_json(["get", "pods", "-n", namespace], environment) if namespace else None
+    nodes = await _kubectl_json(["get", "nodes"], environment)
+    gpu_telemetry = _parse_xpumd_metrics(await _kubectl_raw(
+        "/api/v1/namespaces/intel-xpumd/services/http:xpumd:8080/proxy/metrics", environment,
+    ))
+    if pods is None and nodes is None:
+        return None
+    pod_allocations = []
+    requested_gpus = 0
+    for pod in (pods or {}).get("items", []):
+        containers = []
+        for container in pod.get("spec", {}).get("containers", []):
+            resources = container.get("resources") or {}
+            requests = resources.get("requests") or {}
+            limits = resources.get("limits") or {}
+            requested_gpus += sum(
+                int(value) for key, value in {**requests, **limits}.items()
+                if ("gpu" in key.lower() or "xpu" in key.lower()) and str(value).isdigit()
+            )
+            containers.append({"name": container.get("name"), "requests": requests, "limits": limits})
+        pod_allocations.append({
+            "name": pod.get("metadata", {}).get("name"),
+            "phase": pod.get("status", {}).get("phase"),
+            "node": pod.get("spec", {}).get("nodeName"),
+            "containers": containers,
+        })
+    node_capacity = []
+    allocatable_gpus = 0
+    for node in (nodes or {}).get("items", []):
+        allocatable = node.get("status", {}).get("allocatable") or {}
+        gpu_resources = {
+            key: value for key, value in allocatable.items()
+            if "gpu" in key.lower() or "xpu" in key.lower()
+        }
+        allocatable_gpus += sum(int(value) for value in gpu_resources.values() if str(value).isdigit())
+        node_capacity.append({
+            "name": node.get("metadata", {}).get("name"),
+            "cpu": allocatable.get("cpu"), "memory": allocatable.get("memory"), "gpus": gpu_resources,
+        })
+    return {
+        "source": "kubernetes-api", "captured_at": _now(),
+        "namespace": namespace, "requested_gpus": requested_gpus,
+        "allocatable_gpus": allocatable_gpus, "pods": pod_allocations, "nodes": node_capacity,
+        "utilization_available": gpu_telemetry is not None, "gpu_telemetry": gpu_telemetry,
+    }
+
+
 def _cli() -> str:
     candidate = _root / ".venv/bin/llmdbenchmark"
-    return str(candidate) if candidate.is_file() else which("llmdbenchmark") or ""
+    return str(candidate) if candidate.is_file() else shutil.which("llmdbenchmark") or ""
+
+
+def _harness_proxy_environment(run: dict) -> dict[str, str]:
+    environment: dict[str, str] = {}
+    http_proxy = str(run.get("http_proxy") or os.environ.get("HTTP_PROXY") or os.environ.get("http_proxy") or "").strip()
+    https_proxy = str(run.get("https_proxy") or os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy") or "").strip()
+    no_proxy = str(run.get("no_proxy") or os.environ.get("NO_PROXY") or os.environ.get("no_proxy") or "")
+    no_proxy_entries = [entry.strip() for entry in no_proxy.split(",") if entry.strip()]
+    for entry in ("localhost", "127.0.0.1", ".svc", ".cluster.local"):
+        if entry not in no_proxy_entries:
+            no_proxy_entries.append(entry)
+    if http_proxy:
+        environment.update(HTTP_PROXY=http_proxy, http_proxy=http_proxy)
+    if https_proxy:
+        environment.update(HTTPS_PROXY=https_proxy, https_proxy=https_proxy)
+    if no_proxy_entries:
+        normalized_no_proxy = ",".join(no_proxy_entries)
+        environment.update(NO_PROXY=normalized_no_proxy, no_proxy=normalized_no_proxy)
+    return environment
 
 
 def _execution_model(execution) -> str:
@@ -463,21 +775,26 @@ async def _execute(run_id: str) -> None:
             raise ValueError("deployment execution is not ready for evaluation")
         session_id = execution.provenance.get("cluster_session_id")
         environment = {**os.environ, **deployment_runtime_overrides(session_id)} if session_id else dict(os.environ)
+        harness_environment = _harness_proxy_environment(run)
+        environment.update(harness_environment)
         cli = _cli()
         if not cli:
             raise ValueError("local llmdbenchmark CLI is not installed")
         output = _root / ".prism-evaluate-results" / run_id
         output.mkdir(parents=True, exist_ok=True)
         command = [
-            cli, "--spec", run["specification_file"], "run", "--endpoint-url", execution.endpoint.url, "--model", _execution_model(execution),
+            cli, "--spec", run["specification_file"], "--workspace", str(output), "run",
+            "--endpoint-url", execution.endpoint.url, "--model", _execution_model(execution),
             "--namespace", execution.namespace or "default", "--kubeconfig", environment.get("KUBECONFIG", ""),
             "--harness", run["harness"], "--workload", run["workload"], "--parallelism", str(run["parallelism"]),
-            "--wait-timeout", str(run["wait_timeout_seconds"]), "--output", str(output),
+            "--wait-timeout", str(run["wait_timeout_seconds"]), "--output", "local",
         ]
+        if harness_environment:
+            command.extend(["--envvarspod", ",".join(harness_environment)])
         if not environment.get("KUBECONFIG"):
             command = [item for item in command if item != "--kubeconfig" and item != ""]
-        process = await spawn(
-            command,
+        process = await asyncio.create_subprocess_exec(
+            *command,
             cwd=str(_root),
             env=environment,
             stdout=asyncio.subprocess.PIPE,
@@ -594,25 +911,17 @@ async def create_workflow_run(request: EvaluateWorkflowRequest) -> dict:
     return workflow
 
 
-@router.post("/sources/resolve")
-async def resolve_evaluation_source(source: SourceSpec) -> dict:
-    try:
-        root = await asyncio.to_thread(resolve_source, source)
-        guides = discover_guides(root)
-    except ValueError as error:
-        raise HTTPException(status_code=400, detail=str(error)) from error
-    return {"root": str(root), "source": source.model_dump(mode="json"), "guides": guides}
-
-
 @router.post("/evaluations", status_code=202)
 async def create_evaluation(request: EvaluationCreateRequest) -> dict:
     try:
         deployment_runtime_overrides(request.cluster_session_id)
-        root = await asyncio.to_thread(resolve_source, request.source)
-        available_guides = {item["id"]: item for item in discover_guides(root)}
-        unsupported = [workload.guide for workload in request.workloads if not available_guides.get(workload.guide, {}).get("supported")]
-        if unsupported:
-            raise ValueError(f"unsupported deployment guides: {', '.join(sorted(set(unsupported)))}")
+        artifacts = {}
+        for plan in request.benchmark_plans:
+            artifact_id = plan.configuration_artifact_id
+            artifact = get_configuration_artifact(artifact_id)
+            if artifact is None:
+                raise ValueError(f"configuration artifact is not available for benchmark plan {plan.id}")
+            artifacts[artifact_id] = artifact
     except ValueError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
     workflow = {
@@ -622,12 +931,49 @@ async def create_evaluation(request: EvaluationCreateRequest) -> dict:
         "status": "queued",
         "created_at": _now(),
         "cluster_session_id": request.cluster_session_id,
-        "source": {**request.source.model_dump(mode="json"), "resolved_root": str(root)},
         "runtime": request.runtime.model_dump(mode="json"),
-        "workloads": [workload.model_dump(mode="json") for workload in request.workloads],
-        "cases": _evaluation_cases(request),
+        "configuration_artifacts": {
+            artifact_id: artifact.deployable_configuration.checksum
+            for artifact_id, artifact in artifacts.items()
+        },
+        "benchmark_plans": [plan.model_dump(mode="json") for plan in request.benchmark_plans],
+        "cases": _evaluation_cases(request, artifacts),
         "report": None,
     }
+    for case in workflow["cases"]:
+        if case["kind"] != "baseline":
+            continue
+        source_plan = next(
+            plan for plan in request.benchmark_plans
+            if plan.id in case["workload_ids"]
+        )
+        source_artifact_id = source_plan.configuration_artifact_id
+        source_artifact = artifacts[source_artifact_id]
+        source_content = source_artifact.deployable_configuration.content
+        baseline_content = {
+            "model": source_content.get("model"),
+            "decode": source_content.get("decode") or source_content.get("serving"),
+            **({"runtime": source_content["runtime"]} if isinstance(source_content.get("runtime"), dict) else {}),
+            **({"customParameters": source_content["customParameters"]} if isinstance(source_content.get("customParameters"), list) else {}),
+        }
+        baseline = DeployableConfiguration(
+            type="baseline",
+            provider_ref="baseline-vllm",
+            format="manifest",
+            content=baseline_content,
+            checksum=configuration_checksum(baseline_content),
+            provenance={
+                "system_generated": True,
+                "derived_from_benchmark_plans": case["workload_ids"],
+                "derived_from_configuration_artifact_id": source_artifact_id,
+            },
+        )
+        saved = save_configuration(SaveRequest(
+            deployable_configuration=baseline,
+            file={"name": f"baseline-{workflow['id']}-{case['id']}.yaml"},
+        ))
+        case["configuration_artifact_id"] = saved.artifact.artifact_id
+        workflow["configuration_artifacts"][saved.artifact.artifact_id] = baseline.checksum
     try:
         _save(workflow)
         _workflow_tasks[workflow["id"]] = asyncio.create_task(_execute_evaluation(workflow["id"]))
@@ -803,9 +1149,16 @@ async def get_workflow_run_details(workflow_id: str) -> dict:
     if workflow is None:
         raise HTTPException(status_code=404, detail="evaluate workflow run not found")
     if "cases" in workflow:
-        if _restore_deployment_links(workflow):
+        workflow_terminal = workflow.get("status") in {"succeeded", "failed", "cancelled"}
+        metrics_changed = False
+        for case in workflow["cases"]:
+            metrics_changed = _backfill_metric_summary(case) or metrics_changed
+        if metrics_changed:
+            workflow["report"] = _comparison_report(workflow)
             _save(workflow)
-        for evaluation_case in workflow["cases"]:
+        if not workflow_terminal and _restore_deployment_links(workflow):
+            _save(workflow)
+        for evaluation_case in workflow["cases"] if not workflow_terminal else []:
             if evaluation_case.get("error") != "The linked deployment record was deleted":
                 continue
             for dependent_case in workflow["cases"]:
@@ -818,27 +1171,21 @@ async def get_workflow_run_details(workflow_id: str) -> dict:
                 _save(workflow)
         case_details = []
         for evaluation_case in workflow["cases"]:
+            response_case = dict(evaluation_case)
+            if "spec" not in evaluation_case:
+                response_case["configuration"] = _configuration_facts(evaluation_case)
             deployment = _store.get_run(evaluation_case["deployment_run_id"]) if evaluation_case.get("deployment_run_id") else None
+            deployment_warning = None
             if evaluation_case.get("deployment_run_id") and deployment is None:
-                evaluation_case.update(
-                    status="failed",
-                    deployment_run_id=None,
-                    deployment_case_id=None,
-                    execution_id=None,
-                    error="The linked deployment record was deleted",
-                )
-                for dependent_case in workflow["cases"]:
-                    if dependent_case is evaluation_case or dependent_case.get("status") not in {"queued", "deploying"}:
-                        continue
-                    dependent_case.update(
-                        status="cancelled",
-                        error="Not started because a required deployment record was deleted",
-                    )
-                _save(workflow)
+                deployment_warning = "The linked deployment record is no longer available; the recorded evaluation result is unchanged."
             deployment_cases = []
             if deployment:
                 for case in deployment.cases:
                     execution = _store.get_execution(case.execution_id) if case.execution_id else None
+                    resource_snapshot = await _kubernetes_resource_snapshot(
+                        workflow.get("cluster_session_id"), execution.namespace if execution else None,
+                    )
+                    resource_snapshot = resource_snapshot or evaluation_case.get("resource_snapshot")
                     deployment_cases.append({
                         "id": case.id, "status": case.status, "guide": case.provider_ref, "attempt": case.attempt,
                         "failure": case.failure, "execution_id": case.execution_id,
@@ -846,15 +1193,26 @@ async def get_workflow_run_details(workflow_id: str) -> dict:
                         "endpoint": execution.endpoint.url if execution and execution.endpoint else None,
                         "execution_status": execution.status if execution else None,
                         "diagnostics": execution.diagnostics if execution else None,
+                        "resource_snapshot": resource_snapshot,
                     })
             benchmark = _get("benchmark", evaluation_case["evaluation_run_id"]) if evaluation_case.get("evaluation_run_id") else None
-            case_details.append({"case": evaluation_case, "deployment": deployment, "deployment_cases": deployment_cases, "evaluation": benchmark})
+            case_details.append({
+                "case": response_case,
+                "deployment": deployment,
+                "deployment_cases": deployment_cases,
+                "deployment_warning": deployment_warning,
+                "evaluation": benchmark,
+            })
         return {"workflow": workflow, "cases": case_details, "report": workflow.get("report")}
     deployment = _store.get_run(workflow["deployment_run_id"])
     deployment_cases = []
     if deployment is not None:
         for case in deployment.cases:
             execution = _store.get_execution(case.execution_id) if case.execution_id else None
+            resource_snapshot = await _kubernetes_resource_snapshot(
+                workflow.get("cluster_session_id"), execution.namespace if execution else None,
+            )
+            resource_snapshot = resource_snapshot or workflow.get("resource_snapshot")
             deployment_cases.append({
                 "id": case.id,
                 "status": case.status,
@@ -866,6 +1224,7 @@ async def get_workflow_run_details(workflow_id: str) -> dict:
                 "endpoint": execution.endpoint.url if execution and execution.endpoint else None,
                 "execution_status": execution.status if execution else None,
                 "diagnostics": execution.diagnostics if execution else None,
+                "resource_snapshot": resource_snapshot,
             })
     evaluation = _get("benchmark", workflow["evaluation_run_id"]) if workflow.get("evaluation_run_id") else None
     return {

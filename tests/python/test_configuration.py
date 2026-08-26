@@ -12,7 +12,13 @@ import pytest
 import yaml
 
 from llm_d_bench.configuration.models import RenderRequest, ResolveRequest, SaveRequest
-from llm_d_bench.configuration.service import render_configuration, resolve_configurations, save_configuration
+from llm_d_bench.configuration.service import (
+    get_configuration_artifact,
+    list_configuration_artifacts,
+    render_configuration,
+    resolve_configurations,
+    save_configuration,
+)
 
 
 @pytest.mark.asyncio
@@ -83,6 +89,7 @@ async def test_resolve_returns_invalid_result_for_unsupported_hardware(monkeypat
 
 def test_render_and_save_preserve_deployment_type(monkeypatch, tmp_path):
     monkeypatch.setattr("llm_d_bench.configuration.service.CONFIGURATION_OUTPUT_DIR", tmp_path)
+    monkeypatch.setattr("llm_d_bench.configuration.service.CONFIGURATION_ARTIFACT_DIR", tmp_path / ".artifacts")
     render_request = RenderRequest.model_validate(
         {
             "candidate_config": {
@@ -101,8 +108,22 @@ def test_render_and_save_preserve_deployment_type(monkeypatch, tmp_path):
                     },
                     "http_route": {"path_prefix": "/v1"},
                 },
+                "runtime": {"image": "registry/model:v1", "imageMode": "use-upstream-image"},
             },
-            "render": {"format": "helm", "guide_ref": "pd-disaggregation", "template_ref": "templates/pd"},
+            "render": {
+                "format": "helm",
+                "guide_ref": "pd-disaggregation",
+                "template_ref": "guides/pd-disaggregation/modelserver/xpu/vllm/kustomization.yaml",
+                "guide_source": {
+                    "repository": "llm-d/llm-d",
+                    "ref": "main",
+                    "guide": "pd-disaggregation",
+                    "accelerator": "xpu",
+                    "modelServer": "vllm",
+                },
+                "rendered_manifest": "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: pd-prefill\n",
+                "cluster_ref": {"id": "cluster-1", "name": "B60 cluster"},
+            },
         }
     )
 
@@ -119,9 +140,17 @@ def test_render_and_save_preserve_deployment_type(monkeypatch, tmp_path):
     assert rendered.deployable_configuration.content["prefill"]["tensorParallelSize"] == 4
     assert rendered.deployable_configuration.content["network"]["inference_pool"]["target_port_number"] == 8080
     assert rendered.deployable_configuration.content["network"]["http_route"]["path_prefix"] == "/v1"
+    assert rendered.deployable_configuration.content["runtime"]["image"] == "registry/model:v1"
+    assert rendered.deployable_configuration.content["officialGuide"]["source"]["guide"] == "pd-disaggregation"
+    assert rendered.deployable_configuration.content["officialGuide"]["cluster"]["id"] == "cluster-1"
+    assert "kind: Deployment" in rendered.deployable_configuration.content["officialGuide"]["renderedManifest"]
+    assert rendered.metadata["guide_source"]["repository"] == "llm-d/llm-d"
     assert "serving" not in rendered.deployable_configuration.content
     assert saved.configuration_file.file_name == "pd-example.yaml"
     stored = yaml.safe_load((tmp_path / "pd-example.yaml").read_text())
     assert stored["deployable_configuration"]["type"] == "pd"
     assert stored["deployable_configuration"]["provider_ref"] == "pd-disaggregation"
     assert len(saved.configuration_file.sha256) == 64
+    assert saved.artifact.deployable_configuration == rendered.deployable_configuration
+    assert get_configuration_artifact(saved.artifact.artifact_id) == saved.artifact
+    assert list_configuration_artifacts() == [saved.artifact]

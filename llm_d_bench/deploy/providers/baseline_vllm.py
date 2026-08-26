@@ -13,7 +13,7 @@ import yaml
 
 from llm_d_bench.common.hashing import stable_hash
 from llm_d_bench.deploy.providers.guide_adapter import GuideDefinition, GuideDeploymentArtifact, ValidationResult
-from llm_d_bench.utils.shell import spawn
+from llm_d_bench.deploy.providers.gpu_selection import gpu_device_selectors
 
 
 class BaselineVllmAdapter:
@@ -98,7 +98,14 @@ class BaselineVllmAdapter:
         if status == 0:
             for pod_name in pod_names.split():
                 current = await capture(["kubectl", "logs", "--namespace", namespace, pod_name, "-c", "modelserver", "--tail=120"])
-                previous = await capture(["kubectl", "logs", "--namespace", namespace, pod_name, "-c", "modelserver", "--previous", "--tail=120"])
+                previous_status, previous_stdout, previous_stderr = await self._runner([
+                    "kubectl", "logs", "--namespace", namespace, pod_name,
+                    "-c", "modelserver", "--previous", "--tail=120",
+                ])
+                previous = previous_stdout if previous_status == 0 else previous_stderr
+                if previous_status != 0 and "previous terminated container" in previous and "not found" in previous:
+                    previous = ""
+                previous = previous.strip()
                 output = "\n".join(part for part in (current, previous) if part)
                 if output:
                     logs.append(f"[{pod_name}]\n{output}")
@@ -158,8 +165,8 @@ class BaselineVllmAdapter:
     async def _build_image(self, source: str, image: str) -> None:
         if self._docker_path is None or not self._docker_path.is_file():
             raise ValueError("Docker is required to build an image from source")
-        process = await spawn(
-            [str(self._docker_path), "build", "--tag", image, source],
+        process = await asyncio.create_subprocess_exec(
+            str(self._docker_path), "build", "--tag", image, source,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         )
         _stdout, stderr = await process.communicate()
@@ -193,8 +200,12 @@ class BaselineVllmAdapter:
             pod_spec["containers"][0]["volumeMounts"] = [{"name": "model-cache", "mountPath": "/model-cache", "readOnly": True}]
             pod_spec["containers"][0]["args"][0] = "/model-cache"
         labels = {"app": "vllm", "llm-d.ai/role": "decode", "prism.ai/evaluation-kind": "baseline"}
+        gpu_request: dict[str, Any] = {"name": "intel", "exactly": {"deviceClassName": "gpu.intel.com", "count": parameters["tensor_parallel_size"]}}
+        selectors = gpu_device_selectors()
+        if selectors:
+            gpu_request["exactly"]["selectors"] = selectors
         return [
-            {"apiVersion": "resource.k8s.io/v1", "kind": "ResourceClaimTemplate", "metadata": {"name": claim_name}, "spec": {"spec": {"devices": {"requests": [{"name": "intel", "exactly": {"deviceClassName": "gpu.intel.com", "count": parameters["tensor_parallel_size"]}}]}}}},
+            {"apiVersion": "resource.k8s.io/v1", "kind": "ResourceClaimTemplate", "metadata": {"name": claim_name}, "spec": {"spec": {"devices": {"requests": [gpu_request]}}}},
             {"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "vllm"}, "spec": {"replicas": parameters["replicas"], "selector": {"matchLabels": labels}, "template": {"metadata": {"labels": labels}, "spec": pod_spec}}},
             {"apiVersion": "v1", "kind": "Service", "metadata": {"name": "vllm"}, "spec": {"selector": labels, "ports": [{"name": "http", "port": 8000, "targetPort": 8000}]}},
         ]

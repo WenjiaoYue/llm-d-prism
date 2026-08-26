@@ -11,13 +11,19 @@
 import logging
 
 from fastapi import APIRouter, HTTPException
+from llm_d_bench.deploy.capabilities import deployment_capabilities
 
 from .errors import ConfigurationError
-from .models import RenderRequest, RenderResponse, ResolveRequest, ResolveResponse, SaveRequest, SaveResponse
-from .service import render_configuration, resolve_configurations, save_configuration
+from .models import ConfigurationArtifactRecord, RenderRequest, RenderResponse, ResolveRequest, ResolveResponse, SaveRequest, SaveResponse
+from .service import get_configuration_artifact, list_configuration_artifacts, render_configuration, resolve_configurations, save_configuration
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1/configurations", tags=["configuration"])
+
+
+@router.get("/capabilities")
+async def capabilities() -> dict:
+    return {"schema_version": "deployment-capabilities.v1", "providers": deployment_capabilities()}
 
 
 @router.post("/resolve", response_model=ResolveResponse)
@@ -51,3 +57,16 @@ async def save(request: SaveRequest) -> SaveResponse:
     except Exception as error:
         logger.exception("Unable to save configuration")
         raise HTTPException(status_code=500, detail="Unable to save configuration") from error
+
+
+@router.get("/artifacts", response_model=list[ConfigurationArtifactRecord])
+async def list_artifacts() -> list[ConfigurationArtifactRecord]:
+    return list_configuration_artifacts()
+
+
+@router.get("/artifacts/{artifact_id}", response_model=ConfigurationArtifactRecord)
+async def get_artifact(artifact_id: str) -> ConfigurationArtifactRecord:
+    artifact = get_configuration_artifact(artifact_id)
+    if artifact is None:
+        raise HTTPException(status_code=404, detail="configuration artifact not found")
+    return artifact

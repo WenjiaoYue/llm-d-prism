@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
@@ -14,6 +15,7 @@ from llm_d_bench.deploy.contracts import DeploymentRunCreateRequest
 router = APIRouter(prefix="/api/v1/deployments", tags=["deployments"])
 _store = deployment_run_manager.store
 _refresh_task: asyncio.Task[None] | None = None
+logger = logging.getLogger(__name__)
 
 
 class CleanCaseRequest(BaseModel):
@@ -24,12 +26,22 @@ class RebindClusterSessionRequest(BaseModel):
     cluster_session_id: str
 
 
+async def _refresh_deployment_record(run_id: str) -> None:
+    try:
+        worker = deployment_run_manager.worker_for_run(run_id)
+        await worker.refresh_run_executions(run_id)
+    except Exception:
+        logger.exception("Unable to refresh deployment run %s", run_id)
+
+
+async def _refresh_all_deployment_records() -> None:
+    await asyncio.gather(*(_refresh_deployment_record(run.id) for run in _store.list_runs()))
+
+
 async def _refresh_deployment_records() -> None:
     while True:
         await asyncio.sleep(300)
-        refreshes = [deployment_run_manager.worker_for_run(run.id).refresh_run_executions(run.id) for run in _store.list_runs()]
-        if refreshes:
-            await asyncio.gather(*refreshes, return_exceptions=True)
+        await _refresh_all_deployment_records()
 
 
 @router.on_event("startup")

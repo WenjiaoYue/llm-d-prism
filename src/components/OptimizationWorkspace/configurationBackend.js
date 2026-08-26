@@ -36,3 +36,10 @@ export function saveConfiguration(deployableConfiguration, name) {
         file: { name },
     });
 }
+
+export async function loadConfigurationCapabilities() {
+    const response = await fetch('/api/v1/configurations/capabilities');
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(payload.detail || 'Unable to load deployment capabilities');
+    return payload;
+}

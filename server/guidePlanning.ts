@@ -7,6 +7,7 @@ import express from 'express';
 import yaml from 'js-yaml';
 import os from 'node:os';
 import { execFileSync } from 'node:child_process';
+import { clusterSessionKubeconfig } from './clusterSession.ts';
 import { executeRemoteInspection } from './remoteDeploy.ts';
 
 /* YAML manifests and Kubernetes discovery responses are intentionally schema-dynamic. */
@@ -194,15 +195,15 @@ function clusterProfile(version: JsonRecord, nodes: JsonRecord, deviceClasses: J
     };
 }
 
-function discoverLocalCluster(): JsonRecord | null {
-    const version = kubectlJson(null, ['version', '-o', 'json']);
-    const nodes = kubectlJson(null, ['get', 'nodes', '-o', 'json']);
+function discoverLocalCluster(kubeconfig: string | null = null): JsonRecord | null {
+    const version = kubectlJson(kubeconfig, ['version', '-o', 'json']);
+    const nodes = kubectlJson(kubeconfig, ['get', 'nodes', '-o', 'json']);
     if (!version || !nodes) return null;
     return clusterProfile(
         version,
         nodes,
-        kubectlJson(null, ['get', 'deviceclasses.resource.k8s.io', '-o', 'json']),
-        kubectlJson(null, ['get', 'resourceslices.resource.k8s.io', '-o', 'json']),
+        kubectlJson(kubeconfig, ['get', 'deviceclasses.resource.k8s.io', '-o', 'json']),
+        kubectlJson(kubeconfig, ['get', 'resourceslices.resource.k8s.io', '-o', 'json']),
     );
 }
 
@@ -286,7 +287,7 @@ function acceleratorResource(resources: JsonRecord): [string, number] | null {
     return null;
 }
 
-function planDocuments(documents: any[], model: string, machine: JsonRecord, cluster: JsonRecord | null) {
+function planDocuments(documents: any[], model: string, machine: JsonRecord, cluster: JsonRecord | null, requested: JsonRecord = {}) {
     const patches: JsonRecord[] = [];
     const warnings: string[] = [];
     const errors: string[] = [];
@@ -305,7 +306,7 @@ function planDocuments(documents: any[], model: string, machine: JsonRecord, clu
         patches.push({ op: 'replace', path: pointer, from: container[key], value, reason });
         container[key] = value;
     };
-    const walk = (value: any, pointer = '') => {
+    const walk = (value: any, pointer = '', inheritedRole = 'serving') => {
         if (Array.isArray(value)) {
             value.forEach((item, index) => {
                 if (typeof item === 'string') {
@@ -314,12 +315,25 @@ function planDocuments(documents: any[], model: string, machine: JsonRecord, clu
                     const tpMatch = next.match(/--(?:tensor-parallel-size|tensor_parallel_size|tp_size)(?:=|\s+)(\d+)/i);
                     if (tpMatch) tensorParallelSize = Number(tpMatch[1]);
                     if (next !== item) replace(value, index, next, `${pointer}/${index}`, 'replace guide model');
-                } else walk(item, `${pointer}/${index}`);
+                } else walk(item, `${pointer}/${index}`, inheritedRole);
             });
             return;
         }
         if (!value || typeof value !== 'object') return;
+        const resourceName = String(value.metadata?.name || '').toLowerCase();
+        const currentRole = resourceName.includes('prefill') ? 'prefill' : resourceName.includes('decode') ? 'decode' : inheritedRole;
+        if (value.kind === 'ResourceClaimTemplate') {
+            const requestedTp = Number(requested[`${currentRole}TensorParallelSize`] || (currentRole === 'serving' ? requested.tensorParallelSize : 0));
+            const requests = value.spec?.spec?.devices?.requests || [];
+            for (let index = 0; index < requests.length; index += 1) {
+                const exactly = requests[index]?.exactly;
+                if (requestedTp > 0 && exactly && Number(exactly.count) !== requestedTp) {
+                    replace(exactly, 'count', requestedTp, `${pointer}/spec/spec/devices/requests/${index}/exactly/count`, 'match accelerator claim to tensor parallel size');
+                }
+            }
+        }
         if (value.kind === 'Deployment' && value.spec) {
+            const role = currentRole;
             guideReplicas += Number(value.spec.replicas || 1);
             const containers = value.spec.template?.spec?.containers || [];
             let perReplica = 0;
@@ -336,6 +350,7 @@ function planDocuments(documents: any[], model: string, machine: JsonRecord, clu
             cpuPerReplica = Math.max(cpuPerReplica, deploymentCpu);
             memoryPerReplicaGiB = Math.max(memoryPerReplicaGiB, deploymentMemory);
             const guideCount = Number(value.spec.replicas || 1);
+            const requestedReplicas = Number(requested[`${role}Replicas`] || (role === 'serving' ? requested.replicas : 0));
             let capacity = guideCount;
             if (availableAccelerators > 0 && perReplica > 0) capacity = Math.min(capacity, Math.floor(availableAccelerators / perReplica));
             const availableCpu = cluster?.allocatable?.cpu || machine.cpu?.logicalCores;
@@ -343,8 +358,9 @@ function planDocuments(documents: any[], model: string, machine: JsonRecord, clu
             if (deploymentCpu > 0) capacity = Math.min(capacity, Math.floor(availableCpu / deploymentCpu));
             if (deploymentMemory > 0) capacity = Math.min(capacity, Math.floor(availableMemory / deploymentMemory));
             capacity = Math.max(1, capacity);
-            if (capacity < guideCount) replace(value.spec, 'replicas', capacity, `${pointer}/spec/replicas`, 'fit detected machine or cluster capacity');
-            plannedReplicas += capacity;
+            const plannedCount = requestedReplicas > 0 ? Math.min(requestedReplicas, capacity) : capacity;
+            if (plannedCount !== guideCount) replace(value.spec, 'replicas', plannedCount, `${pointer}/spec/replicas`, requestedReplicas > 0 ? 'apply requested topology within cluster capacity' : 'fit detected machine or cluster capacity');
+            plannedReplicas += plannedCount;
         }
         for (const [key, child] of Object.entries(value)) {
             if (key === 'model' && typeof child === 'string') replace(value, key, model, `${pointer}/${key}`, 'replace guide model');
@@ -353,8 +369,15 @@ function planDocuments(documents: any[], model: string, machine: JsonRecord, clu
                 if (key === 'args' && Array.isArray(child)) {
                     const modelIndex = child.findIndex((item) => typeof item === 'string' && !item.startsWith('-') && !item.startsWith('.') && /^[\w.-]+\/[\w./-]+$/.test(item));
                     if (modelIndex >= 0) replace(child, modelIndex, model, `${pointer}/args/${modelIndex}`, 'replace guide model');
+                    const role = currentRole;
+                    const requestedTp = Number(requested[`${role}TensorParallelSize`] || (role === 'serving' ? requested.tensorParallelSize : 0));
+                    if (requestedTp > 0) {
+                        const tpIndex = child.findIndex((item) => typeof item === 'string' && /^--(?:tensor-parallel-size|tensor_parallel_size)(?:=|$)/.test(item));
+                        if (tpIndex >= 0) replace(child, tpIndex, `--tensor-parallel-size=${requestedTp}`, `${pointer}/args/${tpIndex}`, 'apply requested tensor parallel size');
+                        tensorParallelSize = requestedTp;
+                    }
                 }
-                walk(child, `${pointer}/${key.replace(/~/g, '~0').replace(/\//g, '~1')}`);
+                walk(child, `${pointer}/${key.replace(/~/g, '~0').replace(/\//g, '~1')}`, currentRole);
             }
         }
     };
@@ -414,28 +437,35 @@ guidePlanningRouter.post('/api/guide-planning/plan', async (req, res) => {
         const model = String(req.body?.model || '').trim();
         if (!guide || !accelerator || !modelServer || !model) return res.status(400).json({ error: 'Guide, accelerator, model server, and model are required' });
         const environment = req.body?.environment || {};
+        const clusterSessionId = String(req.body?.clusterSessionId || '').trim();
         const kubernetesMode = ['auto', 'required', 'disabled'].includes(environment.kubernetesMode)
             ? environment.kubernetesMode
             : 'auto';
         const remote = environment.mode === 'remote'
             ? await discoverRemoteEnvironment(environment.target, environment.credentials)
             : null;
+        const sessionKubeconfig = remote || kubernetesMode === 'disabled' || !clusterSessionId
+            ? null
+            : clusterSessionKubeconfig(clusterSessionId);
+        if (!remote && kubernetesMode !== 'disabled' && clusterSessionId && !sessionKubeconfig) {
+            throw Object.assign(new Error('The selected cluster session is no longer active'), { status: 409 });
+        }
         const [manifestSet, localMachine] = await Promise.all([loadManifests(guide, accelerator, modelServer), Promise.resolve(remote ? null : machineProfile())]);
         const machine = remote?.machine || localMachine!;
-        const detectedCluster = kubernetesMode === 'disabled' ? null : remote ? remote.cluster : discoverLocalCluster();
+        const detectedCluster = kubernetesMode === 'disabled' ? null : remote ? remote.cluster : discoverLocalCluster(sessionKubeconfig);
         if (kubernetesMode === 'required' && !detectedCluster?.preflightPassed) {
             throw Object.assign(new Error('No accessible Kubernetes cluster was found in the selected machine\'s current kubectl context'), { status: 400 });
         }
         const cluster = kubernetesMode === 'disabled' ? null : detectedCluster;
         const documents: any[] = [];
         yaml.loadAll(manifestSet.rendered, (document) => { if (document) documents.push(document); });
-        const planned = planDocuments(documents, model, machine, cluster);
+        const planned = planDocuments(documents, model, machine, cluster, req.body || {});
         const plannedYaml = planned.documents.map((document) => yaml.dump(document, { noRefs: true, lineWidth: 120 })).join('---\n');
         const status = cluster?.preflightPassed && !planned.validation.errors.length ? 'VERIFIED' : 'PLANNED';
         return res.json({
             status,
             source: { repository: GITHUB_REPOSITORY, ref: GITHUB_REF, guide, accelerator, modelServer, variant: manifestSet.variant, files: manifestSet.files.map((file) => file.path) },
-            environment: { machineMode: environment.mode === 'remote' ? 'remote' : 'current', kubernetesMode, kubernetesDetected: Boolean(detectedCluster?.preflightPassed) },
+            environment: { machineMode: environment.mode === 'remote' ? 'remote' : 'current', kubernetesMode, kubernetesDetected: Boolean(detectedCluster?.preflightPassed), clusterSessionId: clusterSessionId || null },
             baseManifest: manifestSet.files.map((file) => ({ path: file.path, content: file.content })),
             machineProfile: machine,
             clusterProfile: cluster,

@@ -82,10 +82,19 @@ class DeployableConfiguration(BaseModel):
     provenance: dict[str, Any] = Field(default_factory=dict)
 
 
+class RuntimeBinding(BaseModel):
+    """Environment-specific values bound by Deploy without changing Configuration ownership."""
+
+    schema_version: str = Field(default="runtime-binding.v1", min_length=1)
+    environment: dict[str, str] = Field(default_factory=dict)
+    cluster_session_id: str | None = None
+
+
 class DeploymentRunCreateRequest(BaseModel):
     configurations: list[DeployableConfiguration] = Field(min_length=1)
     failure_policy: str = Field(default="continue", pattern="^(stop|continue)$")
     provenance: dict[str, Any] = Field(default_factory=dict)
+    runtime_binding: RuntimeBinding | None = None
 
 
 class ConfigurationArtifact(BaseModel):

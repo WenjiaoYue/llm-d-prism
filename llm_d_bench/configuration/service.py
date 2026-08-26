@@ -12,8 +12,10 @@ import hashlib
 import os
 import re
 import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from uuid import UUID, uuid4
 
 import yaml
 
@@ -24,6 +26,7 @@ from .capability import check_capability
 from .errors import ConfigurationPersistenceError
 from .models import (
     ConfigurationFile,
+    ConfigurationArtifactRecord,
     RenderRequest,
     RenderResponse,
     ResolveRequest,
@@ -38,6 +41,9 @@ from .validators import validate_candidate
 
 CONFIGURATION_OUTPUT_DIR = Path(
     os.getenv("CONFIGURATION_OUTPUT_DIR", str(Path(tempfile.gettempdir()) / "prism-configurations"))
+).resolve()
+CONFIGURATION_ARTIFACT_DIR = Path(
+    os.getenv("CONFIGURATION_ARTIFACT_DIR", str(CONFIGURATION_OUTPUT_DIR / ".artifacts"))
 ).resolve()
 
 
@@ -122,12 +128,22 @@ def render_configuration(request: RenderRequest) -> RenderResponse:
         content["resources"] = candidate.resources
     if candidate.network:
         content["network"] = candidate.network
+    if candidate.runtime:
+        content["runtime"] = candidate.runtime
+    if request.render.rendered_manifest:
+        content["officialGuide"] = {
+            "source": request.render.guide_source or {},
+            "renderedManifest": request.render.rendered_manifest,
+            "cluster": request.render.cluster_ref or {},
+        }
     content["model"] = {key: value for key, value in content["model"].items() if value is not None}
 
     provenance = {
         "candidate_source": candidate.candidate_source.model_dump(mode="json"),
         "guide_ref": request.render.guide_ref,
         "template_ref": request.render.template_ref,
+        "guide_source": request.render.guide_source,
+        "cluster_ref": request.render.cluster_ref,
         "renderer_version": "1.0",
     }
     return RenderResponse(
@@ -172,8 +188,7 @@ def save_configuration(request: SaveRequest) -> SaveResponse:
     except OSError as error:
         raise ConfigurationPersistenceError(f"Unable to save configuration: {error}") from error
     digest = hashlib.sha256(serialized).hexdigest()
-    return SaveResponse(
-        configuration_file=ConfigurationFile(
+    configuration_file = ConfigurationFile(
             type=deployable.type,
             file_name=file_name,
             format=deployable.format,
@@ -181,4 +196,38 @@ def save_configuration(request: SaveRequest) -> SaveResponse:
             size=len(serialized),
             sha256=digest,
         )
+    artifact = ConfigurationArtifactRecord(
+        artifact_id=str(uuid4()),
+        deployable_configuration=deployable,
+        configuration_file=configuration_file,
+        created_at=datetime.now(timezone.utc),
     )
+    CONFIGURATION_ARTIFACT_DIR.mkdir(parents=True, exist_ok=True)
+    artifact_path = CONFIGURATION_ARTIFACT_DIR / f"{artifact.artifact_id}.json"
+    temporary = artifact_path.with_suffix(".tmp")
+    temporary.write_text(artifact.model_dump_json(indent=2), encoding="utf-8")
+    os.replace(temporary, artifact_path)
+    return SaveResponse(configuration_file=configuration_file, artifact=artifact)
+
+
+def get_configuration_artifact(artifact_id: str) -> ConfigurationArtifactRecord | None:
+    try:
+        normalized = str(UUID(artifact_id))
+    except ValueError:
+        return None
+    path = (CONFIGURATION_ARTIFACT_DIR / f"{normalized}.json").resolve()
+    if path.parent != CONFIGURATION_ARTIFACT_DIR or not path.is_file():
+        return None
+    return ConfigurationArtifactRecord.model_validate_json(path.read_text(encoding="utf-8"))
+
+
+def list_configuration_artifacts() -> list[ConfigurationArtifactRecord]:
+    if not CONFIGURATION_ARTIFACT_DIR.is_dir():
+        return []
+    artifacts = []
+    for path in CONFIGURATION_ARTIFACT_DIR.glob("*.json"):
+        try:
+            artifacts.append(ConfigurationArtifactRecord.model_validate_json(path.read_text(encoding="utf-8")))
+        except (OSError, ValueError):
+            continue
+    return sorted(artifacts, key=lambda item: item.created_at, reverse=True)

@@ -15,7 +15,7 @@ import yaml
 
 from llm_d_bench.common.hashing import stable_hash
 from llm_d_bench.deploy.providers.guide_adapter import GuideDefinition, GuideDeploymentArtifact, ValidationResult
-from llm_d_bench.utils.shell import spawn
+from llm_d_bench.deploy.providers.gpu_selection import gpu_device_selectors
 
 
 class PdDisaggregationAdapter:
@@ -56,8 +56,8 @@ class PdDisaggregationAdapter:
         if directory.exists():
             shutil.rmtree(directory)
         directory.mkdir(parents=True)
-        process = await spawn(
-            ["kubectl", "kustomize", str(self._sources[parameters["variant"]])],
+        process = await asyncio.create_subprocess_exec(
+            "kubectl", "kustomize", str(self._sources[parameters["variant"]]),
             env=self._environment, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         )
         stdout, stderr = await process.communicate()
@@ -89,11 +89,14 @@ class PdDisaggregationAdapter:
                 pod_spec.setdefault("volumes", []).append({"name": "model-cache", "hostPath": {"path": parameters["mount_path"], "type": "Directory"}})
                 container.setdefault("volumeMounts", []).append({"name": "model-cache", "mountPath": "/model-cache", "readOnly": True})
         claim_documents = [item for item in documents if item.get("kind") == "ResourceClaimTemplate"]
+        selectors = gpu_device_selectors()
         for claim in claim_documents:
             role = "prefill" if "prefill" in claim["metadata"]["name"] else "decode"
             requests = claim["spec"]["spec"]["devices"]["requests"]
             gpu_request = next(item for item in requests if item.get("exactly", {}).get("deviceClassName") == "gpu.intel.com")
             gpu_request["exactly"]["count"] = parameters[role]["tensor_parallel_size"]
+            if selectors:
+                gpu_request["exactly"]["selectors"] = selectors
         for deployment in [item for item in documents if item.get("kind") == "Deployment"]:
             next(item for item in deployment["spec"]["template"]["spec"]["containers"] if item["name"] == "modelserver")["image"] = parameters["image"]
         manifest = directory / "manifest.yaml"
@@ -111,10 +114,10 @@ class PdDisaggregationAdapter:
             raise RuntimeError((stderr or stdout).strip())
         base_values = self._guide_root / "guides/recipes/router/base.values.yaml"
         pd_values = self._guide_root / "guides/pd-disaggregation/router/pd-disaggregation.values.yaml"
-        helm = await spawn(
-            [str(self._helm_path), "upgrade", "--install", "pd-disaggregation",
-             "oci://ghcr.io/llm-d/charts/llm-d-router-standalone", "--namespace", namespace,
-             "--version", "v0.9.0", "--values", str(base_values), "--values", str(pd_values)],
+        helm = await asyncio.create_subprocess_exec(
+            str(self._helm_path), "upgrade", "--install", "pd-disaggregation",
+            "oci://ghcr.io/llm-d/charts/llm-d-router-standalone", "--namespace", namespace,
+            "--version", "v0.9.0", "--values", str(base_values), "--values", str(pd_values),
             env=self._environment, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         )
         helm_stdout, helm_stderr = await helm.communicate()
@@ -162,8 +165,8 @@ class PdDisaggregationAdapter:
         return await self.stop(execution, artifact)
 
     async def cleanup(self, execution, artifact, *, force=False):
-        helm = await spawn(
-            [str(self._helm_path), "uninstall", "pd-disaggregation", "--namespace", execution["namespace"]],
+        helm = await asyncio.create_subprocess_exec(
+            str(self._helm_path), "uninstall", "pd-disaggregation", "--namespace", execution["namespace"],
             env=self._environment, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         )
         await helm.communicate()
@@ -195,6 +198,7 @@ class PdDisaggregationAdapter:
             "mount_path": runtime.get("mountPath") or "",
             "environment": runtime.get("environment") if isinstance(runtime.get("environment"), dict) else {},
             "custom_parameters": overrides.get("customParameters") or [],
+            "official_guide": overrides.get("officialGuide") if isinstance(overrides.get("officialGuide"), dict) else None,
         }
         if not isinstance(result["mount_path"], str) or (result["mount_path"] and not result["mount_path"].startswith("/")):
             raise ValueError("runtime.mountPath must be an absolute host path")

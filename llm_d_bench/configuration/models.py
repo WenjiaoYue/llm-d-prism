@@ -8,6 +8,7 @@
 
 """API models for the configuration resolution pipeline."""
 
+from datetime import datetime
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -70,6 +71,7 @@ class CandidateConfig(BaseModel):
     resources: dict[str, Any] | None = None
     network: dict[str, Any] | None = None
     performance: dict[str, Any] | None = None
+    runtime: dict[str, Any] | None = None
 
 
 class ResolveResult(BaseModel):
@@ -86,6 +88,9 @@ class RenderOptions(BaseModel):
     format: Literal["helm", "kustomize", "manifest"] = "helm"
     guide_ref: str | None = None
     template_ref: str | None = None
+    guide_source: dict[str, Any] | None = None
+    rendered_manifest: str | None = None
+    cluster_ref: dict[str, Any] | None = None
 
 
 class RenderRequest(BaseModel):
@@ -116,5 +121,16 @@ class ConfigurationFile(BaseModel):
     sha256: str
 
 
+class ConfigurationArtifactRecord(BaseModel):
+    artifact_id: str
+    schema_version: str = "configuration-artifact.v1"
+    revision: int = 1
+    status: Literal["published"] = "published"
+    deployable_configuration: DeployableConfiguration
+    configuration_file: ConfigurationFile
+    created_at: datetime
+
+
 class SaveResponse(BaseModel):
     configuration_file: ConfigurationFile
+    artifact: ConfigurationArtifactRecord
