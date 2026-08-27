@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { AlertCircle, CheckCircle2, ChevronDown, Cpu, Gpu, MemoryStick, Plus, RefreshCw, Server, Trash2, Upload, Webcam } from 'lucide-react';
+import { AlertCircle, Boxes, Check, CheckCircle2, Copy, Cpu, Gpu, MemoryStick, MoreVertical, Plus, RefreshCw, Server, Trash2, Upload, Webcam } from 'lucide-react';
 import { Badge, Button, EmptyState, Input, Label, Modal, SectionLabel, Select, StatCard, StatusChip, Textarea, WellLitHeader } from './ui';
 
 async function request(path, options = {}) {
@@ -23,12 +23,6 @@ function syncSession(payload) {
     }
 }
 
-function formatDate(value) {
-    if (!value) return '—';
-    const date = new Date(value);
-    return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
-}
-
 function formatBytes(bytes) {
     if (!bytes || Number.isNaN(Number(bytes))) return '0 B';
     const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'];
@@ -48,10 +42,45 @@ function formatCores(value) {
 }
 
 function statusTone(status) {
-    if (status === 'ready') return 'success';
-    if (status === 'progressing') return 'warning';
-    if (status === 'failed') return 'danger';
-    return 'neutral';
+    switch (status) {
+        case 'ready':
+        case 'external':
+            return 'success';
+        case 'installing':
+        case 'progressing':
+        case 'absent':
+            return 'warning';
+        case 'degraded':
+        case 'unreachable':
+        case 'failed':
+            return 'danger';
+        default:
+            return 'neutral';
+    }
+}
+
+function deploymentChip(status) {
+    switch (status) {
+        case 'ready':
+            return { status: 'ready', label: 'Ready' };
+        case 'failed':
+            return { status: 'failed', label: 'Failed' };
+        case 'cancelled':
+            return { status: 'failed', label: 'Cancelled' };
+        case 'deploying':
+            return { status: 'installing', label: 'Deploying' };
+        case 'rendering':
+            return { status: 'installing', label: 'Rendering' };
+        case 'queued':
+            return { status: 'pending', label: 'Queued' };
+        case 'stopped':
+            return { status: 'neutral', label: 'Stopped' };
+        case 'cleaned':
+        case 'cleaned_up':
+            return { status: 'neutral', label: 'Cleaned' };
+        default:
+            return { status: 'neutral', label: status || 'Unknown' };
+    }
 }
 
 export default function OptimizationClusterOverview({ onNavigate, onNavigateBack, onToggleMobileNav }) {
@@ -69,6 +98,8 @@ export default function OptimizationClusterOverview({ onNavigate, onNavigateBack
     const [deleteTarget, setDeleteTarget] = useState(null);
     const [deleting, setDeleting] = useState(false);
     const [deleteError, setDeleteError] = useState('');
+    const [deployments, setDeployments] = useState([]);
+    const [copiedEndpoint, setCopiedEndpoint] = useState('');
 
     const loadClusters = async (preferredId) => {
         try {
@@ -104,6 +135,22 @@ export default function OptimizationClusterOverview({ onNavigate, onNavigateBack
                 if (!cancelled) { setOverview(payload); setError(''); }
             } catch (nextError) {
                 if (!cancelled) setError(nextError.message);
+            }
+        };
+        poll();
+        const interval = window.setInterval(poll, 5000);
+        return () => { cancelled = true; window.clearInterval(interval); };
+    }, [selectedId]);
+
+    useEffect(() => {
+        if (!selectedId) { setDeployments([]); return undefined; }
+        let cancelled = false;
+        const poll = async () => {
+            try {
+                const payload = await request(`/api/v1/deployments/cluster/${encodeURIComponent(selectedId)}`);
+                if (!cancelled) setDeployments(Array.isArray(payload) ? payload : []);
+            } catch {
+                if (!cancelled) setDeployments([]);
             }
         };
         poll();
@@ -176,8 +223,29 @@ export default function OptimizationClusterOverview({ onNavigate, onNavigateBack
     const kubernetes = overview?.kubernetes || {};
     const components = kubernetes.components || {};
     const nodes = kubernetes.nodes || [];
-    const namespaces = kubernetes.namespaces || [];
     const hardware = kubernetes.hardware || {};
+    const availableDeployments = deployments.filter((deployment) => deployment.status === 'ready');
+    const deploymentGroups = availableDeployments.reduce((acc, deployment) => {
+        const namespace = deployment.namespace || 'Pending';
+        (acc[namespace] || (acc[namespace] = [])).push(deployment);
+        return acc;
+    }, {});
+    const copyEndpoint = async (value) => {
+        try {
+            await navigator.clipboard.writeText(value);
+        } catch {
+            const textarea = document.createElement('textarea');
+            textarea.value = value;
+            textarea.style.position = 'fixed';
+            textarea.style.opacity = '0';
+            document.body.appendChild(textarea);
+            textarea.select();
+            document.execCommand('copy');
+            textarea.remove();
+        }
+        setCopiedEndpoint(value);
+        window.setTimeout(() => setCopiedEndpoint((current) => (current === value ? '' : current)), 2000);
+    };
     const nodesReady = nodes.filter((node) => node.ready).length;
     const nodesTotal = nodes.length;
     const nodesTone = nodesTotal === 0 ? 'neutral' : nodesReady === nodesTotal ? 'success' : 'danger';
@@ -192,9 +260,10 @@ export default function OptimizationClusterOverview({ onNavigate, onNavigateBack
     const filteredClusters = searchQuery
         ? clusters.filter((cluster) => (cluster.name || '').toLowerCase().includes(searchQuery))
         : clusters;
+    const orderedClusters = [...filteredClusters].sort((a, b) => (a.id === selectedId ? -1 : b.id === selectedId ? 1 : 0));
 
     return (
-        <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col items-center pt-16 md:pl-24 w-full font-sans relative overflow-hidden bg-[radial-gradient(#334155_1.2px,transparent_1.2px)] bg-[size:24px_24px] bg-repeat">
+        <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col items-center pt-16 w-full font-sans relative overflow-hidden bg-[radial-gradient(#334155_1.2px,transparent_1.2px)] bg-[size:24px_24px] bg-repeat">
             <div className="absolute top-0 -left-1/4 w-1/2 h-1/2 bg-cyan-600/20 rounded-full blur-3xl pointer-events-none animate-pulse" />
             <div className="absolute bottom-0 -right-1/4 w-1/2 h-1/2 bg-emerald-600/20 rounded-full blur-3xl pointer-events-none animate-pulse" style={{ animationDelay: '2s' }} />
 
@@ -211,125 +280,92 @@ export default function OptimizationClusterOverview({ onNavigate, onNavigateBack
                 }
             />
 
-            <main className="w-full max-w-7xl px-6 py-8 flex flex-col space-y-6 z-10 relative">
-                <section className="relative overflow-hidden border border-slate-800/80 rounded-2xl bg-gradient-to-br from-slate-900/90 via-slate-900/50 to-slate-950/90 p-6 shadow-2xl backdrop-blur-xl group transition-all duration-500 hover:border-cyan-500/30">
-                    <div className="absolute -top-24 -right-24 w-64 h-64 bg-cyan-500/10 rounded-full blur-3xl group-hover:bg-cyan-500/20 transition-all duration-700 pointer-events-none" />
-                    <div className="relative flex flex-col gap-6">
-                        <div className="flex flex-col justify-between gap-5 lg:flex-row lg:items-start">
-                            <div className="min-w-0">
-                                <SectionLabel>Overview</SectionLabel>
-                                <div className="flex items-start gap-4">
-                                    <div className="hidden sm:flex h-12 w-12 shrink-0 items-center justify-center rounded-xl border border-cyan-500/20 bg-cyan-500/10 shadow-[0_0_24px_rgba(34,211,238,0.08)]">
-                                        <Server className="h-6 w-6 text-cyan-300" />
-                                    </div>
-                                    <div>
-                                        <h1 className="text-xl font-bold tracking-tight text-white">Cluster overview</h1>
-                                        <p className="mt-1 text-sm text-slate-400">Manage clusters and their Kubernetes resources.</p>
-                                    </div>
-                                </div>
+            <main className="w-full px-6 py-8 z-10 relative">
+                <div className="grid gap-6 lg:grid-cols-[320px_1fr]">
+                    <aside className="space-y-6">
+                        <section className="relative overflow-hidden border border-slate-800/80 rounded-2xl bg-gradient-to-br from-slate-900/90 via-slate-900/50 to-slate-950/90 p-6 shadow-2xl backdrop-blur-xl">
+                            <div className="flex items-center gap-2 text-cyan-400 font-semibold text-xs mb-3">
+                                <Upload size={16} />
+                                <span className="tracking-wide">Target cluster</span>
                             </div>
-                            <div className="w-full sm:w-96 shrink-0 rounded-2xl border-2 border-dashed border-slate-800 bg-slate-950/40 p-5 transition-all hover:border-cyan-500/50">
-                                <div className="flex items-center gap-2 text-cyan-400 font-semibold text-xs mb-3">
-                                    <Upload size={16} />
-                                    <span className="tracking-wide">Target cluster</span>
-                                </div>
-                                <div className="flex items-center gap-2">
-                                    <Select
-                                        id="overview-cluster"
-                                        value={selectedId}
-                                        onChange={(event) => setSelectedId(event.target.value)}
-                                        disabled={!readyClusters.length}
-                                        className="flex-1"
-                                    >
-                                        {!readyClusters.length && <option value="">No ready clusters</option>}
-                                        {readyClusters.map((cluster) => (
-                                            <option key={cluster.id} value={cluster.id}>{cluster.name || cluster.id}</option>
-                                        ))}
-                                    </Select>
-                                    <Button
-                                        variant="primary"
-                                        size="md"
-                                        className="shrink-0 bg-gradient-to-r from-cyan-600 to-blue-600 hover:from-cyan-500 hover:to-blue-500 text-white border-none shadow-md"
-                                        disabled={!selectedId}
-                                        onClick={() => onNavigate?.('optimization-deploy')}
-                                    >
-                                        Plan &amp; Deploy
-                                    </Button>
-                                </div>
+                            <div className="flex flex-col gap-2">
+                                <Select
+                                    id="overview-cluster"
+                                    value={selectedId}
+                                    onChange={(event) => setSelectedId(event.target.value)}
+                                    disabled={!readyClusters.length}
+                                >
+                                    {!readyClusters.length && <option value="">No ready clusters</option>}
+                                    {readyClusters.map((cluster) => (
+                                        <option key={cluster.id} value={cluster.id}>{cluster.name || cluster.id}</option>
+                                    ))}
+                                </Select>
+                                <Button
+                                    variant="primary"
+                                    size="md"
+                                    className="shrink-0 bg-gradient-to-r from-cyan-600 to-blue-600 hover:from-cyan-500 hover:to-blue-500 text-white border-none shadow-md"
+                                    disabled={!selectedId}
+                                    onClick={() => onNavigate?.('optimization-deploy')}
+                                >
+                                    Plan &amp; Deploy
+                                </Button>
                             </div>
-                        </div>
-
-                    </div>
-                </section>
-
-                {error && (
-                    <div role="alert" className="rounded-2xl border border-red-500/30 bg-red-500/10 px-5 py-4 text-sm text-red-300 flex items-start gap-2">
-                        <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
-                        <span>{error}</span>
-                    </div>
-                )}
+                        </section>
 
                 <section className="relative overflow-hidden border border-slate-800/80 rounded-2xl bg-gradient-to-br from-slate-900/90 via-slate-900/50 to-slate-950/90 shadow-2xl backdrop-blur-xl">
                     <div className="relative p-6">
-                        <div className="flex items-center justify-between gap-4">
-                            <SectionLabel>Clusters</SectionLabel>
-                            <div className="flex flex-wrap items-center gap-2">
-                                <Input
-                                    value={clusterSearch}
-                                    onChange={(event) => setClusterSearch(event.target.value)}
-                                    placeholder="Search cluster name…"
-                                    aria-label="Search clusters by name"
-                                    className="w-44"
-                                />
-                                <Button size="sm" onClick={openCreate}><Plus size={14} />Create cluster</Button>
-                            </div>
+                        <SectionLabel>Clusters</SectionLabel>
+                        <div className="mt-3 flex items-center gap-2">
+                            <Input
+                                value={clusterSearch}
+                                onChange={(event) => setClusterSearch(event.target.value)}
+                                placeholder="Search cluster name…"
+                                aria-label="Search clusters by name"
+                                className="flex-1 py-1.5 text-xs"
+                            />
+                            <Button size="sm" onClick={openCreate}><Plus size={14} />Add</Button>
                         </div>
                         {!clusters.length && !clustersLoading ? (
                             <EmptyState
                                 icon={<Server size={28} />}
                                 title="No clusters yet"
                                 message="Upload a kubeconfig to manage your first cluster."
-                                action={<Button size="sm" onClick={openCreate}><Plus size={14} />Create cluster</Button>}
+                                action={<Button size="sm" onClick={openCreate}><Plus size={14} />Add</Button>}
                             />
                         ) : !filteredClusters.length ? (
                             <p className="mt-4 rounded-xl border border-slate-800/60 bg-slate-950/40 px-5 py-6 text-center text-sm text-slate-500">
                                 No clusters match “{clusterSearch.trim()}”.
                             </p>
                         ) : (
-                            <div className="mt-2 overflow-x-auto rounded-xl border border-slate-800/60">
-                                <table className="w-full min-w-[44rem] text-left text-sm">
-                                    <thead className="bg-slate-950/60 text-slate-400">
-                                        <tr>
-                                            <th className="px-5 py-3 text-[10px] font-semibold uppercase tracking-wider">Cluster</th>
-                                            <th className="px-5 py-3 text-[10px] font-semibold uppercase tracking-wider">Status</th>
-                                            <th className="px-5 py-3 text-[10px] font-semibold uppercase tracking-wider">Description</th>
-                                            <th className="px-5 py-3 text-[10px] font-semibold uppercase tracking-wider">Created</th>
-                                            <th className="px-5 py-3 text-[10px] font-semibold uppercase tracking-wider text-right">Actions</th>
-                                        </tr>
-                                    </thead>
-                                    <tbody className="divide-y divide-slate-800/70">
-                                        {filteredClusters.map((cluster) => (
-                                            <tr key={cluster.id} className="transition-colors hover:bg-slate-800/40">
-                                                <td className="px-5 py-3">
-                                                    <span className="font-medium text-slate-200">{cluster.name}</span>
-                                                    {cluster.id === selectedId && <span className="ml-2 text-[10px] font-bold uppercase tracking-wider text-cyan-400">Selected</span>}
-                                                </td>
-                                                <td className="px-5 py-3"><StatusChip status={cluster.ready ? 'ready' : 'failed'} label={cluster.ready ? 'Ready' : 'Not ready'} /></td>
-                                                <td className="px-5 py-3 text-slate-400">{cluster.description || '—'}</td>
-                                                <td className="px-5 py-3 text-xs text-slate-400">{formatDate(cluster.createdAt)}</td>
-                                                <td className="px-5 py-3 text-right">
+                            <div className="mt-4 space-y-2">
+                                {orderedClusters.map((cluster) => {
+                                    const isSelected = cluster.id === selectedId;
+                                    return (
+                                        <div
+                                            key={cluster.id}
+                                            role="button"
+                                            tabIndex={0}
+                                            onClick={() => setSelectedId(cluster.id)}
+                                            onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); setSelectedId(cluster.id); } }}
+                                            className={`cursor-pointer rounded-xl border transition-all p-3 ${isSelected ? 'bg-slate-800 border-cyan-500 shadow-md shadow-cyan-950/50 text-white' : 'bg-slate-950/50 border-slate-800/80 text-slate-300 hover:bg-slate-800/60 hover:border-slate-700'}`}
+                                        >
+                                            <div className="flex items-center justify-between gap-3">
+                                                <span className="font-bold text-xs font-sans text-slate-100 truncate" title={cluster.description || cluster.name}>{cluster.name}</span>
+                                                <div className="flex items-center gap-2 shrink-0">
+                                                    <StatusChip status={cluster.ready ? 'ready' : 'failed'} label={cluster.ready ? 'Ready' : 'Not ready'} />
                                                     <button
                                                         type="button"
                                                         onClick={(event) => {
+                                                            event.stopPropagation();
                                                             const rect = event.currentTarget.getBoundingClientRect();
                                                             setOpenActions((current) => (current?.id === cluster.id ? null : { id: cluster.id, top: rect.bottom, right: window.innerWidth - rect.right }));
                                                         }}
-                                                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700/70 bg-slate-900/40 px-2.5 py-1.5 text-xs text-slate-300 hover:bg-slate-800/60 transition-colors"
+                                                        className="inline-flex items-center justify-center rounded-lg border border-slate-700/70 bg-slate-900/40 p-1.5 text-slate-300 hover:bg-slate-800/60 transition-colors"
                                                         aria-haspopup="menu"
                                                         aria-expanded={openActions?.id === cluster.id}
+                                                        aria-label="Actions"
                                                     >
-                                                        Actions
-                                                        <ChevronDown size={13} className={`transition-transform ${openActions?.id === cluster.id ? 'rotate-180' : ''}`} />
+                                                        <MoreVertical size={15} />
                                                     </button>
                                                     {openActions?.id === cluster.id && createPortal(
                                                         <>
@@ -362,30 +398,42 @@ export default function OptimizationClusterOverview({ onNavigate, onNavigateBack
                                                         </>,
                                                         document.body
                                                     )}
-                                                </td>
-                                            </tr>
-                                        ))}
-                                    </tbody>
-                                </table>
+                                                </div>
+                                            </div>
+                                        </div>
+                                    );
+                                })}
                             </div>
                         )}
                     </div>
                 </section>
+                    </aside>
+                    <div className="space-y-6 min-w-0">
+                {error && (
+                    <div role="alert" className="rounded-2xl border border-red-500/30 bg-red-500/10 px-5 py-4 text-sm text-red-300 flex items-start gap-2">
+                        <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" />
+                        <span>{error}</span>
+                    </div>
+                )}
 
                 {selectedId && <>
-                    <section className="grid gap-3 md:grid-cols-2 xl:grid-cols-4 xl:grid-rows-2">
-                        <StatCard compact icon={<Server size={16} />} title="Selected cluster" value={selectedCluster?.name || selectedId} details={[{ label: 'ID', value: selectedId }]} className="md:col-span-2 xl:col-span-1 xl:row-span-2 h-full" />
-                        <StatCard compact icon={<Server size={16} />} title="Nodes" value={`${nodesReady}/${nodesTotal}`} tone={nodesTone} className="h-full" />
-                        <StatCard compact icon={<Cpu size={16} />} title="CPU" value={`${formatCores(hardware.cpuCores)} cores`} tone={cpuTone} className="h-full" />
-                        <StatCard compact icon={<MemoryStick size={16} />} title="Memory" value={formatBytes(hardware.memoryBytes)} tone={memoryTone} className="h-full" />
-                        <StatCard compact icon={<Gpu size={16} />} title="GPU" value={hardware.gpuCount ?? 0} tone={gpuTone} className="h-full" />
-                        <StatCard compact icon={<CheckCircle2 size={16} />} title="Intel device plugin" value={`${components.intelDevicePlugin?.ready ?? 0}/${components.intelDevicePlugin?.desired ?? 0}`} tone={pluginTone} className="h-full" aside={components.intelDevicePlugin?.status && <StatusChip status={components.intelDevicePlugin.status} />} />
-                        <StatCard compact icon={<CheckCircle2 size={16} />} title="Monitoring" value={`${components.monitoring?.ready ?? 0}/${components.monitoring?.desired ?? 0}`} tone={monitoringTone} className="h-full" aside={components.monitoring?.status && <StatusChip status={components.monitoring.status} />} />
+                    <section className="flex flex-col gap-3">
+                        <StatCard compact icon={<Server size={16} />} title={null} value={selectedCluster?.name || selectedId} tone="info" className="w-full border-cyan-500/40 bg-gradient-to-br from-cyan-600/25 via-slate-900/80 to-slate-950 shadow-[0_0_25px_rgba(6,182,212,0.25)]">
+                            {selectedCluster?.description && <p className="mt-1 text-xs text-cyan-100/80">{selectedCluster.description}</p>}
+                        </StatCard>
+                        <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
+                            <StatCard compact icon={<Server size={16} />} title="Workers" value={`${nodesReady}/${nodesTotal}`} tone={nodesTone} className="h-full" />
+                            <StatCard compact icon={<Cpu size={16} />} title="CPU" value={`${formatCores(hardware.cpuCores)} cores`} tone={cpuTone} className="h-full" />
+                            <StatCard compact icon={<MemoryStick size={16} />} title="Memory" value={formatBytes(hardware.memoryBytes)} tone={memoryTone} className="h-full" />
+                            <StatCard compact icon={<Gpu size={16} />} title="GPU" value={hardware.gpuCount ?? 0} tone={gpuTone} className="h-full" />
+                            <StatCard compact icon={<CheckCircle2 size={16} />} title="Intel device plugin" value={`${components.intelDevicePlugin?.ready ?? 0}/${components.intelDevicePlugin?.desired ?? 0}`} tone={pluginTone} className="h-full" aside={components.intelDevicePlugin?.status && <StatusChip status={components.intelDevicePlugin.status} />} />
+                            <StatCard compact icon={<CheckCircle2 size={16} />} title="Monitoring" value={`${components.monitoring?.ready ?? 0}/${components.monitoring?.desired ?? 0}`} tone={monitoringTone} className="h-full" aside={components.monitoring?.status && <StatusChip status={components.monitoring.status} />} />
+                        </div>
                     </section>
 
                     <section className="relative overflow-hidden border border-slate-800/80 rounded-2xl bg-gradient-to-br from-slate-900/90 via-slate-900/50 to-slate-950/90 shadow-2xl backdrop-blur-xl">
                         <div className="relative p-6">
-                            <SectionLabel>Kubernetes nodes</SectionLabel>
+                            <SectionLabel>Workers</SectionLabel>
                             <div className="mt-2 overflow-x-auto rounded-xl border border-slate-800/60">
                                 <table className="w-full min-w-[52rem] text-left text-sm">
                                     <thead className="bg-slate-950/60 text-slate-400">
@@ -414,50 +462,74 @@ export default function OptimizationClusterOverview({ onNavigate, onNavigateBack
                                     </tbody>
                                 </table>
                             </div>
-                            {!nodes.length && <p className="px-5 py-5 text-sm text-slate-500">No Kubernetes nodes reported.</p>}
+                            {!nodes.length && <p className="px-5 py-5 text-sm text-slate-500">No workers reported.</p>}
                         </div>
                     </section>
 
                     <section className="relative overflow-hidden border border-slate-800/80 rounded-2xl bg-gradient-to-br from-slate-900/90 via-slate-900/50 to-slate-950/90 shadow-2xl backdrop-blur-xl">
                         <div className="relative p-6">
-                            <SectionLabel>Deployments</SectionLabel>
-                            <p className="mt-1 text-xs text-slate-500">Namespaces beginning with <code className="font-mono text-[11px] text-cyan-300">llm-d-bench-</code></p>
-                            {!namespaces.length ? (
-                                <p className="p-5 text-sm text-slate-500">No llm-d-bench namespaces found on this cluster.</p>
+                            <SectionLabel>Available deployments</SectionLabel>
+                            {!availableDeployments.length ? (
+                                <EmptyState
+                                    className="bg-slate-900/40 border border-slate-800/80 rounded-2xl backdrop-blur-sm mt-4"
+                                    icon={
+                                        <div className="p-3 bg-cyan-500/10 border border-cyan-500/20 text-cyan-400 rounded-full">
+                                            <Boxes className="w-8 h-8" />
+                                        </div>
+                                    }
+                                    title="No available deployments"
+                                    message="Ready deployments for this cluster will appear here once a deploy completes."
+                                />
                             ) : (
-                                <div className="mt-3 divide-y divide-slate-800/70">
-                                    {namespaces.map((namespace) => (
-                                        <article key={namespace.name} className="py-5 first:pt-0">
+                                <div className="mt-2 space-y-4">
+                                    {Object.entries(deploymentGroups).map(([namespace, items]) => (
+                                        <article key={namespace}>
                                             <div className="flex flex-wrap items-center justify-between gap-2">
-                                                <h3 className="font-mono text-sm text-slate-200">{namespace.name}</h3>
-                                                <Badge tone="success" size="sm">{namespace.ready} ready replica{namespace.ready === 1 ? '' : 's'}</Badge>
+                                                <h3 className="font-mono text-sm text-slate-200">{namespace}</h3>
+                                                <Badge tone="success" size="sm">{items.length} deployment{items.length === 1 ? '' : 's'}</Badge>
                                             </div>
-                                            {namespace.deployments.length ? (
-                                                <div className="mt-3 overflow-x-auto">
-                                                    <table className="w-full min-w-[28rem] text-left text-xs">
-                                                        <thead className="text-slate-500">
-                                                            <tr>
-                                                                <th className="pb-2 text-[10px] font-semibold uppercase tracking-wider">Deployment</th>
-                                                                <th className="pb-2 text-[10px] font-semibold uppercase tracking-wider">Desired</th>
-                                                                <th className="pb-2 text-[10px] font-semibold uppercase tracking-wider">Ready</th>
-                                                                <th className="pb-2 text-[10px] font-semibold uppercase tracking-wider">Available</th>
-                                                            </tr>
-                                                        </thead>
-                                                        <tbody className="divide-y divide-slate-800/70">
-                                                            {namespace.deployments.map((deployment) => (
-                                                                <tr key={deployment.name}>
-                                                                    <td className="py-2 font-mono text-slate-200">{deployment.name}</td>
-                                                                    <td className="py-2 text-slate-400">{deployment.desired}</td>
-                                                                    <td className="py-2 text-emerald-400">{deployment.ready}</td>
-                                                                    <td className="py-2 text-slate-400">{deployment.available}</td>
+                                            <div className="mt-2 overflow-x-auto rounded-xl border border-slate-800/60">
+                                                <table className="w-full min-w-[40rem] text-left text-sm">
+                                                    <thead className="bg-slate-950/60 text-slate-400">
+                                                        <tr>
+                                                            <th className="px-5 py-3 text-[10px] font-semibold uppercase tracking-wider">Deployment</th>
+                                                            <th className="px-5 py-3 text-[10px] font-semibold uppercase tracking-wider">Status</th>
+                                                            <th className="px-5 py-3 text-[10px] font-semibold uppercase tracking-wider">Replicas</th>
+                                                            <th className="px-5 py-3 text-[10px] font-semibold uppercase tracking-wider">Endpoint</th>
+                                                        </tr>
+                                                    </thead>
+                                                    <tbody className="divide-y divide-slate-800/70">
+                                                        {items.map((deployment) => {
+                                                            const chip = deploymentChip(deployment.status);
+                                                            return (
+                                                                <tr key={`${deployment.run_id}-${deployment.case_id}`} className="transition-colors hover:bg-slate-800/40">
+                                                                    <td className="px-5 py-3 font-mono text-xs text-slate-200">{deployment.name || deployment.guide || '—'}</td>
+                                                                    <td className="px-5 py-3"><StatusChip status={chip.status} label={chip.label} /></td>
+                                                                    <td className="px-5 py-3 text-slate-400">{deployment.replicas ?? '—'}</td>
+                                                                    <td className="px-5 py-3">
+                                                                        {deployment.endpoint ? (
+                                                                            <div className="flex items-center gap-2">
+                                                                                <span className="min-w-0 max-w-[14rem] truncate font-mono text-xs text-slate-300" title={deployment.endpoint}>{deployment.endpoint}</span>
+                                                                                <button
+                                                                                    type="button"
+                                                                                    onClick={() => copyEndpoint(deployment.endpoint)}
+                                                                                    className="inline-flex shrink-0 items-center gap-1 rounded-md border border-slate-700 px-2 py-1 text-[10px] font-medium text-slate-300 transition-colors hover:border-emerald-500/40 hover:text-slate-100"
+                                                                                    title="Copy endpoint"
+                                                                                >
+                                                                                    {copiedEndpoint === deployment.endpoint ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                                                                                    {copiedEndpoint === deployment.endpoint ? 'Copied' : 'Copy'}
+                                                                                </button>
+                                                                            </div>
+                                                                        ) : (
+                                                                            <span className="text-slate-500">—</span>
+                                                                        )}
+                                                                    </td>
                                                                 </tr>
-                                                            ))}
-                                                        </tbody>
-                                                    </table>
-                                                </div>
-                                            ) : (
-                                                <p className="mt-2 text-xs text-slate-500">No deployments in this namespace.</p>
-                                            )}
+                                                            );
+                                                        })}
+                                                    </tbody>
+                                                </table>
+                                            </div>
                                         </article>
                                     ))}
                                 </div>
@@ -465,11 +537,13 @@ export default function OptimizationClusterOverview({ onNavigate, onNavigateBack
                         </div>
                     </section>
                 </>}
+                    </div>
+                </div>
 
         <Modal
             isOpen={showCreate}
             onClose={() => setShowCreate(false)}
-            title="Create cluster"
+            title="Add an existing k8s cluster"
             size="md"
             footer={<>
                 <Button variant="secondary" onClick={() => setShowCreate(false)}>Cancel</Button>

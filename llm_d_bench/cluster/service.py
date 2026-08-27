@@ -7,7 +7,6 @@ import json
 import os
 import re
 import shutil
-from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
@@ -16,7 +15,10 @@ import yaml
 from llm_d_bench.cluster import registry, sessions
 from llm_d_bench.cluster.errors import ClusterOverviewError
 from llm_d_bench.cluster.settings import cluster_settings
-from llm_d_bench.utils.shell import CommandResult, run_sync
+from llm_d_bench.monitoring.cluster_stack.discovery import discover_cluster_stack
+from llm_d_bench.monitoring.cluster_stack.errors import ClusterStackError
+from llm_d_bench.utils.kubernetes import run_kubectl, scoped_runner
+from llm_d_bench.utils.shell import CommandResult
 
 
 def _int(value: Any, default: int = 0) -> int:
@@ -34,22 +36,13 @@ def _coalesce_number(*values: Any) -> int:
     return 0
 
 
-async def run_kubectl(args: list[str], kubeconfig: Path | None = None, timeout: int = 30) -> CommandResult:
-    """Run ``kubectl`` against the given kubeconfig (or the ambient context)."""
-    argv = ["kubectl"]
-    if kubeconfig is not None:
-        argv += ["--kubeconfig", str(kubeconfig)]
-    argv += args
-    return await asyncio.to_thread(run_sync, argv, timeout=timeout)
-
-
 async def cluster_is_ready(cluster: registry.Cluster) -> bool:
     """Probe a cluster's API server to determine whether it is reachable/ready."""
     kubeconfig = registry.kubeconfig_path(cluster.id)
     if not kubeconfig.is_file():
         return False
     try:
-        result = await run_kubectl(["get", "--raw=/readyz"], kubeconfig, timeout=5)
+        result = await run_kubectl(["get", "--raw=/readyz"], cluster_id=cluster.id, timeout=5)
     except (FileNotFoundError, TimeoutError):
         return False
     return result.returncode == 0 and "ok" in (result.stdout or "").lower()
@@ -89,6 +82,7 @@ def namespace_summary(namespaces: list[Any], deployments: list[Any]) -> list[dic
 
 
 def component_status(resources: list[Any]) -> dict[str, Any]:
+    """Summarize the Intel GPU device plugin / resource driver workloads."""
     items: list[Any] = []
     for resource in resources:
         if isinstance(resource, dict) and isinstance(resource.get("items"), list):
@@ -123,21 +117,39 @@ def component_status(resources: list[Any]) -> dict[str, Any]:
         return {"installed": len(matches) > 0, "ready": ready, "desired": desired, "status": status}
 
     intel_pattern = re.compile(r"intel.*(gpu|device|resource).*plugin|intel-gpu-resource-driver", re.IGNORECASE)
-    monitoring_pattern = re.compile(r"prometheus|grafana|alertmanager", re.IGNORECASE)
 
     def is_intel_plugin(item: Any) -> bool:
         name = str((item.get("metadata") or {}).get("name") or "")
         namespace = str((item.get("metadata") or {}).get("namespace") or "")
         return bool(intel_pattern.search(f"{namespace}/{name}"))
 
-    def is_monitoring(item: Any) -> bool:
-        name = str((item.get("metadata") or {}).get("name") or "")
-        namespace = str((item.get("metadata") or {}).get("namespace") or "")
-        return namespace == "llm-d-monitoring" and bool(monitoring_pattern.search(name))
+    return {"intelDevicePlugin": summarize(matching(is_intel_plugin))}
 
+
+_MONITORING_NAMESPACE = "llm-d-monitoring"
+
+
+async def monitoring_component(cluster: registry.Cluster) -> dict[str, Any]:
+    """Monitoring stack summary consistent with the observability panel.
+
+    Reuses ``discover_cluster_stack`` (the same discovery the Cluster
+    infrastructure observability panel runs) so the Cluster overview reports the
+    same overall status and ready/desired component counts, instead of a separate
+    name-based heuristic.
+    """
+    try:
+        snapshot = await discover_cluster_stack(_MONITORING_NAMESPACE, scoped_runner(cluster.id))
+    except (ClusterStackError, FileNotFoundError, TimeoutError):
+        return {"installed": False, "ready": 0, "desired": 0, "status": "unreachable"}
+    components = snapshot.components or []
+    # Match the observability panel's "Ready components" metric: components whose
+    # status is ready/external out of the total discovered component set.
+    ready = sum(1 for component in components if component.status in {"ready", "external"})
     return {
-        "intelDevicePlugin": summarize(matching(is_intel_plugin)),
-        "monitoring": summarize(matching(is_monitoring)),
+        "installed": snapshot.status not in {"absent", "unreachable", "unsupported"},
+        "ready": ready,
+        "desired": len(components),
+        "status": snapshot.status,
     }
 
 
@@ -151,8 +163,28 @@ def list_clusters() -> list[registry.Cluster]:
 def delete_cluster(cluster_id: str) -> None:
     """Delete a cluster and any deploy session registered against it."""
     registry.require_cluster(cluster_id)
+    if _has_available_deployments(cluster_id):
+        raise ClusterOverviewError(
+            "This cluster still has available deployments; clean them up before deleting the cluster.",
+            status_code=409,
+            code="cluster_has_available_deployments",
+        )
     sessions.close_session_for_server(cluster_id)
     registry.delete_cluster(cluster_id)
+
+
+def _has_available_deployments(cluster_id: str) -> bool:
+    """Return True when the cluster has any deployment still in the ready state."""
+    # Lazy imports avoid a circular dependency (deploy.application imports llm_d_bench.cluster).
+    from llm_d_bench.deploy.application import deployment_run_manager
+    from llm_d_bench.deploy.contracts import DeploymentCaseStatus
+
+    for run in deployment_run_manager.store.list_runs():
+        if str(run.provenance.get("cluster_server_id") or "") != cluster_id:
+            continue
+        if any(case.status == DeploymentCaseStatus.READY for case in run.cases):
+            return True
+    return False
 
 
 def create_cluster(name: str, description: str, kubeconfig_text: str) -> tuple[registry.Cluster, sessions.ClusterSession]:
@@ -273,17 +305,60 @@ def _gpu_count(capacity: dict[str, Any]) -> int:
     return total
 
 
-def _node_summary(node: dict[str, Any]) -> dict[str, Any]:
+_GPU_DRIVER = "gpu.intel.com"
+
+
+def _resource_slice_gpu_counts(slices: list[dict[str, Any]]) -> dict[str, int]:
+    """Map node name -> GPU device count from Intel GPU DRA ResourceSlices.
+
+    On DRA-managed clusters the GPUs are not exposed as node extended resources
+    (``status.capacity`` is empty), so the device count must be read from the
+    ``resource.k8s.io`` ResourceSlice objects published by the ``gpu.intel.com``
+    driver instead. Each entry in ``spec.devices`` is one schedulable GPU.
+    """
+    counts: dict[str, int] = {}
+    for item in slices:
+        spec = item.get("spec") or {}
+        if spec.get("driver") != _GPU_DRIVER:
+            continue
+        node_name = str(spec.get("nodeName") or "").strip()
+        if not node_name:
+            continue
+        device_count = len(spec.get("devices") or [])
+        counts[node_name] = counts.get(node_name, 0) + device_count
+    return counts
+
+
+def _node_summary(node: dict[str, Any], resource_slice_counts: dict[str, int] | None = None) -> dict[str, Any]:
     metadata = node.get("metadata") or {}
+    name = str(metadata.get("name") or "unknown")
     labels = metadata.get("labels") or {}
+    is_control_plane = (
+        "node-role.kubernetes.io/control-plane" in labels
+        or "node-role.kubernetes.io/master" in labels
+    )
+    # A control-plane node is treated as a worker too when it is not tainted
+    # with NoSchedule, because workloads (incl. GPU jobs) still schedule on it.
+    # This covers single-node/kind clusters where the control plane doubles as
+    # the sole worker.
+    taints = (node.get("spec") or {}).get("taints") or []
+    control_plane_no_schedule = any(
+        taint.get("key") in ("node-role.kubernetes.io/control-plane", "node-role.kubernetes.io/master")
+        and taint.get("effect") == "NoSchedule"
+        for taint in taints
+    )
+    role = "control-plane" if (is_control_plane and control_plane_no_schedule) else "worker"
     status = node.get("status") or {}
     node_info = status.get("nodeInfo") or {}
     conditions = status.get("conditions") or []
     capacity = status.get("capacity") or {}
     gpu_label = str(labels.get(_INTEL_GPU_LABEL) or "").lower() == "true"
-    gpu_count = _gpu_count(capacity)
+    # GPUs may be exposed as extended resources (plugin mode) or via DRA
+    # ResourceSlices; take the larger so neither access mode is double-counted.
+    gpu_count = max(_gpu_count(capacity), (resource_slice_counts or {}).get(name, 0))
     return {
-        "name": str(metadata.get("name") or "unknown"),
+        "name": name,
+        "role": role,
         "version": str(node_info.get("kubeletVersion") or "unknown"),
         "osImage": str(node_info.get("osImage") or "unknown"),
         "ready": any(condition.get("type") == "Ready" and condition.get("status") == "True" for condition in conditions),
@@ -345,13 +420,15 @@ async def build_overview(cluster: registry.Cluster) -> dict[str, Any]:
     kubeconfig = registry.kubeconfig_path(cluster.id)
     if not kubeconfig.is_file():
         raise ClusterOverviewError("Cluster kubeconfig is not readable", status_code=409, code="cluster_kubeconfig_missing")
-    nodes_result, namespaces_result, deployments_result, components_result, pods_result, claims_result = await asyncio.gather(
-        run_kubectl(["get", "nodes", "-o", "json"], kubeconfig),
-        run_kubectl(["get", "namespaces", "-o", "json"], kubeconfig),
-        run_kubectl(["get", "deployments", "-A", "-o", "json"], kubeconfig),
-        run_kubectl(["get", "daemonsets,deployments,statefulsets", "-A", "-o", "json"], kubeconfig),
-        run_kubectl(["get", "pods", "-A", "-o", "json"], kubeconfig),
-        run_kubectl(["get", "resourceclaims.resource.k8s.io", "-A", "-o", "json"], kubeconfig),
+    nodes_result, namespaces_result, deployments_result, components_result, pods_result, claims_result, slices_result, monitoring = await asyncio.gather(
+        run_kubectl(["get", "nodes", "-o", "json"], cluster_id=cluster.id, timeout=30),
+        run_kubectl(["get", "namespaces", "-o", "json"], cluster_id=cluster.id, timeout=30),
+        run_kubectl(["get", "deployments", "-A", "-o", "json"], cluster_id=cluster.id, timeout=30),
+        run_kubectl(["get", "daemonsets,deployments,statefulsets", "-A", "-o", "json"], cluster_id=cluster.id, timeout=30),
+        run_kubectl(["get", "pods", "-A", "-o", "json"], cluster_id=cluster.id, timeout=30),
+        run_kubectl(["get", "resourceclaims.resource.k8s.io", "-A", "-o", "json"], cluster_id=cluster.id, timeout=30),
+        run_kubectl(["get", "resourceslices.resource.k8s.io", "-o", "json"], cluster_id=cluster.id, timeout=30),
+        monitoring_component(cluster),
     )
     nodes = json_output(nodes_result, "kubectl get nodes").get("items") or []
     namespaces = [
@@ -361,13 +438,24 @@ async def build_overview(cluster: registry.Cluster) -> dict[str, Any]:
     ]
     deployments = json_output(deployments_result, "kubectl get deployments").get("items") or []
     components = component_status(json_output(components_result, "kubectl get cluster components").get("items") or [])
+    components["monitoring"] = monitoring
     pods = json_output(pods_result, "kubectl get pods").get("items") or []
     resource_claims = (
         json_output(claims_result, "kubectl get resource claims").get("items") or []
         if claims_result.returncode == 0
         else []
     )
-    node_summaries = [_node_summary(node) for node in nodes]
+    # ResourceSlice CRD is optional; treat "not found" as no DRA slices.
+    resource_slice_counts: dict[str, int] = {}
+    if slices_result.returncode == 0:
+        resource_slice_counts = _resource_slice_gpu_counts(
+            json_output(slices_result, "kubectl get resource slices").get("items") or []
+        )
+    node_summaries = [
+        summary
+        for summary in (_node_summary(node, resource_slice_counts) for node in nodes)
+        if summary.get("role") == "worker"
+    ]
     allocated_gpu_count = _active_gpu_allocations(pods, resource_claims)
     return {
         "components": components,

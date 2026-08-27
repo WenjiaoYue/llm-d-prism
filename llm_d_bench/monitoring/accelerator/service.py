@@ -2,13 +2,23 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
+from datetime import UTC, datetime
+
+import httpx
 
 from llm_d_bench.monitoring.cluster_stack import service as cluster_stack_service
-from llm_d_bench.utils.kubernetes import PortForwardError, ensure_port_forward, kubeconfig_environment
-from llm_d_bench.utils.shell import CommandRunner, ScopedCommandRunner
+from llm_d_bench.utils.kubernetes import (
+    PortForwardError,
+    create_namespace,
+    ensure_port_forward,
+    label_namespace,
+    list_resources,
+    namespace_exists,
+)
 
 from .errors import AcceleratorError
 from .models import (
@@ -19,6 +29,7 @@ from .models import (
     AcceleratorPreflightResponse,
     AcceleratorStatusResponse,
     GpuAccess,
+    HelmReleaseSummary,
     ObservabilityLink,
 )
 from .operations import AcceleratorOperationManager
@@ -29,15 +40,7 @@ _NAMESPACE = re.compile(r"^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?$")
 _DEFAULT_MONITORING_NAMESPACE = "llm-d-monitoring"
 _DEFAULT_MONITORING_RELEASE = "llmd"
 
-runner = CommandRunner()
 operations = AcceleratorOperationManager()
-
-
-def _runner(cluster_id: str | None) -> CommandRunner:
-    """Return a runner scoped to a cluster's kubeconfig (or the ambient runner)."""
-    if cluster_id is None:
-        return runner
-    return ScopedCommandRunner(kubeconfig_environment(cluster_id))
 
 
 def validate_namespace(value: str) -> str:
@@ -62,6 +65,19 @@ def capabilities() -> AcceleratorCapabilitiesResponse:
     return registry_capabilities()
 
 
+def _no_cluster_status(accelerator: str, namespace: str) -> AcceleratorStatusResponse:
+    return AcceleratorStatusResponse(
+        accelerator=accelerator,
+        cluster_reachable=False,
+        namespace=namespace,
+        release=HelmReleaseSummary(),
+        status="unknown",
+        message="No target cluster selected",
+        observed_at=datetime.now(UTC),
+        stale=True,
+    )
+
+
 async def get_status(
     accelerator: str,
     namespace: str,
@@ -71,9 +87,11 @@ async def get_status(
 ) -> AcceleratorStatusResponse:
     provider = get_provider(accelerator)
     namespace = validate_namespace(namespace)
+    if cluster_id is None:
+        return _no_cluster_status(provider.capability().type, namespace)
     snapshot = await provider.discover_status(
         namespace,
-        _runner(cluster_id),
+        cluster_id,
         access_mode=access_mode,
         monitoring_namespace=monitoring_namespace(),
     )
@@ -97,7 +115,7 @@ async def verify_status(
     provider = get_provider(accelerator)
     return await provider.discover_status(
         validate_namespace(namespace),
-        _runner(cluster_id),
+        cluster_id,
         access_mode=access_mode,
         monitoring_namespace=monitoring_namespace(),
     )
@@ -133,19 +151,86 @@ def _slugify(title: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")
 
 
-async def _grafana_dashboard_path(namespace: str, runner: CommandRunner) -> str | None:
-    """Resolve the xpumd Grafana dashboard deep-link from its labelled ConfigMap.
+def _decode_secret(raw: str | None) -> str | None:
+    """Decode a Kubernetes Secret ``data`` value (base64 in JSON output)."""
+    if not raw:
+        return None
+    try:
+        return base64.b64decode(raw).decode()
+    except (ValueError, UnicodeDecodeError):
+        return raw
 
-    The uid is discovered from the deployed dashboard ConfigMap (``dashboard.json``)
-    rather than hard-coded, so it tracks the installed chart version.
+
+async def _grafana_admin_credentials(
+    namespace: str, cluster_id: str | None = None
+) -> tuple[str | None, str | None]:
+    """Return ``(user, password)`` for the Grafana admin account, if discoverable."""
+    items = await list_resources("secrets", namespace=namespace, cluster_id=cluster_id)
+    for item in items:
+        if not _service_name(item).endswith("-grafana"):
+            continue
+        data = item.get("data") or {}
+        user = _decode_secret(data.get("admin-user")) or "admin"
+        password = _decode_secret(data.get("admin-password"))
+        if password:
+            return user, password
+    return None, None
+
+
+async def _grafana_api_dashboard_path(
+    local_port: int,
+    namespace: str,
+    cluster_id: str | None,
+    title: str | None,
+) -> str | None:
+    """Resolve the xpumd dashboard url from the Grafana API over an open tunnel."""
+    user, password = await _grafana_admin_credentials(namespace, cluster_id)
+    if not password:
+        return None
+    try:
+        async with httpx.AsyncClient(
+            base_url=f"http://127.0.0.1:{local_port}", auth=(user, password), timeout=5.0
+        ) as client:
+            response = await client.get("/api/search", params={"type": "dash-db"})
+            response.raise_for_status()
+            dashboards = response.json()
+    except (httpx.HTTPError, ValueError):
+        return None
+    lowered_title = str(title).strip().lower() if title else ""
+    for item in dashboards:
+        if lowered_title and (item.get("title") or "").strip().lower() == lowered_title:
+            return item.get("url")
+    for item in dashboards:
+        if lowered_title and lowered_title in (item.get("title") or "").lower():
+            return item.get("url")
+    for item in dashboards:
+        item_title = (item.get("title") or "").lower()
+        if "xpum" in item_title or "xpu" in item_title:
+            return item.get("url")
+    return None
+
+
+async def _grafana_dashboard_path(
+    namespace: str,
+    cluster_id: str | None = None,
+    *,
+    local_port: int | None = None,
+) -> str | None:
+    """Resolve the xpumd Grafana dashboard deep-link.
+
+    The preferred source is the uid Grafana actually serves, discovered through its
+    API once a tunnel is open: the kube-prometheus-stack sidecar can rename a
+    dashboard's uid when several ConfigMaps share the same ``dashboard.json`` key.
+    The uid embedded in the xpumd dashboard ConfigMap is kept as a fallback.
     """
-    result = await runner.run(
-        ["kubectl", "get", "configmaps", "-n", namespace, "-l", "grafana_dashboard=1", "-o", "json"]
+    items = await list_resources(
+        "configmaps", namespace=namespace, selector="grafana_dashboard=1", cluster_id=cluster_id
     )
-    items = (json.loads(result.stdout or "{}").get("items") or []) if result.returncode == 0 else []
     candidates = [
         item for item in items if "xpumd" in _service_name(item) or "intel" in _service_name(item)
     ]
+    fallback_path: str | None = None
+    title: str | None = None
     for item in candidates:
         for raw in (item.get("data") or {}).values():
             try:
@@ -155,21 +240,32 @@ async def _grafana_dashboard_path(namespace: str, runner: CommandRunner) -> str 
             if not isinstance(dashboard, dict):
                 continue
             uid = dashboard.get("uid")
-            if not uid:
-                continue
             title = dashboard.get("title")
-            slug = _slugify(str(title)) if title else ""
-            return f"/d/{uid}/{slug}" if slug else f"/d/{uid}"
-    return None
+            if uid:
+                slug = _slugify(str(title)) if title else ""
+                fallback_path = f"/d/{uid}/{slug}" if slug else f"/d/{uid}"
+            break
+        if fallback_path:
+            break
+
+    if local_port is not None:
+        # When a tunnel is open, the ConfigMap uid is not a reliable deep-link
+        # target: the kube-prometheus-stack sidecar can rename the dashboard uid.
+        # Prefer the uid Grafana actually serves (via its API); if that is not
+        # resolvable, return no path so the frontend opens the Grafana root rather
+        # than a broken "Dashboard not found" deep link.
+        return await _grafana_api_dashboard_path(local_port, namespace, cluster_id, title)
+
+    return fallback_path
 
 
 async def get_links(accelerator: str, *, cluster_id: str | None = None) -> AcceleratorLinksResponse:
     """Discover Prometheus/Grafana in the Cluster infrastructure stack and open tunnels."""
-    get_provider(accelerator)  # validate the accelerator exists
+    provider = get_provider(accelerator)  # validate the accelerator exists
+    if cluster_id is None:
+        return AcceleratorLinksResponse(accelerator=provider.capability().type, links=[])
     namespace = monitoring_namespace()
-    scoped = _runner(cluster_id)
-    result = await scoped.run(["kubectl", "get", "services", "-n", namespace, "-o", "json"])
-    services = json.loads(result.stdout or "{}").get("items", []) if result.returncode == 0 else []
+    services = await list_resources("services", namespace=namespace, cluster_id=cluster_id)
 
     targets = (
         ("prometheus", lambda name: name.endswith("-prometheus"), "Prometheus", _PROMETHEUS_PORT),
@@ -195,7 +291,9 @@ async def get_links(accelerator: str, *, cluster_id: str | None = None) -> Accel
                 await ensure_port_forward(namespace, service, port, address="0.0.0.0", cluster_id=cluster_id)
             ).local_port
             dashboard_path = (
-                await _grafana_dashboard_path(namespace, scoped) if kind == "grafana" else None
+                await _grafana_dashboard_path(namespace, cluster_id, local_port=local_port)
+                if kind == "grafana"
+                else None
             )
             links.append(
                 ObservabilityLink(
@@ -229,14 +327,19 @@ async def preflight(
 ) -> AcceleratorPreflightResponse:
     provider = get_provider(request.accelerator)
     monitoring_snapshot = await _monitoring_snapshot(cluster_id)
-    return await provider.preflight(request, _runner(cluster_id), monitoring_status=monitoring_snapshot)
+    return await provider.preflight(request, cluster_id, monitoring_status=monitoring_snapshot)
 
 
-async def _ensure_dra_namespace(namespace: str, *, cluster_id: str | None = None) -> None:
-    scoped = _runner(cluster_id)
-    result = await scoped.run(["kubectl", "get", "namespace", namespace, "-o", "name"])
-    if result.returncode != 0:
-        create = await scoped.run(["kubectl", "create", "namespace", namespace])
+async def _ensure_namespace(
+    namespace: str, *, access_mode: GpuAccess | None, cluster_id: str | None = None
+) -> None:
+    """Create the xpumd namespace and, for DRA, apply the admin-access label.
+
+    ``resource.kubernetes.io/admin-access=true`` is required for DRA GPU monitoring
+    and admin access; plugin access mode does not require it.
+    """
+    if not await namespace_exists(namespace, cluster_id=cluster_id):
+        create = await create_namespace(namespace, cluster_id=cluster_id)
         if create.returncode != 0 and "already exists" not in (create.stdout + create.stderr).lower():
             raise AcceleratorError(
                 "NAMESPACE_CREATE_FAILED",
@@ -244,16 +347,17 @@ async def _ensure_dra_namespace(namespace: str, *, cluster_id: str | None = None
                 retryable=True,
                 status_code=502,
             )
-    label = await scoped.run(
-        ["kubectl", "label", "namespace", namespace, "resource.kubernetes.io/admin-access=true", "--overwrite"]
-    )
-    if label.returncode != 0:
-        raise AcceleratorError(
-            "NAMESPACE_LABEL_FAILED",
-            f"Unable to label namespace {namespace}: {label.stderr.strip()}",
-            retryable=True,
-            status_code=502,
+    if access_mode == "dra":
+        label = await label_namespace(
+            namespace, {"resource.kubernetes.io/admin-access": "true"}, cluster_id=cluster_id
         )
+        if label.returncode != 0:
+            raise AcceleratorError(
+                "NAMESPACE_LABEL_FAILED",
+                f"Unable to label namespace {namespace}: {label.stderr.strip()}",
+                retryable=True,
+                status_code=502,
+            )
 
 
 async def install(
@@ -278,8 +382,8 @@ async def install(
         if monitoring_snapshot and monitoring_snapshot.release
         else monitoring_release()
     )
-    if request.access_mode == "dra":
-        await _ensure_dra_namespace(request.namespace, cluster_id=cluster_id)
+    await _ensure_namespace(request.namespace, access_mode=request.access_mode, cluster_id=cluster_id)
+    await provider.prepare_nodes(cluster_id, access_mode=request.access_mode)
     argv = provider.install_argv(request, monitoring_namespace=namespace, monitoring_release=release)
     try:
         return await operations.create(

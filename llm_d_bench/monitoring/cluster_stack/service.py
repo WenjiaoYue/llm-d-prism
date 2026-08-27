@@ -128,14 +128,17 @@ async def preflight(request: ClusterStackInstallRequest, *, cluster_id: str | No
             message=snapshot.message if not snapshot.cluster.reachable else "Kubernetes cluster is reachable",
         )
     )
-    status_allowed = snapshot.status == "absent"
+    reinstalling_existing = request.reinstall and snapshot.status in {"ready", "degraded"}
+    status_allowed = snapshot.status == "absent" or reinstalling_existing
     checks.append(
         PreflightCheck(
             name="stack_state",
             passed=status_allowed,
             message=(
                 "Monitoring stack can be installed"
-                if status_allowed
+                if snapshot.status == "absent"
+                else "Existing monitoring stack will be reinstalled"
+                if reinstalling_existing
                 else f"Current stack status is {snapshot.status}"
             ),
         )
@@ -143,11 +146,25 @@ async def preflight(request: ClusterStackInstallRequest, *, cluster_id: str | No
     warnings = []
     if request.mode == "individual":
         warnings.append("Workload namespaces must be labeled for this individual monitoring stack")
-    command = [str(path), "--namespace", request.namespace] if path is not None else []
-    if request.mode == "individual":
-        command.append("--individual")
-    if request.enable_tls:
-        command.append("--enable-tls")
+    if reinstalling_existing:
+        warnings.append(
+            "Reinstalling uninstalls the existing release and deletes the monitoring namespace, "
+            "permanently removing stored Prometheus metrics."
+        )
+    command: list[str] = []
+    if path is not None:
+        if reinstalling_existing:
+            command = [
+                str(path), "--namespace", request.namespace, "--uninstall",
+                "&&",
+                str(path), "--namespace", request.namespace,
+            ]
+        else:
+            command = [str(path), "--namespace", request.namespace]
+        if request.mode == "individual":
+            command.append("--individual")
+        if request.enable_tls:
+            command.append("--enable-tls")
     return ClusterStackPreflightResponse(
         allowed=all(check.passed for check in checks),
         status=snapshot.status,

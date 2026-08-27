@@ -17,7 +17,17 @@ from llm_d_bench.monitoring.cluster_stack.models import (
     ComponentDiagnostic,
     HelmReleaseSummary,
 )
-from llm_d_bench.utils.shell import CommandNotFoundError, CommandResult, CommandRunner
+from llm_d_bench.utils.kubernetes import (
+    cluster_info,
+    current_context,
+    get_namespace,
+    helm_get_values,
+    helm_list,
+    helm_status,
+    label_node,
+    list_resources,
+)
+from llm_d_bench.utils.shell import CommandNotFoundError, CommandResult, which
 
 from .errors import AcceleratorError
 from .models import (
@@ -42,9 +52,6 @@ _MONITORING_DEFAULT_NAMESPACE = "llm-d-monitoring"
 _MONITORING_DEFAULT_RELEASE = "llmd"
 
 _RELEASE_NOT_FOUND = ("release: not found", "release not found")
-
-# Preflight checks that inform the user but never block installation on their own.
-_ADVISORY_CHECKS = {"gpu_nodes"}
 
 
 def _json(result: CommandResult, default: Any) -> Any:
@@ -224,11 +231,36 @@ def _availability(mode: GpuAccess, items: list[dict[str, Any]]) -> AccessModeAva
     return AccessModeAvailability(mode=mode, available=False, detected=True, message=not_ready)
 
 
-async def _namespace_labeled_for_dra(namespace: str, runner: CommandRunner) -> bool:
-    result = await runner.run(["kubectl", "get", "namespace", namespace, "-o", "json"])
-    if result.returncode != 0:
-        return True  # namespace will be created and labeled during install
-    labels = (_json(result, {}).get("metadata") or {}).get("labels") or {}
+def _resource_slice_node_names(items: list[dict[str, Any]]) -> set[str]:
+    """Return node names that publish Intel GPU DRA ResourceSlices."""
+    names: set[str] = set()
+    for item in items:
+        spec = item.get("spec") or {}
+        if spec.get("driver") != "gpu.intel.com":
+            continue
+        node_name = spec.get("nodeName")
+        if node_name:
+            names.add(str(node_name))
+    return names
+
+
+def _extended_resource_node_names(nodes: list[dict[str, Any]]) -> set[str]:
+    """Return node names that advertise ``gpu.intel.com/*`` extended resources."""
+    names: set[str] = set()
+    for node in nodes:
+        allocatable = ((node.get("status") or {}).get("allocatable") or {})
+        if any(str(key).startswith("gpu.intel.com/") for key in allocatable):
+            name = _metadata(node).get("name")
+            if name:
+                names.add(str(name))
+    return names
+
+
+async def _namespace_has_admin_access_label(namespace: str, cluster_id: str | None) -> bool:
+    namespace_obj = await get_namespace(namespace, cluster_id=cluster_id)
+    if namespace_obj is None:
+        return False
+    labels = (namespace_obj.get("metadata") or {}).get("labels") or {}
     return labels.get("resource.kubernetes.io/admin-access") == "true"
 
 
@@ -245,7 +277,7 @@ class IntelGpuProvider:
     async def discover_status(
         self,
         namespace: str,
-        runner: CommandRunner,
+        cluster_id: str | None,
         *,
         access_mode: GpuAccess | None = None,
         monitoring_namespace: str | None = None,
@@ -254,9 +286,8 @@ class IntelGpuProvider:
         observed_at = datetime.now(UTC)
         monitoring_namespace = monitoring_namespace or _MONITORING_DEFAULT_NAMESPACE
         try:
-            context_result = await runner.run(["kubectl", "config", "current-context"])
-            context = context_result.stdout.strip() if context_result.returncode == 0 else None
-            reachable = await runner.run(["kubectl", "cluster-info"])
+            context = await current_context(cluster_id)
+            reachable = await cluster_info(cluster_id)
         except CommandNotFoundError as error:
             raise AcceleratorError("PREFLIGHT_FAILED", str(error), status_code=400) from error
         except TimeoutError as error:
@@ -277,16 +308,15 @@ class IntelGpuProvider:
                 active_operation_id=active_operation_id,
             )
 
-        helm = await runner.run(["helm", "status", _RELEASE_NAME, "-n", namespace, "-o", "json"])
+        helm = await helm_status(_RELEASE_NAME, namespace, cluster_id=cluster_id)
         helm_payload = _json(helm, {})
         helm_error = f"{helm.stdout}\n{helm.stderr}".lower()
         release_missing = helm.returncode != 0 and any(marker in helm_error for marker in _RELEASE_NOT_FOUND)
         chart = None
         if helm.returncode == 0:
-            helm_list = await runner.run(
-                ["helm", "list", "-n", namespace, "--filter", f"^{_RELEASE_NAME}$", "-o", "json"]
+            listed = await helm_list(
+                namespace, filter_regex=f"^{_RELEASE_NAME}$", cluster_id=cluster_id
             )
-            listed = _json(helm_list, [])
             if listed:
                 chart = listed[0].get("chart")
         release = HelmReleaseSummary(
@@ -296,24 +326,17 @@ class IntelGpuProvider:
             revision=helm_payload.get("version"),
         )
 
-        resources_result = await runner.run(
-            [
-                "kubectl",
-                "get",
-                "daemonsets,services",
-                "-n",
-                namespace,
-                "-l",
-                f"app.kubernetes.io/name={_RELEASE_NAME}",
-                "-o",
-                "json",
-            ]
+        resources = await list_resources(
+            "daemonsets,services",
+            namespace=namespace,
+            selector=f"app.kubernetes.io/name={_RELEASE_NAME}",
+            cluster_id=cluster_id,
         )
-        resources = (_json(resources_result, {}) or {}).get("items", [])
         xpumd_component = _xpumd_component(resources)
 
-        servicemonitors_result = await runner.run(["kubectl", "get", "servicemonitors", "-n", namespace, "-o", "json"])
-        servicemonitors = (_json(servicemonitors_result, {}) or {}).get("items", [])
+        servicemonitors = await list_resources(
+            "servicemonitors", namespace=namespace, cluster_id=cluster_id
+        )
         xpumd_sms = [
             item
             for item in servicemonitors
@@ -321,33 +344,32 @@ class IntelGpuProvider:
         ]
         sm_component = _servicemonitor_component(xpumd_sms)
 
-        dashboards_result = await runner.run(
-            ["kubectl", "get", "configmaps", "-n", monitoring_namespace, "-l", "grafana_dashboard=1", "-o", "json"]
+        dashboards = await list_resources(
+            "configmaps",
+            namespace=monitoring_namespace,
+            selector="grafana_dashboard=1",
+            cluster_id=cluster_id,
         )
-        dashboards = (_json(dashboards_result, {}) or {}).get("items", [])
         xpumd_dashboards = [
             item for item in dashboards if _RELEASE_NAME in _name(item) or "intel" in _name(item)
         ]
         dashboard_component = _dashboard_component(xpumd_dashboards)
 
-        nodes_result = await runner.run(
-            ["kubectl", "get", "nodes", "-l", "intel.feature.node.kubernetes.io/gpu=true", "-o", "json"]
+        nodes = await list_resources(
+            "nodes",
+            selector="intel.feature.node.kubernetes.io/gpu=true",
+            cluster_id=cluster_id,
         )
-        nodes = (_json(nodes_result, {}) or {}).get("items", [])
         gpu_nodes_component = _gpu_nodes_component(nodes)
 
-        daemonsets_result = await runner.run(["kubectl", "get", "daemonsets", "--all-namespaces", "-o", "json"])
-        daemonsets = (_json(daemonsets_result, {}) or {}).get("items", [])
+        daemonsets = await list_resources("daemonsets", all_namespaces=True, cluster_id=cluster_id)
         dra_ds = [item for item in daemonsets if _is_dra_driver(item)]
         plugin_ds = [item for item in daemonsets if _is_gpu_plugin(item)]
         access_modes = [_availability("dra", dra_ds), _availability("plugin", plugin_ds)]
 
         inferred_mode = None
         if helm.returncode == 0:
-            values_result = await runner.run(
-                ["helm", "get", "values", _RELEASE_NAME, "-n", namespace, "-o", "json"]
-            )
-            values = _json(values_result, {})
+            values = await helm_get_values(_RELEASE_NAME, namespace, cluster_id=cluster_id)
             gpu_access = (values or {}).get("gpuAccess")
             if gpu_access in {"dra", "plugin"}:
                 inferred_mode = gpu_access
@@ -376,12 +398,12 @@ class IntelGpuProvider:
     async def preflight(
         self,
         request: AcceleratorInstallRequest,
-        runner: CommandRunner,
+        cluster_id: str | None,
         *,
         monitoring_status: ClusterStackStatusResponse | None = None,
     ) -> AcceleratorPreflightResponse:
-        kubectl_available = runner.executable("kubectl") is not None
-        helm_available = runner.executable("helm") is not None
+        kubectl_available = which("kubectl") is not None
+        helm_available = which("helm") is not None
         checks = [
             PreflightCheck(
                 name="kubectl",
@@ -403,7 +425,7 @@ class IntelGpuProvider:
         try:
             snapshot = await self.discover_status(
                 request.namespace,
-                runner,
+                cluster_id,
                 access_mode=request.access_mode,
                 monitoring_namespace=monitoring_namespace,
             )
@@ -444,29 +466,31 @@ class IntelGpuProvider:
         )
 
         if request.access_mode == "dra":
-            labeled = await _namespace_labeled_for_dra(request.namespace, runner)
+            access_labeled = await _namespace_has_admin_access_label(request.namespace, cluster_id)
             checks.append(
                 PreflightCheck(
                     name="access_label",
-                    passed=labeled,
+                    passed=access_labeled,
+                    blocking=False,
                     message=(
                         "Namespace is labeled resource.kubernetes.io/admin-access=true"
-                        if labeled
-                        else "Namespace must be labeled resource.kubernetes.io/admin-access=true for DRA"
+                        if access_labeled
+                        else "Namespace admin-access label is missing; it will be applied during install"
                     ),
                 )
             )
 
         gpu_nodes = next((c for c in snapshot.components if c.name == "gpu_nodes"), None)
-        gpu_nodes_ready = gpu_nodes is not None and gpu_nodes.status == "ready"
+        gpu_nodes_labeled = gpu_nodes is not None and gpu_nodes.status == "ready"
         checks.append(
             PreflightCheck(
                 name="gpu_nodes",
-                passed=gpu_nodes_ready,
+                passed=gpu_nodes_labeled,
+                blocking=False,
                 message=(
-                    "GPU nodes are labeled with intel.feature.node.kubernetes.io/gpu=true"
-                    if gpu_nodes_ready
-                    else "No GPU nodes are labeled with intel.feature.node.kubernetes.io/gpu=true"
+                    "GPU nodes are labeled intel.feature.node.kubernetes.io/gpu=true"
+                    if gpu_nodes_labeled
+                    else "GPU node label is missing; nodes will be labeled during install"
                 ),
             )
         )
@@ -497,15 +521,6 @@ class IntelGpuProvider:
             )
         )
 
-        warnings: list[str] = []
-        if not gpu_nodes_ready:
-            warnings.append(
-                "No GPU nodes are labeled; the xpumd DaemonSet may stay Pending until NFD labels the nodes"
-            )
-        for mode in snapshot.access_modes:
-            if mode.mode != request.access_mode and not mode.available and mode.message:
-                warnings.append(mode.message)
-
         monitoring_release = (
             monitoring_status.release.name
             if monitoring_status and monitoring_status.release
@@ -515,14 +530,45 @@ class IntelGpuProvider:
             request, monitoring_namespace=monitoring_namespace, monitoring_release=monitoring_release
         )
 
-        blocking_checks = [check for check in checks if check.name not in _ADVISORY_CHECKS]
         return AcceleratorPreflightResponse(
-            allowed=all(check.passed for check in blocking_checks),
+            allowed=all(check.passed for check in checks if check.blocking),
             status=snapshot.status,
             checks=checks,
-            warnings=warnings,
+            warnings=[],
             command_preview=command,
         )
+
+    async def prepare_nodes(
+        self,
+        cluster_id: str | None,
+        *,
+        access_mode: GpuAccess | None,
+    ) -> None:
+        """Label GPU nodes with ``intel.feature.node.kubernetes.io/gpu=true``.
+
+        GPU nodes are detected per access mode (DRA via ResourceSlices, plugin via
+        ``gpu.intel.com/*`` extended resources) so the xpumd DaemonSet nodeSelector
+        matches without requiring NFD to have pre-labeled the nodes.
+        """
+        if access_mode == "dra":
+            items = await list_resources("resourceslices", cluster_id=cluster_id)
+            node_names = _resource_slice_node_names(items)
+        else:
+            items = await list_resources("nodes", cluster_id=cluster_id)
+            node_names = _extended_resource_node_names(items)
+        for node_name in sorted(node_names):
+            label = await label_node(
+                node_name,
+                {"intel.feature.node.kubernetes.io/gpu": "true"},
+                cluster_id=cluster_id,
+            )
+            if label.returncode != 0:
+                raise AcceleratorError(
+                    "NODE_LABEL_FAILED",
+                    f"Unable to label GPU node {node_name}: {label.stderr.strip()}",
+                    retryable=True,
+                    status_code=502,
+                )
 
     def install_argv(
         self,

@@ -92,8 +92,9 @@ async def overview(
         raise ClusterOverviewError(str(error), status_code=503, code="kubectl_unavailable") from error
     except TimeoutError as error:
         raise ClusterOverviewError(str(error), status_code=504, code="kubectl_timeout") from error
+    is_ready = await service.cluster_is_ready(cluster)
     return OverviewResponse(
-        cluster=_record(cluster),
+        cluster=_record(cluster, ready=is_ready),
         fetched_at=datetime.now(UTC).isoformat(),
         kubernetes=KubernetesSummary.model_validate(kubernetes),
     )

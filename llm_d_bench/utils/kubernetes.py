@@ -13,8 +13,7 @@ from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Query
 
-from llm_d_bench.cluster import registry, require_active_session
-from llm_d_bench.utils.shell import CommandResult, run_sync, spawn, which
+from llm_d_bench.utils.shell import CommandResult, CommandRunner, ScopedCommandRunner, spawn, which
 
 router = APIRouter(prefix="/api/cluster", tags=["cluster"])
 
@@ -61,6 +60,8 @@ def kubeconfig_environment(cluster_id: str | None = None) -> dict[str, str]:
     """
     environment = dict(os.environ)
     if cluster_id:
+        from llm_d_bench.cluster import registry
+
         cluster = registry.get_cluster(cluster_id)
         if cluster is None:
             raise FileNotFoundError(f"cluster {cluster_id!r} not found")
@@ -70,14 +71,170 @@ def kubeconfig_environment(cluster_id: str | None = None) -> dict[str, str]:
     return environment
 
 
-def _kubectl(command: list[str], timeout: int = 10, cluster_id: str | None = None) -> CommandResult:
-    if which("kubectl") is None:
-        raise FileNotFoundError("kubectl is not installed")
-    return run_sync(
-        ["kubectl", *command],
-        timeout=timeout,
-        env=kubeconfig_environment(cluster_id),
+async def run_kubectl(
+    command: list[str],
+    timeout: float = 10,
+    cluster_id: str | None = None,
+) -> CommandResult:
+    """Run ``kubectl`` against a cluster's kubeconfig (or the ambient context).
+
+    With ``cluster_id`` None the ambient context is used; otherwise the cluster's
+    kubeconfig is injected via ``KUBECONFIG``. Raises :class:`FileNotFoundError`
+    when ``kubectl`` is missing or the cluster is unknown, and
+    :class:`TimeoutError` when the command exceeds ``timeout``.
+    """
+    return await scoped_runner(cluster_id).run(["kubectl", *command], timeout=timeout)
+
+
+def scoped_runner(cluster_id: str | None) -> CommandRunner:
+    """Return a command runner pointed at a cluster's kubeconfig.
+
+    With ``cluster_id`` None the ambient context is used; otherwise the cluster's
+    kubeconfig is injected via ``KUBECONFIG``. Raises :class:`FileNotFoundError`
+    when ``cluster_id`` references an unknown cluster.
+    """
+    if cluster_id is None:
+        return CommandRunner()
+    return ScopedCommandRunner(kubeconfig_environment(cluster_id))
+
+
+async def list_resources(
+    resource: str,
+    *,
+    namespace: str | None = None,
+    selector: str | None = None,
+    all_namespaces: bool = False,
+    cluster_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """Return the ``items`` of a ``kubectl get <resource> -o json`` call.
+
+    Failures (including clusters that do not expose the resource) yield an empty
+    list, so callers can treat "not found" uniformly.
+    """
+    argv = ["kubectl", "get", resource]
+    if all_namespaces:
+        argv.append("--all-namespaces")
+    elif namespace:
+        argv += ["-n", namespace]
+    if selector:
+        argv += ["-l", selector]
+    argv += ["-o", "json"]
+    result = await scoped_runner(cluster_id).run(argv)
+    if result.returncode != 0:
+        return []
+    try:
+        return json.loads(result.stdout or "{}").get("items") or []
+    except json.JSONDecodeError:
+        return []
+
+
+async def current_context(cluster_id: str | None = None) -> str | None:
+    """Return the cluster's current kubectl context name, or None."""
+    result = await scoped_runner(cluster_id).run(["kubectl", "config", "current-context"])
+    if result.returncode != 0:
+        return None
+    return result.stdout.strip() or None
+
+
+async def cluster_info(cluster_id: str | None = None) -> CommandResult:
+    """Return the result of ``kubectl cluster-info`` (used to probe reachability)."""
+    return await scoped_runner(cluster_id).run(["kubectl", "cluster-info"])
+
+
+async def get_namespace(namespace: str, *, cluster_id: str | None = None) -> dict[str, Any] | None:
+    """Return a parsed namespace object, or None when it does not exist."""
+    result = await scoped_runner(cluster_id).run(
+        ["kubectl", "get", "namespace", namespace, "-o", "json"]
     )
+    if result.returncode != 0:
+        return None
+    try:
+        return json.loads(result.stdout or "{}")
+    except json.JSONDecodeError:
+        return None
+
+
+async def label_node(
+    name: str,
+    labels: Mapping[str, str],
+    *,
+    cluster_id: str | None = None,
+    overwrite: bool = True,
+) -> CommandResult:
+    """Apply (or overwrite) labels on a Kubernetes node."""
+    argv = ["kubectl", "label", "node", name]
+    argv += [f"{key}={value}" for key, value in labels.items()]
+    if overwrite:
+        argv.append("--overwrite")
+    return await scoped_runner(cluster_id).run(argv)
+
+
+async def helm_status(
+    release: str, namespace: str, *, cluster_id: str | None = None
+) -> CommandResult:
+    """Return the result of ``helm status <release> -o json``."""
+    return await scoped_runner(cluster_id).run(
+        ["helm", "status", release, "-n", namespace, "-o", "json"]
+    )
+
+
+async def helm_list(
+    namespace: str, *, filter_regex: str | None = None, cluster_id: str | None = None
+) -> list[dict[str, Any]]:
+    """Return parsed ``helm list -o json`` rows, or [] on failure."""
+    argv = ["helm", "list", "-n", namespace, "-o", "json"]
+    if filter_regex:
+        argv += ["--filter", filter_regex]
+    result = await scoped_runner(cluster_id).run(argv)
+    if result.returncode != 0:
+        return []
+    try:
+        return json.loads(result.stdout or "[]")
+    except json.JSONDecodeError:
+        return []
+
+
+async def helm_get_values(
+    release: str, namespace: str, *, cluster_id: str | None = None
+) -> dict[str, Any]:
+    """Return parsed ``helm get values -o json``, or {} on failure."""
+    result = await scoped_runner(cluster_id).run(
+        ["helm", "get", "values", release, "-n", namespace, "-o", "json"]
+    )
+    if result.returncode != 0:
+        return {}
+    try:
+        return json.loads(result.stdout or "{}")
+    except json.JSONDecodeError:
+        return {}
+
+
+async def namespace_exists(namespace: str, *, cluster_id: str | None = None) -> bool:
+    """Return whether a Kubernetes namespace exists."""
+    result = await scoped_runner(cluster_id).run(
+        ["kubectl", "get", "namespace", namespace, "-o", "name"]
+    )
+    return result.returncode == 0
+
+
+async def create_namespace(namespace: str, *, cluster_id: str | None = None) -> CommandResult:
+    """Create a Kubernetes namespace."""
+    return await scoped_runner(cluster_id).run(["kubectl", "create", "namespace", namespace])
+
+
+async def label_namespace(
+    namespace: str,
+    labels: Mapping[str, str],
+    *,
+    cluster_id: str | None = None,
+    overwrite: bool = True,
+) -> CommandResult:
+    """Apply (or overwrite) labels on a Kubernetes namespace."""
+    argv = ["kubectl", "label", "namespace", namespace]
+    argv += [f"{key}={value}" for key, value in labels.items()]
+    if overwrite:
+        argv.append("--overwrite")
+    return await scoped_runner(cluster_id).run(argv)
 
 
 def _service_endpoint(namespace: str, item: dict[str, Any]) -> dict[str, Any] | None:
@@ -122,8 +279,7 @@ async def discover_endpoints(
         if namespace:
             namespaces = [_validate_resource_name(namespace, "namespace")]
         else:
-            result = await asyncio.to_thread(
-                _kubectl,
+            result = await run_kubectl(
                 ["get", "namespaces", "-o", "json"],
                 cluster_id=cluster_id,
             )
@@ -140,8 +296,7 @@ async def discover_endpoints(
 
         endpoints: list[dict[str, Any]] = []
         for current_namespace in namespaces:
-            result = await asyncio.to_thread(
-                _kubectl,
+            result = await run_kubectl(
                 ["get", "services", "-n", current_namespace, "-o", "json"],
                 cluster_id=cluster_id,
             )
@@ -296,6 +451,8 @@ async def _watch_port_forward(forward: PortForward) -> None:
 
 
 async def _watch_port_forward_session(forward: PortForward) -> None:
+    from llm_d_bench.cluster import require_active_session
+
     while _port_forwards.get(forward.key) is forward and forward.process.returncode is None:
         await asyncio.sleep(5)
         try:
@@ -320,6 +477,8 @@ async def stop_port_forward(forward_id: str) -> None:
 
 @router.delete("/sessions/{session_id}/port-forwards", status_code=204)
 async def stop_session_port_forwards(session_id: str) -> None:
+    from llm_d_bench.cluster import require_active_session
+
     try:
         require_active_session(session_id)
     except ValueError:
@@ -330,6 +489,8 @@ async def stop_session_port_forwards(session_id: str) -> None:
 
 @router.get("/sessions/{session_id}")
 async def get_session(session_id: str) -> dict:
+    from llm_d_bench.cluster import require_active_session
+
     try:
         session = require_active_session(session_id)
         return {"id": session.id, "server_id": session.server_id, "created_at": session.created_at, "status": "connected"}

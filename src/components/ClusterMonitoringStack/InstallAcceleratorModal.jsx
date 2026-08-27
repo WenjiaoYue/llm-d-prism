@@ -20,6 +20,16 @@ function checkPassed(check) {
     return check?.passed === true || ['passed', 'ready', 'ok', 'success'].includes(check?.status);
 }
 
+function checkTone(check) {
+    if (checkPassed(check)) return 'success';
+    return check?.blocking === false ? 'warning' : 'danger';
+}
+
+function checkLabel(check) {
+    if (checkPassed(check)) return 'Passed';
+    return check?.blocking === false ? 'Missing' : 'Failed';
+}
+
 function availabilityFor(status, mode) {
     const match = (status?.access_modes || []).find((entry) => entry.mode === mode);
     return match || { mode, available: true, detected: true, message: null };
@@ -114,7 +124,7 @@ export function InstallAcceleratorModal({ isOpen, accelerator, defaultNamespace,
     });
     const selectedUnavailable = accessModes.find((mode) => mode.value === request.access_mode)?.disabled;
     const unavailableMessages = accessModes
-        .filter((mode) => mode.disabled && mode.message)
+        .filter((mode) => mode.value === request.access_mode && mode.disabled && mode.message)
         .map((mode) => mode.message);
 
     const footer = (
@@ -129,7 +139,7 @@ export function InstallAcceleratorModal({ isOpen, accelerator, defaultNamespace,
                     Run preflight
                 </Button>
             ) : (
-                <Button onClick={startInstall} isLoading={installing}>Install accelerator</Button>
+                <Button onClick={startInstall} isLoading={installing}>Install</Button>
             )}
         </>
     );
@@ -204,8 +214,8 @@ export function InstallAcceleratorModal({ isOpen, accelerator, defaultNamespace,
                                         <div className="text-xs font-semibold text-theme-text">{check.name || check.code || `Check ${index + 1}`}</div>
                                         {check.message && <div className="mt-1 text-xs text-theme-muted">{check.message}</div>}
                                     </div>
-                                    <Badge tone={checkPassed(check) ? 'success' : 'danger'}>
-                                        {checkPassed(check) ? 'Passed' : 'Failed'}
+                                    <Badge tone={checkTone(check)}>
+                                        {checkLabel(check)}
                                     </Badge>
                                 </div>
                             ))}

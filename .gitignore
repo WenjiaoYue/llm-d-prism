@@ -55,7 +55,10 @@ var/
 .llm_d_bench/run_store/
 docs/
 tests/fixtures/
-scripts/
+scripts/*
+!scripts/dev.sh
+.dev-pids/
+.dev-logs/
 tests/
 
 # Python

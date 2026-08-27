@@ -10,7 +10,6 @@ from __future__ import annotations
 from typing import Protocol
 
 from llm_d_bench.monitoring.cluster_stack.models import ClusterStackStatusResponse
-from llm_d_bench.utils.shell import CommandRunner
 
 from .errors import AcceleratorError
 from .models import (
@@ -29,7 +28,7 @@ class AcceleratorProvider(Protocol):
     async def discover_status(
         self,
         namespace: str,
-        runner: CommandRunner,
+        cluster_id: str | None,
         *,
         access_mode: GpuAccess | None = None,
         monitoring_namespace: str | None = None,
@@ -39,10 +38,17 @@ class AcceleratorProvider(Protocol):
     async def preflight(
         self,
         request: AcceleratorInstallRequest,
-        runner: CommandRunner,
+        cluster_id: str | None,
         *,
         monitoring_status: ClusterStackStatusResponse | None = None,
     ) -> AcceleratorPreflightResponse: ...
+
+    async def prepare_nodes(
+        self,
+        cluster_id: str | None,
+        *,
+        access_mode: GpuAccess | None,
+    ) -> None: ...
 
     def install_argv(
         self,

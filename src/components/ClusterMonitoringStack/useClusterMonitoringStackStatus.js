@@ -22,6 +22,7 @@ export function useClusterMonitoringStackStatus(namespace, clusterId) {
     const hasDataRef = useRef(false);
 
     const refresh = useCallback(async () => {
+        if (!clusterId) return null;
         controllerRef.current?.abort();
         const controller = new AbortController();
         controllerRef.current = controller;
@@ -55,12 +56,13 @@ export function useClusterMonitoringStackStatus(namespace, clusterId) {
         setData(null);
         setError(null);
         setStale(false);
-        setLoading(true);
+        setLoading(Boolean(clusterId));
         failureCountRef.current = 0;
         hasDataRef.current = false;
     }, [namespace, clusterId]);
 
     useEffect(() => {
+        if (!clusterId) return undefined;
         let cancelled = false;
         let timer = null;
 
@@ -92,7 +94,7 @@ export function useClusterMonitoringStackStatus(namespace, clusterId) {
             controllerRef.current?.abort();
             document.removeEventListener('visibilitychange', onVisibilityChange);
         };
-    }, [refresh]);
+    }, [refresh, clusterId]);
 
     return { data, error, loading, stale, lastUpdated, refresh };
 }

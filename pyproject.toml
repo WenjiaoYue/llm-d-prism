@@ -11,6 +11,7 @@ dependencies = [
     "aiconfigurator==0.11.0.dev20260728",
     "aiohttp>=3.9",
     "fastapi>=0.115",
+    "httpx>=0.27",
     "paramiko>=3.4",
     "pydantic>=2.8",
     "python-multipart>=0.0.9",
@@ -22,7 +23,6 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = [
-    "httpx>=0.27",
     "pytest>=8",
     "pytest-asyncio>=0.23",
 ]

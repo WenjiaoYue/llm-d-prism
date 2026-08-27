@@ -6,8 +6,8 @@
 //
 //     https://www.apache.org/licenses/LICENSE-2.0
 
-import React, { useState } from 'react';
-import { AlertTriangle, CheckCircle2, ChevronDown, ChevronRight, CircleHelp, XCircle } from 'lucide-react';
+import React from 'react';
+import { AlertTriangle, CheckCircle2, CircleHelp, XCircle } from 'lucide-react';
 import { Badge, EmptyState, Panel, StatusChip } from '../ui';
 
 const STATUS_ICONS = {
@@ -36,8 +36,6 @@ const KIND_LABELS = {
 };
 
 export function ClusterStackComponentTable({ components = [] }) {
-    const [expanded, setExpanded] = useState({});
-
     return (
         <Panel
             title={<span className="text-[11px] font-extrabold uppercase tracking-widest text-sky-400/90">Stack components</span>}
@@ -56,14 +54,10 @@ export function ClusterStackComponentTable({ components = [] }) {
                                 <th className="px-4 py-3 font-semibold">Status</th>
                                 <th className="px-4 py-3 font-semibold">Ready / desired</th>
                                 <th className="px-4 py-3 font-semibold">Source</th>
-                                <th className="px-4 py-3 font-semibold">Diagnostics</th>
                             </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-800/60">
                             {components.map((component) => {
-                                const diagnostics = component.diagnostics || [];
-                                const canExpand = diagnostics.length > 0;
-                                const isExpanded = Boolean(expanded[component.name]);
                                 const StatusIcon = STATUS_ICONS[component.status] || CircleHelp;
                                 return (
                                     <React.Fragment key={component.name}>
@@ -96,35 +90,7 @@ export function ClusterStackComponentTable({ components = [] }) {
                                                 </div>
                                             </td>
                                             <td className="px-4 py-3"><Badge tone="neutral">{label(component.source)}</Badge></td>
-                                            <td className="px-4 py-3">
-                                                {canExpand ? (
-                                                    <button
-                                                        type="button"
-                                                        onClick={() => setExpanded((current) => ({ ...current, [component.name]: !isExpanded }))}
-                                                        className="inline-flex items-center gap-1 text-xs font-medium text-theme-muted hover:text-theme-text"
-                                                        aria-expanded={isExpanded}
-                                                    >
-                                                        {isExpanded ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
-                                                        {diagnostics.length} item{diagnostics.length === 1 ? '' : 's'}
-                                                    </button>
-                                                ) : <span className="text-xs text-slate-600">Healthy</span>}
-                                            </td>
                                         </tr>
-                                        {isExpanded && (
-                                            <tr>
-                                                <td colSpan={6} className="px-4 pb-4">
-                                                    <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3 space-y-2">
-                                                        {diagnostics.map((diagnostic, index) => (
-                                                            <div key={`${diagnostic.code || 'diagnostic'}-${index}`} className="text-xs text-theme-muted">
-                                                                <span className="font-semibold text-theme-text">{diagnostic.code || label(diagnostic.severity)}:</span>{' '}
-                                                                {diagnostic.message}
-                                                                {diagnostic.resource && <span className="font-mono"> ({diagnostic.resource})</span>}
-                                                            </div>
-                                                        ))}
-                                                    </div>
-                                                </td>
-                                            </tr>
-                                        )}
                                     </React.Fragment>
                                 );
                             })}

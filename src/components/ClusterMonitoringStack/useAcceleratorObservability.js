@@ -20,8 +20,10 @@ export function useAcceleratorObservability(accelerator, namespace, accessMode, 
     const controllerRef = useRef(null);
     const failureCountRef = useRef(0);
     const hasDataRef = useRef(false);
+    const hasCluster = Boolean(clusterId);
 
     const refresh = useCallback(async () => {
+        if (!hasCluster) return null;
         controllerRef.current?.abort();
         const controller = new AbortController();
         controllerRef.current = controller;
@@ -51,18 +53,21 @@ export function useAcceleratorObservability(accelerator, namespace, accessMode, 
         } finally {
             if (!controller.signal.aborted) setLoading(false);
         }
-    }, [accelerator, namespace, accessMode, clusterId]);
+    }, [accelerator, namespace, accessMode, clusterId, hasCluster]);
 
     useEffect(() => {
         setData(null);
         setError(null);
         setStale(false);
-        setLoading(true);
+        setLastUpdated(null);
         failureCountRef.current = 0;
         hasDataRef.current = false;
-    }, [accelerator, namespace, accessMode, clusterId]);
+        setLoading(hasCluster);
+    }, [accelerator, namespace, accessMode, clusterId, hasCluster]);
 
     useEffect(() => {
+        if (!hasCluster) return undefined;
+
         let cancelled = false;
         let timer = null;
 
@@ -94,7 +99,7 @@ export function useAcceleratorObservability(accelerator, namespace, accessMode, 
             controllerRef.current?.abort();
             document.removeEventListener('visibilitychange', onVisibilityChange);
         };
-    }, [refresh]);
+    }, [refresh, hasCluster]);
 
     return { data, error, loading, stale, lastUpdated, refresh };
 }

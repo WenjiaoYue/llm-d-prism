@@ -7,6 +7,9 @@ export default defineConfig({
   plugins: [react(), tailwindcss()],
   envPrefix: ['VITE_', 'REACT_APP_'],
   server: {
+    host: process.env.VITE_HOST || '0.0.0.0',
+    port: Number(process.env.VITE_PORT) || 5173,
+    strictPort: true,
     watch: {
       ignored: ['**/.venv/**', '**/node_modules/**', '**/dist/**', '**/.git/**', '**/server/results/**'],
     },

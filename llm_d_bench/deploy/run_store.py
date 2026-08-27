@@ -48,10 +48,14 @@ class JsonDeploymentRunStore:
 
     def get_run(self, run_id: str) -> DeploymentRun | None:
         path = self._run_path(run_id)
-        return DeploymentRun.model_validate(self._read(path)) if path.exists() else None
+        return self._load(path, DeploymentRun) if path.exists() else None
 
     def list_runs(self) -> list[DeploymentRun]:
-        runs = [DeploymentRun.model_validate(self._read(path)) for path in self._runs_dir.glob("*.json")]
+        runs = [
+            run
+            for path in self._runs_dir.glob("*.json")
+            if (run := self._load(path, DeploymentRun)) is not None
+        ]
         return sorted(runs, key=lambda run: (run.created_at, run.id))
 
     def save_run(self, run: DeploymentRun) -> DeploymentRun:
@@ -72,7 +76,7 @@ class JsonDeploymentRunStore:
 
     def get_execution(self, execution_id: str) -> DeploymentExecution | None:
         path = self._execution_path(execution_id)
-        return DeploymentExecution.model_validate(self._read(path)) if path.exists() else None
+        return self._load(path, DeploymentExecution) if path.exists() else None
 
     def delete_run(self, run_id: str) -> None:
         with self._lock:
@@ -91,8 +95,15 @@ class JsonDeploymentRunStore:
         return self._executions_dir / f"{execution_id}.json"
 
     @staticmethod
-    def _read(path: Path) -> dict:
-        return json.loads(path.read_text(encoding="utf-8"))
+    def _load(path: Path, model):
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        try:
+            return model.model_validate(payload)
+        except ValueError:
+            return None
 
     @staticmethod
     def _write(path: Path, payload: dict) -> None:
