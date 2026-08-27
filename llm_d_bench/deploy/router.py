@@ -4,16 +4,22 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 from llm_d_bench.deploy.application import deployment_run_manager
-from llm_d_bench.deploy.contracts import DeploymentRunCreateRequest
+from llm_d_bench.deploy.contracts import (
+    DeploymentCaseStatus,
+    DeploymentRunCreateRequest,
+    DeploymentRunStatus,
+)
 
 router = APIRouter(prefix="/api/v1/deployments", tags=["deployments"])
 _store = deployment_run_manager.store
 _refresh_task: asyncio.Task[None] | None = None
+logger = logging.getLogger(__name__)
 
 
 class CleanCaseRequest(BaseModel):
@@ -24,19 +30,50 @@ class RebindClusterSessionRequest(BaseModel):
     cluster_session_id: str
 
 
+async def _refresh_deployment_record(run) -> None:
+    try:
+        refreshable_cases = {
+            DeploymentCaseStatus.DEPLOYING,
+            DeploymentCaseStatus.READY,
+            DeploymentCaseStatus.FAILED,
+        }
+        if not any(
+            case.execution_id and case.status in refreshable_cases
+            for case in run.cases
+        ) or not deployment_run_manager.has_available_source(run):
+            return
+        worker = deployment_run_manager.worker_for_run(run.id)
+        await worker.refresh_run_executions(run.id)
+    except Exception:
+        logger.exception("Unable to refresh deployment run %s", run.id)
+
+
+async def _refresh_all_deployment_records() -> None:
+    refreshable_statuses = {
+        DeploymentRunStatus.RUNNING,
+        DeploymentRunStatus.SUCCEEDED,
+        DeploymentRunStatus.PARTIALLY_SUCCEEDED,
+    }
+    await asyncio.gather(*(
+        _refresh_deployment_record(run)
+        for run in _store.list_runs()
+        if run.status in refreshable_statuses
+    ))
+
+
 async def _refresh_deployment_records() -> None:
     while True:
         await asyncio.sleep(300)
-        refreshes = [deployment_run_manager.worker_for_run(run.id).refresh_run_executions(run.id) for run in _store.list_runs()]
-        if refreshes:
-            await asyncio.gather(*refreshes, return_exceptions=True)
+        await _refresh_all_deployment_records()
 
 
 @router.on_event("startup")
 async def start_deployment_record_refresh() -> None:
     global _refresh_task
     for run in _store.list_runs():
-        if run.status.value == "queued":
+        if run.status == DeploymentRunStatus.CANCELLING:
+            deployment_run_manager.reconcile_interrupted_cancellation(run.id)
+        elif run.status in {DeploymentRunStatus.QUEUED, DeploymentRunStatus.RUNNING}:
             deployment_run_manager.resume_run(run.id)
     if _refresh_task is None or _refresh_task.done():
         _refresh_task = asyncio.create_task(_refresh_deployment_records())
@@ -99,6 +136,17 @@ async def delete_run(run_id: str) -> None:
         await deployment_run_manager.worker_for_run(run_id).delete_run(run_id)
     except ValueError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
+
+
+@router.post("/runs/{run_id}/cancel", status_code=202)
+async def cancel_run(run_id: str) -> dict[str, str]:
+    run = _store.get_run(run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail="deployment run not found")
+    if run.status.value not in {"queued", "running", "cancelling"}:
+        raise HTTPException(status_code=409, detail="deployment run is not active")
+    deployment_run_manager.worker_for_run(run_id).request_cancel(run_id)
+    return {"id": run_id, "status": "cancelling"}
 
 
 @router.post("/runs/{run_id}/cluster-session", status_code=204)

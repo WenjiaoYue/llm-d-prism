@@ -15,6 +15,7 @@ from llm_d_bench.common.hashing import stable_hash
 from llm_d_bench.utils.shell import run_sync, spawn
 from llm_d_bench.deploy.service import GuideAdapterDeploymentService
 from llm_d_bench.deploy.providers.baseline_vllm import BaselineVllmAdapter
+from llm_d_bench.deploy.providers.configuration_manifest import ConfigurationManifestAdapter
 from llm_d_bench.deploy.providers.pd_disaggregation import PdDisaggregationAdapter
 from llm_d_bench.deploy.providers.helm_kustomize import HelmKustomizeGuideAdapter, HelmKustomizeGuideDescriptor
 from llm_d_bench.deploy.providers.guide_adapter import GuideDefinition
@@ -211,6 +212,39 @@ class RestrictedKubectlRunner:
         self._evidence.clear()
         return refs
 
+    async def create_model_secret(self, namespace: str, token_file: Path) -> None:
+        expected_token_file = Path.home() / ".cache" / "huggingface" / "token"
+        if token_file != expected_token_file or not token_file.is_file() or not self.allows_namespace(namespace):
+            raise RuntimeConfigurationError("model secret provisioning is outside the configured allowlist")
+        create = await spawn(
+            [
+                str(self._kubectl_path), "create", "secret", "generic", "llm-d-hf-token",
+                "--namespace", namespace, f"--from-file=HF_TOKEN={token_file}",
+                "--dry-run=client", "--output=yaml",
+            ],
+            env=self._environment,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        secret_yaml, stderr = await create.communicate()
+        if create.returncode != 0:
+            self._record_evidence(["kubectl", "create", "secret"], create.returncode, _redact_output(stderr))
+            raise RuntimeError("host Hugging Face token could not be converted to a Kubernetes Secret")
+        apply = await spawn(
+            [str(self._kubectl_path), "apply", "--namespace", namespace, "--filename=-"],
+            env=self._environment,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await apply.communicate(secret_yaml)
+        self._record_evidence(
+            ["kubectl", "apply", "secret"], apply.returncode,
+            f"{_redact_output(stdout)}\n{_redact_output(stderr)}",
+        )
+        if apply.returncode != 0:
+            raise RuntimeError("host Hugging Face token could not be applied as a Kubernetes Secret")
+
     def _validate(self, command: list[str]) -> None:
         has_kubeconfig = any("=" in item and item.startswith("--kubeconfig") for item in command)
         if not command or command[0] != "kubectl" or has_kubeconfig:
@@ -231,6 +265,10 @@ class RestrictedKubectlRunner:
         diagnostics_commands = {
             ("kubectl", "get", "pods", "--namespace", namespace, "-o", "wide"),
             ("kubectl", "get", "events", "--namespace", namespace, "--sort-by=.lastTimestamp"),
+            (
+                "kubectl", "get", "resourceclaims.resource.k8s.io",
+                "--namespace", namespace, "-o", "wide",
+            ),
             (
                 "kubectl", "logs", "--namespace", namespace, "-l", "llm-d.ai/role=decode",
                 "-c", "modelserver", "--tail=120",
@@ -363,6 +401,7 @@ class RegisteredGuideCommandRunner:
                 "--dry-run=client",
                 "--output=yaml",
             ],
+            env=self._kubectl._environment,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
@@ -378,6 +417,7 @@ class RegisteredGuideCommandRunner:
                 namespace,
                 "--filename=-",
             ],
+            env=self._kubectl._environment,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -516,11 +556,25 @@ def build_deployment_service_from_environment(
     if settings is None:
         return None
 
-    catalog = GuideCatalog([
+    providers = [
         _build_optimized_baseline_provider(settings),
         _build_baseline_vllm_provider(settings),
         _build_pd_disaggregation_provider(settings),
         _build_tiered_prefix_cache_provider(settings),
+    ]
+    catalog = GuideCatalog([
+        ConfigurationManifestAdapter(
+            provider,
+            RestrictedKubectlRunner(
+                settings.kubectl_path,
+                settings.namespace_prefix,
+                max(settings.command_timeout_seconds, settings.readiness_timeout_seconds),
+                settings.kubeconfig,
+            ),
+            settings.namespace_prefix,
+            settings.readiness_timeout_seconds,
+        )
+        for provider in providers
     ])
     return GuideAdapterDeploymentService(catalog, build_namespace_factory(settings.namespace_prefix)), catalog
 

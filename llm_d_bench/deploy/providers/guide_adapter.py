@@ -31,6 +31,7 @@ class GuideDeploymentArtifact:
     source_ref: str | None = None
     guide_content_hash: str | None = None
     manifest_checksum: str | None = None
+    deployment_contract: dict[str, Any] = field(default_factory=dict)
 
 
 class GuideAdapter(Protocol):

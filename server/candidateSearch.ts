@@ -16,8 +16,8 @@ import express from 'express';
 
 export const candidateSearchRouter = express.Router();
 
-const OPTIMALBENCH_API_URL = (process.env.OPTIMALBENCH_API_URL || 'http://127.0.0.1:8080').replace(/\/$/, '');
-const REQUEST_TIMEOUT_MS = Number(process.env.OPTIMALBENCH_REQUEST_TIMEOUT_MS || 240_000);
+const AIC_API_URL = (process.env.AIC_API_URL || process.env.CONFIGURATION_API_URL || process.env.SIMULATION_API_URL || 'http://127.0.0.1:8081').replace(/\/$/, '');
+const REQUEST_TIMEOUT_MS = Number(process.env.AIC_REQUEST_TIMEOUT_MS || 240_000);
 const SEARCH_SOURCES = new Set(['baseline', 'pd', 'epd', 'tiered-cache']);
 const SOURCE_LABELS: Record<string, string> = {
     aic: 'AIC Prediction',
@@ -60,11 +60,11 @@ function predictPayload(workload: JsonRecord, searchConfig: JsonRecord): JsonRec
     };
 }
 
-async function optimalBenchFetch(path: string, init?: RequestInit): Promise<JsonRecord> {
+async function aicFetch(path: string, init?: RequestInit): Promise<JsonRecord> {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
     try {
-        const response = await fetch(`${OPTIMALBENCH_API_URL}${path}`, { ...init, signal: controller.signal });
+        const response = await fetch(`${AIC_API_URL}${path}`, { ...init, signal: controller.signal });
         const text = await response.text();
         let payload: JsonRecord = {};
         try {
@@ -74,12 +74,12 @@ async function optimalBenchFetch(path: string, init?: RequestInit): Promise<Json
         }
         if (!response.ok) {
             const detail = payload.detail;
-            throw Object.assign(new Error(typeof detail === 'string' ? detail : `OptimalBench returned HTTP ${response.status}`), { status: response.status });
+            throw Object.assign(new Error(typeof detail === 'string' ? detail : `AIC returned HTTP ${response.status}`), { status: response.status });
         }
         return payload;
     } catch (error) {
         if (error instanceof Error && error.name === 'AbortError') {
-            throw Object.assign(new Error('OptimalBench candidate search timed out'), { status: 504 });
+            throw Object.assign(new Error('AIC candidate search timed out'), { status: 504 });
         }
         throw error;
     } finally {
@@ -94,7 +94,7 @@ function candidateBase(source: string, configId: string, index: number): JsonRec
         sourceLabel: SOURCE_LABELS[source] || source,
         family: source === 'aic' ? 'Predictive' : 'Search-based',
         confidence: null,
-        backend: 'OptimalBench',
+        backend: 'AIConfigurator',
     };
 }
 
@@ -129,7 +129,7 @@ function normalizeAicCandidate(raw: JsonRecord, index: number): JsonRecord {
         },
         aicRank: index + 1,
         deployable: mode !== 'epd',
-        deploymentNote: mode === 'epd' ? 'The current OptimalBench deploy CLI does not support E/P/D topology.' : null,
+        deploymentNote: mode === 'epd' ? 'The current deployment backend does not support E/P/D topology.' : null,
     };
 }
 
@@ -168,7 +168,7 @@ function normalizeManualCandidate(raw: JsonRecord, index: number, label: string)
             throughputTps: finiteNumber(raw.throughput_tokens_per_sec),
         },
         deployable: mode !== 'epd',
-        deploymentNote: mode === 'epd' ? 'The current OptimalBench deploy CLI does not support E/P/D topology.' : null,
+        deploymentNote: mode === 'epd' ? 'The current deployment backend does not support E/P/D topology.' : null,
         isChosenExperiment: raw.is_chosen === true,
     };
 }
@@ -199,7 +199,7 @@ function normalizeGridCandidate(source: string, raw: JsonRecord, index: number):
         totalGpus,
         predicted: null,
         deployable: source !== 'epd',
-        deploymentNote: source === 'epd' ? 'The current OptimalBench deploy CLI does not support E/P/D topology.' : null,
+        deploymentNote: source === 'epd' ? 'The current deployment backend does not support E/P/D topology.' : null,
     };
 }
 
@@ -245,6 +245,43 @@ function generateEpdConfigs(totalGpus: number): JsonRecord[] {
     return configs;
 }
 
+function generateGridConfigs(source: string, totalGpus: number): JsonRecord[] {
+    if (source === 'epd') return generateEpdConfigs(totalGpus);
+    const configs: JsonRecord[] = [];
+    if (source === 'baseline' || source === 'tiered-cache') {
+        for (const tensorParallel of [1, 2, 4, 8]) {
+            for (let replicas = 1; replicas <= totalGpus; replicas += 1) {
+                const used = tensorParallel * replicas;
+                if (used <= totalGpus) configs.push({
+                    tensor_parallel: tensorParallel,
+                    replicas,
+                    total_gpus_used: used,
+                    config_id: `baseline-tp${tensorParallel}-rep${replicas}`,
+                });
+            }
+        }
+        return configs;
+    }
+    for (const prefillTp of [1, 2, 4]) {
+        for (const decodeTp of [1, 2, 4]) {
+            for (let prefillReplicas = 1; prefillReplicas <= totalGpus; prefillReplicas += 1) {
+                for (let decodeReplicas = 1; decodeReplicas <= totalGpus; decodeReplicas += 1) {
+                    const used = prefillTp * prefillReplicas + decodeTp * decodeReplicas;
+                    if (used <= totalGpus) configs.push({
+                        prefill_tp: prefillTp,
+                        prefill_replicas: prefillReplicas,
+                        decode_tp: decodeTp,
+                        decode_replicas: decodeReplicas,
+                        total_gpus_used: used,
+                        config_id: `pd-p${prefillTp}x${prefillReplicas}-d${decodeTp}x${decodeReplicas}`,
+                    });
+                }
+            }
+        }
+    }
+    return configs;
+}
+
 candidateSearchRouter.post('/api/candidate-support', async (req, res) => {
     try {
         const body = req.body && typeof req.body === 'object' ? req.body as JsonRecord : {};
@@ -253,7 +290,7 @@ candidateSearchRouter.post('/api/candidate-support', async (req, res) => {
         const payload = predictPayload(workload, searchConfig);
         if (!payload.model_name) return res.status(400).json({ error: 'Model is required for the AIC support check' });
         if (!payload.aic_system_name) return res.status(400).json({ error: 'AIC system is required for the support check' });
-        const support = await optimalBenchFetch('/api/predict/support', {
+        const support = await aicFetch('/api/v1/aic/support', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(payload),
@@ -261,7 +298,7 @@ candidateSearchRouter.post('/api/candidate-support', async (req, res) => {
         return res.json(support);
     } catch (error) {
         const status = typeof error === 'object' && error && 'status' in error ? Number(error.status) : 502;
-        const message = error instanceof Error ? error.message : 'OptimalBench support check failed';
+        const message = error instanceof Error ? error.message : 'AIC support check failed';
         console.error('[Candidate Support]', message);
         return res.status(status >= 400 && status < 600 ? status : 502).json({ error: message });
     }
@@ -286,7 +323,7 @@ candidateSearchRouter.post('/api/candidate-search', async (req, res) => {
         if (sourceIds.includes('aic')) {
             if (!aicSystemName) throw Object.assign(new Error('AIC system is required for Predictive search'), { status: 400 });
             const payload = predictPayload(workload, searchConfig);
-            const support = await optimalBenchFetch('/api/predict/support', {
+            const support = await aicFetch('/api/v1/aic/support', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(payload),
@@ -294,7 +331,7 @@ candidateSearchRouter.post('/api/candidate-search', async (req, res) => {
             if (support.supported === false) {
                 throw Object.assign(new Error(`${String(workload.model || 'Model')} is not supported on ${aicSystemName} with ${aicBackendName}`), { status: 400 });
             }
-            const prediction = await optimalBenchFetch('/api/predict/search', {
+            const prediction = await aicFetch('/api/v1/aic/search', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(payload),
@@ -308,7 +345,7 @@ candidateSearchRouter.post('/api/candidate-search', async (req, res) => {
             if (inputMode === 'yaml') {
                 const yamlText = String(manualConfig.yamlText || '').trim();
                 if (!yamlText) throw Object.assign(new Error('Upload an AIConfigurator experiment YAML file first'), { status: 400 });
-                const result = await optimalBenchFetch('/api/predict/exp', {
+                const result = await aicFetch('/api/v1/aic/experiments', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ yaml_text: yamlText, top_n: maxCandidatesPerMode }),
@@ -332,7 +369,7 @@ candidateSearchRouter.post('/api/candidate-search', async (req, res) => {
                     decode_replicas: positiveInteger(manualConfig.decodeReplicas, 1),
                     decode_batch_size: positiveInteger(manualConfig.decodeBatchSize, 64, 1_000_000),
                 };
-                const support = await optimalBenchFetch('/api/predict/support', {
+                const support = await aicFetch('/api/v1/aic/support', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify(payload),
@@ -341,7 +378,7 @@ candidateSearchRouter.post('/api/candidate-search', async (req, res) => {
                 if (modeSupported === false) {
                     throw Object.assign(new Error(`${mode === 'agg' ? 'Aggregated' : 'P/D disaggregated'} serving is not supported for this model and hardware`), { status: 400 });
                 }
-                const estimate = await optimalBenchFetch('/api/predict', {
+                const estimate = await aicFetch('/api/v1/aic/estimate', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify(payload),
@@ -352,29 +389,16 @@ candidateSearchRouter.post('/api/candidate-search', async (req, res) => {
 
         const gridSources = sourceIds.filter((source) => SEARCH_SOURCES.has(source));
         if (gridSources.length) {
-            const params = new URLSearchParams({
-                total_gpus: String(totalGpus),
-                include_baseline: String(gridSources.includes('baseline') || gridSources.includes('tiered-cache')),
-                include_pd_search: String(gridSources.includes('pd')),
-                include_epd_search: String(gridSources.includes('epd')),
-            });
-            const preview = await optimalBenchFetch(`/api/pd-search/preview-configs?${params}`);
-            const configsBySource: Record<string, unknown> = {
-                baseline: preview.baseline_configs,
-                pd: preview.pd_configs,
-                epd: Array.isArray(preview.epd_configs) ? preview.epd_configs : generateEpdConfigs(totalGpus),
-                'tiered-cache': preview.baseline_configs,
-            };
             for (const source of gridSources) {
-                const selected = selectConfigs(configsBySource[source], maxCandidatesPerMode);
+                const selected = selectConfigs(generateGridConfigs(source, totalGpus), maxCandidatesPerMode);
                 candidates.push(...selected.map((raw, index) => normalizeGridCandidate(source, raw, index)));
             }
         }
 
-        return res.json({ candidates, upstream: OPTIMALBENCH_API_URL });
+        return res.json({ candidates, backend: 'local-aic' });
     } catch (error) {
         const status = typeof error === 'object' && error && 'status' in error ? Number(error.status) : 502;
-        const message = error instanceof Error ? error.message : 'OptimalBench candidate search failed';
+        const message = error instanceof Error ? error.message : 'AIC candidate search failed';
         console.error('[Candidate Search]', message);
         return res.status(status >= 400 && status < 600 ? status : 502).json({ error: message });
     }

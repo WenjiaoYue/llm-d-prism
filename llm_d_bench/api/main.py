@@ -13,6 +13,7 @@ from datetime import UTC, datetime
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 
+from llm_d_bench.aic import router as aic_router
 from llm_d_bench.api.problems import install_problem_handlers
 from llm_d_bench.cluster.errors import ClusterOverviewError
 from llm_d_bench.cluster.router import legacy_router, router as cluster_management_router
@@ -45,6 +46,7 @@ async def cluster_overview_problem(_request, error: ClusterOverviewError) -> JSO
 
 
 app.include_router(simulation_router)
+app.include_router(aic_router)
 app.include_router(cluster_router)
 app.include_router(cluster_management_router)
 app.include_router(legacy_router)

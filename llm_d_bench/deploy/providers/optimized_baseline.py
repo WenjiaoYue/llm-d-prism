@@ -15,13 +15,13 @@ import yaml
 
 from llm_d_bench.common.hashing import stable_hash
 from llm_d_bench.configuration.service import CONFIGURATION_OUTPUT_DIR
+from llm_d_bench.deploy.providers.gpu_selection import gpu_device_selectors
 from llm_d_bench.deploy.providers.guide_adapter import (
     GuideAdapter,
     GuideDefinition,
     GuideDeploymentArtifact,
     ValidationResult,
 )
-from llm_d_bench.utils.shell import spawn
 
 CommandRunner = Callable[[list[str]], Awaitable[tuple[int, str, str]]]
 
@@ -332,8 +332,13 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
         claim = claim_path.read_text(encoding="utf-8")
         if not re.search(r"(?m)^\s*count:\s*\d+", claim):
             raise ValueError("registered resource claim template is missing its card count")
-        claim = re.sub(r"(?m)^(\s*count:)\s*\d+", rf"\g<1> {deployment['accelerator_count']}", claim, count=1)
-        claim_path.write_text(claim, encoding="utf-8")
+        claim_data = yaml.safe_load(claim)
+        gpu_request = claim_data["spec"]["spec"]["devices"]["requests"][0]
+        gpu_request["exactly"]["count"] = deployment["accelerator_count"]
+        selectors = gpu_device_selectors()
+        if selectors:
+            gpu_request["exactly"]["selectors"] = selectors
+        claim_path.write_text(yaml.safe_dump(claim_data, sort_keys=False), encoding="utf-8")
         return rendered_overlay.resolve()
 
     def _deployment_parameters(
@@ -402,6 +407,7 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
                 "mounted_model_path": "/model-cache" if mount_path else "",
                 "configuration_source_document": source_document,
                 "environment": runtime.get("environment") if isinstance(runtime.get("environment"), dict) else {},
+                "official_guide": overrides.get("officialGuide") if isinstance(overrides.get("officialGuide"), dict) else None,
             },
         )
 
@@ -450,8 +456,8 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
         docker_path = self._policy.docker_path
         if docker_path is None or not docker_path.is_file():
             raise ValueError("Docker is required to build an image from source")
-        process = await spawn(
-            [str(docker_path), "build", "--tag", target_image, source_url],
+        process = await asyncio.create_subprocess_exec(
+            str(docker_path), "build", "--tag", target_image, source_url,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )

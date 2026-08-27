@@ -1,0 +1,169 @@
+"""Deploy checksum-bound manifests published by Configuration."""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+from typing import Any
+
+from llm_d_bench.common.hashing import stable_hash
+from llm_d_bench.deploy.providers.guide_adapter import (
+    GuideAdapter,
+    GuideDefinition,
+    GuideDeploymentArtifact,
+    ValidationResult,
+)
+from llm_d_bench.utils.artifacts import DEPLOYMENT_MANIFEST_DIR, text_checksum, validate_configuration_manifest_content
+
+
+class ConfigurationManifestAdapter:
+    """Use Configuration's manifest when present, otherwise retain legacy behavior."""
+
+    def __init__(self, delegate: GuideAdapter, command_runner, namespace_prefix: str,
+                 readiness_timeout_seconds: int, output_root: Path = DEPLOYMENT_MANIFEST_DIR) -> None:
+        self._delegate = delegate
+        self._runner = command_runner
+        self._namespace_prefix = namespace_prefix
+        self._readiness_timeout_seconds = readiness_timeout_seconds
+        self._output_root = output_root.resolve()
+
+    def discover(self) -> GuideDefinition:
+        return self._delegate.discover()
+
+    def register_restored_namespace(self, namespace: str) -> None:
+        register = getattr(self._runner, "register_restored_namespace", None)
+        if callable(register):
+            register(namespace)
+        delegate_register = getattr(self._delegate, "register_restored_namespace", None)
+        if callable(delegate_register):
+            delegate_register(namespace)
+
+    def validate_inputs(self, definition: GuideDefinition, cluster_snapshot: dict[str, Any],
+                        overrides: dict[str, Any]) -> ValidationResult:
+        if not self._is_exact(overrides):
+            return self._delegate.validate_inputs(definition, cluster_snapshot, overrides)
+        try:
+            validate_configuration_manifest_content(overrides, definition.guide_id)
+        except ValueError as error:
+            return ValidationResult(False, [str(error)])
+        return ValidationResult(True)
+
+    async def render(self, definition: GuideDefinition, overrides: dict[str, Any]) -> GuideDeploymentArtifact:
+        if not self._is_exact(overrides):
+            return await self._delegate.render(definition, overrides)
+        manifest, source_checksum, deployment, source = validate_configuration_manifest_content(
+            overrides, definition.guide_id
+        )
+        namespace = str(overrides.get("_deployment_namespace") or "")
+        self._validate_namespace(namespace)
+        rendered = manifest.replace("__PRISM_NAMESPACE__", namespace)
+        if "__PRISM_NAMESPACE__" in rendered:
+            raise ValueError("deployment manifest contains an unresolved namespace binding")
+        manifest_checksum = text_checksum(rendered)
+        directory = self._output_root / manifest_checksum.removeprefix("sha256:")
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / "manifest.yaml"
+        if path.is_file() and path.read_text(encoding="utf-8") != rendered:
+            raise ValueError("checksum-addressed deployment manifest drift detected")
+        if not path.is_file():
+            path.write_text(rendered, encoding="utf-8")
+        return GuideDeploymentArtifact(
+            guide_id=definition.guide_id,
+            artifact_hash=stable_hash({"source": source_checksum, "manifest": manifest_checksum, "namespace": namespace}),
+            manifest_ref=str(path),
+            source_ref=str(source.get("commit")),
+            guide_content_hash=source_checksum,
+            manifest_checksum=manifest_checksum,
+            deployment_contract=deployment,
+        )
+
+    async def deploy(self, artifact: GuideDeploymentArtifact, execution_context: dict[str, Any]) -> dict[str, Any]:
+        if not artifact.deployment_contract:
+            return await self._delegate.deploy(artifact, execution_context)
+        namespace = self._namespace(execution_context)
+        status, stdout, stderr = await self._runner(["kubectl", "create", "namespace", namespace])
+        if status != 0 and "alreadyexists" not in (stdout + stderr).lower():
+            raise RuntimeError((stderr or stdout or "namespace creation failed").strip())
+        manifest = Path(artifact.manifest_ref or "").read_text(encoding="utf-8")
+        if "name: llm-d-hf-token" in manifest:
+            create_secret = getattr(self._runner, "create_model_secret", None)
+            token_file = Path.home() / ".cache" / "huggingface" / "token"
+            if not callable(create_secret) or not token_file.is_file():
+                raise RuntimeError("deployment manifest requires llm-d-hf-token but no host Hugging Face token is available")
+            await create_secret(namespace, token_file)
+        status, stdout, stderr = await self._runner([
+            "kubectl", "apply", "--namespace", namespace, "--filename", artifact.manifest_ref or ""
+        ])
+        if status != 0:
+            raise RuntimeError((stderr or stdout or "manifest apply failed").strip())
+        return {"namespace": namespace, "artifact_hash": artifact.artifact_hash, "apply_output": stdout}
+
+    async def readiness(self, execution: dict[str, Any]) -> ValidationResult:
+        artifact = execution.get("_artifact")
+        if not isinstance(artifact, GuideDeploymentArtifact) or not artifact.deployment_contract:
+            return await self._delegate.readiness(execution)
+        namespace = self._namespace(execution)
+        for name in artifact.deployment_contract["readinessDeployments"]:
+            status, stdout, stderr = await self._runner([
+                "kubectl", "rollout", "status", f"deployment/{name}", "--namespace", namespace,
+                f"--timeout={self._readiness_timeout_seconds}s",
+            ])
+            if status != 0:
+                return ValidationResult(False, [(stderr or stdout or f"deployment/{name} not ready").strip()])
+        endpoint = artifact.deployment_contract["endpoint"]
+        execution["endpoint_url"] = (
+            f"{endpoint['protocol']}://{endpoint['serviceName']}.{namespace}.svc.cluster.local:{endpoint['port']}"
+        )
+        return ValidationResult(True)
+
+    async def diagnostics(self, execution: dict[str, Any]) -> dict[str, Any]:
+        artifact = execution.get("_artifact")
+        if not isinstance(artifact, GuideDeploymentArtifact) or not artifact.deployment_contract:
+            return await self._delegate.diagnostics(execution)
+        namespace = self._namespace(execution)
+        async def capture(arguments: list[str]) -> str:
+            status, stdout, stderr = await self._runner(arguments)
+            return (stdout if status == 0 else stderr).strip()
+
+        return {
+            "namespace": namespace,
+            "pods": await capture(["kubectl", "get", "pods", "--namespace", namespace, "-o", "wide"]),
+            "events": await capture(["kubectl", "get", "events", "--namespace", namespace, "--sort-by=.lastTimestamp"]),
+            "resource_claims": await capture([
+                "kubectl", "get", "resourceclaims.resource.k8s.io", "--namespace", namespace, "-o", "wide"
+            ]),
+        }
+
+    async def stop(self, execution, artifact):
+        if not artifact.deployment_contract:
+            return await self._delegate.stop(execution, artifact)
+        namespace = self._namespace(execution)
+        results = [await self._runner(["kubectl", "scale", f"deployment/{name}", "--namespace", namespace, "--replicas=0"])
+                   for name in artifact.deployment_contract["readinessDeployments"]]
+        return {"stopped": all(result[0] == 0 for result in results), "output": "\n".join(result[1] for result in results)}
+
+    async def rollback(self, execution, artifact):
+        return await self.stop(execution, artifact)
+
+    async def cleanup(self, execution, artifact, *, force: bool = False):
+        if not artifact.deployment_contract:
+            return await self._delegate.cleanup(execution, artifact, force=force)
+        namespace = self._namespace(execution)
+        status, stdout, stderr = await self._runner([
+            "kubectl", "delete", "namespace", namespace, "--wait=false", "--ignore-not-found=true"
+        ])
+        return {"cleaned_up": status == 0, "output": stdout, "error": stderr or None}
+
+    @staticmethod
+    def _is_exact(overrides: dict[str, Any]) -> bool:
+        return isinstance(overrides.get("officialGuide"), dict)
+
+    def _namespace(self, context: dict[str, Any]) -> str:
+        namespace = str(context.get("namespace") or "")
+        self._validate_namespace(namespace)
+        return namespace
+
+    def _validate_namespace(self, namespace: str) -> None:
+        if (not namespace.startswith(self._namespace_prefix) or namespace == self._namespace_prefix
+                or not re.fullmatch(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?", namespace)):
+            raise ValueError("deployment namespace is outside the configured allowlist")

@@ -66,6 +66,10 @@ class ClusterHardwareSummary(StrictModel):
     memory_bytes: int = Field(default=0, alias="memoryBytes")
     gpu_nodes: int = Field(default=0, alias="gpuNodes")
     gpu_count: int = Field(default=0, alias="gpuCount")
+    allocated_gpu_count: int = Field(default=0, alias="allocatedGpuCount")
+    available_gpu_count: int = Field(default=0, alias="availableGpuCount")
+    usable_gpu_count: int = Field(default=0, alias="usableGpuCount")
+    configured_gpu_limit: int | None = Field(default=None, alias="configuredGpuLimit")
 
 
 class DeploymentSummary(StrictModel):

@@ -8,9 +8,12 @@
 
 """API models for the configuration resolution pipeline."""
 
+from __future__ import annotations
+
+from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from llm_d_bench.deploy.contracts import DeployableConfiguration
 
@@ -70,6 +73,7 @@ class CandidateConfig(BaseModel):
     resources: dict[str, Any] | None = None
     network: dict[str, Any] | None = None
     performance: dict[str, Any] | None = None
+    runtime: dict[str, Any] | None = None
 
 
 class ResolveResult(BaseModel):
@@ -82,15 +86,62 @@ class ResolveResponse(BaseModel):
     results: list[ResolveResult]
 
 
+class ClusterReference(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(min_length=1)
+    name: str = Field(min_length=1)
+    session_id: str = Field(min_length=36, max_length=36)
+    connection: Literal["managed-kubeconfig"]
+
+
+class GuideSource(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    repository: str = Field(min_length=1)
+    requested_ref: str = Field(min_length=1, alias="requestedRef")
+    commit: str = Field(pattern=r"^[0-9a-f]{40}$")
+    guide: str = Field(min_length=1)
+    accelerator: str = Field(min_length=1)
+    model_server: str = Field(min_length=1, alias="modelServer")
+    variant: str = Field(min_length=1)
+    files: list[str] = Field(min_length=1)
+
+
+class DeploymentEndpointContract(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    protocol: Literal["http", "https"]
+    service_name: str = Field(min_length=1, alias="serviceName")
+    port: int = Field(gt=0, le=65535)
+
+
+class DeploymentContract(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    readiness_deployments: list[str] = Field(min_length=1, alias="readinessDeployments")
+    endpoint: DeploymentEndpointContract
+
+
 class RenderOptions(BaseModel):
-    format: Literal["helm", "kustomize", "manifest"] = "helm"
-    guide_ref: str | None = None
-    template_ref: str | None = None
+    format: Literal["manifest"]
+    guide_ref: str = Field(min_length=1)
+    template_ref: str = Field(min_length=1)
+    guide_source: GuideSource
+    rendered_manifest: str = Field(min_length=1)
+    cluster_ref: ClusterReference
+    deployment: DeploymentContract
+
+    @model_validator(mode="after")
+    def source_matches_provider(self) -> RenderOptions:
+        if self.guide_source.guide != self.guide_ref:
+            raise ValueError("guide_source.guide must match guide_ref")
+        return self
 
 
 class RenderRequest(BaseModel):
     candidate_config: CandidateConfig
-    render: RenderOptions = Field(default_factory=RenderOptions)
+    render: RenderOptions
 
 
 class RenderResponse(BaseModel):
@@ -116,5 +167,16 @@ class ConfigurationFile(BaseModel):
     sha256: str
 
 
+class ConfigurationArtifactRecord(BaseModel):
+    artifact_id: str
+    schema_version: str = "configuration-artifact.v1"
+    revision: int = 1
+    status: Literal["published"] = "published"
+    deployable_configuration: DeployableConfiguration
+    configuration_file: ConfigurationFile
+    created_at: datetime
+
+
 class SaveResponse(BaseModel):
     configuration_file: ConfigurationFile
+    artifact: ConfigurationArtifactRecord

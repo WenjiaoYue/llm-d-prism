@@ -13,33 +13,23 @@ import {
     Trash2,
     X,
 } from "lucide-react";
+import { loadConfigurationArtifacts } from "./OptimizationWorkspace/configurationBackend";
 
 const terminalStatuses = new Set(["succeeded", "failed", "cancelled"]);
+const ARTIFACT_KEY = "prism_evaluate_configuration_artifact";
+const INTENT_KEY = "prism_evaluate_pending_intent";
 const inputClass =
     "mt-1 h-9 w-full border border-slate-700 bg-slate-950 px-2 text-xs text-slate-100 outline-none focus:border-cyan-500";
+const DEFAULT_LOAD_LEVELS = [1, 2, 4, 8];
 const defaultRuntime = {
-    image_mode: "use-upstream-image",
-    image: "ghcr.io/llm-d/llm-d-xpu:v0.8.0",
-    build_source_url: "",
-    build_image_name: "",
     http_proxy: "http://proxy.ims.intel.com:911",
     https_proxy: "http://proxy.ims.intel.com:911",
     no_proxy: "intel.com,.intel.com,localhost,127.0.0.1",
 };
 const newWorkload = (id) => ({
     id,
-    guide: "optimized-baseline",
-    guide_variant: "",
-    model: "Qwen/Qwen3-0.6B",
-    mount_path: "",
-    replicas: 1,
-    tensor_parallel_size: 1,
-    prefill_replicas: 1,
-    prefill_tensor_parallel_size: 1,
-    decode_replicas: 1,
-    decode_tensor_parallel_size: 1,
+    configuration_artifact_id: "",
     include_baseline: true,
-    custom_parameters: [],
     benchmark: {
         harness: "inference-perf",
         workload: "sanity_random.yaml",
@@ -47,6 +37,17 @@ const newWorkload = (id) => ({
         wait_timeout_seconds: 7200,
     },
 });
+
+const defaultLoadSweep = (workload) => DEFAULT_LOAD_LEVELS.map((parallelism, index) => ({
+    ...workload,
+    id: index === 0 ? workload.id : `${workload.id}-load-${parallelism}`,
+    benchmark: { ...workload.benchmark, parallelism },
+}));
+
+const ensureDefaultLoadSweep = (items) => {
+    if (items.length !== 1 || Number(items[0].benchmark?.parallelism || 1) !== 1) return items;
+    return defaultLoadSweep(items[0]);
+};
 
 async function api(path, options = {}) {
     const response = await fetch(path, {
@@ -57,12 +58,16 @@ async function api(path, options = {}) {
         ...options,
     });
     const payload = await response.json().catch(() => ({}));
-    if (!response.ok)
-        throw new Error(
-            payload.detail ||
-                payload.error ||
-                `Request failed (${response.status})`,
+    if (!response.ok) {
+        const detail = payload.detail || payload.error;
+        const error = new Error(
+            typeof detail === "string"
+                ? detail
+                : detail?.message || `Request failed (${response.status})`,
         );
+        error.details = detail;
+        throw error;
+    }
     return payload;
 }
 
@@ -88,29 +93,38 @@ function Metric({ label, value, suffix = "" }) {
     );
 }
 
-function WorkloadEditor({ value, index, guides, onChange, onRemove }) {
-    const selectedGuide = guides.find((guide) => guide.id === value.guide);
+function WorkloadEditor({ value, index, artifact, onChange, onDuplicate, onRemove }) {
     const updateBenchmark = (patch) =>
         onChange({ benchmark: { ...value.benchmark, ...patch } });
-    const updateParameter = (parameterIndex, patch) =>
-        onChange({
-            custom_parameters: value.custom_parameters.map((item, current) =>
-                current === parameterIndex ? { ...item, ...patch } : item,
-            ),
-        });
+    const configuration = artifact?.deployable_configuration;
+    const content = configuration?.content || {};
+    const decode = content.decode || content.serving || {};
+    const prefill = content.prefill || {};
     return (
         <article className="border border-slate-800 bg-slate-950/40 p-4">
             <div className="mb-3 flex items-center justify-between">
-                <b className="text-xs">Workload {index + 1}</b>
-                {onRemove && (
-                    <button type="button" onClick={onRemove}>
-                        <X className="h-4 w-4 text-slate-500" />
-                    </button>
-                )}
+                <div>
+                    <b className="text-xs">Workload {index + 1}</b>
+                    <p className={`mt-1 font-mono text-[10px] ${value.configuration_artifact_id ? 'text-emerald-300' : 'text-amber-300'}`}>
+                        Configuration artifact: {value.configuration_artifact_id || 'not published'}
+                    </p>
+                </div>
+                <div className="flex items-center gap-3">
+                    <button type="button" onClick={onDuplicate} className="text-[10px] text-cyan-300 hover:text-cyan-100">Duplicate for load sweep</button>
+                    {onRemove && <button type="button" onClick={onRemove}><X className="h-4 w-4 text-slate-500" /></button>}
+                </div>
             </div>
-            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            {configuration && (
+                <div className="mb-4 grid gap-3 border border-slate-800 bg-slate-900/30 p-3 sm:grid-cols-2 lg:grid-cols-4">
+                    <Metric label="Model" value={content.model?.name} />
+                    <Metric label="Guide" value={configuration.provider_ref} />
+                    <Metric label="Decode replicas / TP" value={`${decode.replicaCount ?? '-'} / ${decode.tensorParallelSize ?? '-'}`} />
+                    <Metric label="Prefill replicas / TP" value={content.prefill ? `${prefill.replicaCount ?? '-'} / ${prefill.tensorParallelSize ?? '-'}` : 'N/A'} />
+                </div>
+            )}
+            <div className="grid gap-3 sm:grid-cols-4">
                 <label className="text-xs text-slate-400">
-                    ID
+                    Benchmark plan ID
                     <input
                         className={inputClass}
                         value={value.id}
@@ -120,131 +134,11 @@ function WorkloadEditor({ value, index, guides, onChange, onRemove }) {
                     />
                 </label>
                 <label className="text-xs text-slate-400">
-                    Guide
-                    <select
-                        className={inputClass}
-                        value={value.guide}
-                        onChange={(event) =>
-                            onChange({ guide: event.target.value })
-                        }
-                    >
-                        {guides.map((guide) => (
-                            <option
-                                key={guide.id}
-                                value={guide.id}
-                                disabled={!guide.supported}
-                            >
-                                {guide.id}
-                                {guide.supported ? "" : " (discovered only)"}
-                            </option>
-                        ))}
-                    </select>
-                </label>
-                <label className="sm:col-span-2 text-xs text-slate-400">
-                    Model
-                    <input
-                        className={inputClass}
-                        value={value.model}
-                        onChange={(event) =>
-                            onChange({ model: event.target.value })
-                        }
-                    />
-                </label>
-                <label className="sm:col-span-2 text-xs text-slate-400">
-                    Model mount path (optional)
-                    <input
-                        className={inputClass}
-                        placeholder="/models/Qwen3-0.6B"
-                        value={value.mount_path}
-                        onChange={(event) =>
-                            onChange({ mount_path: event.target.value })
-                        }
-                    />
-                </label>
-            </div>
-            {selectedGuide?.variants?.length > 0 && (
-                <label className="mt-3 block text-xs text-slate-400">
-                    Variant
-                    <select
-                        className={inputClass}
-                        value={value.guide_variant || selectedGuide.variants[0]}
-                        onChange={(event) =>
-                            onChange({ guide_variant: event.target.value })
-                        }
-                    >
-                        {selectedGuide.variants.map((variant) => (
-                            <option key={variant}>{variant}</option>
-                        ))}
-                    </select>
-                </label>
-            )}
-            {value.guide === "pd-disaggregation" ? (
-                <div className="mt-3 grid grid-cols-2 gap-3 lg:grid-cols-4">
-                    {[
-                        ["Prefill replicas", "prefill_replicas"],
-                        ["Prefill TP", "prefill_tensor_parallel_size"],
-                        ["Decode replicas", "decode_replicas"],
-                        ["Decode TP", "decode_tensor_parallel_size"],
-                    ].map(([label, key]) => (
-                        <label key={key} className="text-xs text-slate-400">
-                            {label}
-                            <input
-                                type="number"
-                                min="1"
-                                className={inputClass}
-                                value={value[key]}
-                                onChange={(event) =>
-                                    onChange({
-                                        [key]: Number(event.target.value),
-                                    })
-                                }
-                            />
-                        </label>
-                    ))}
-                </div>
-            ) : (
-                <div className="mt-3 grid grid-cols-2 gap-3">
-                    <label className="text-xs text-slate-400">
-                        Replicas
-                        <input
-                            type="number"
-                            min="1"
-                            className={inputClass}
-                            value={value.replicas}
-                            onChange={(event) =>
-                                onChange({
-                                    replicas: Number(event.target.value),
-                                })
-                            }
-                        />
-                    </label>
-                    <label className="text-xs text-slate-400">
-                        TP
-                        <input
-                            type="number"
-                            min="1"
-                            className={inputClass}
-                            value={value.tensor_parallel_size}
-                            onChange={(event) =>
-                                onChange({
-                                    tensor_parallel_size: Number(
-                                        event.target.value,
-                                    ),
-                                })
-                            }
-                        />
-                    </label>
-                </div>
-            )}
-            <div className="mt-3 grid gap-3 sm:grid-cols-3">
-                <label className="text-xs text-slate-400">
                     Harness
                     <select
                         className={inputClass}
                         value={value.benchmark.harness}
-                        onChange={(event) =>
-                            updateBenchmark({ harness: event.target.value })
-                        }
+                        onChange={(event) => updateBenchmark({ harness: event.target.value })}
                     >
                         <option>inference-perf</option>
                         <option>guidellm</option>
@@ -252,13 +146,24 @@ function WorkloadEditor({ value, index, guides, onChange, onRemove }) {
                     </select>
                 </label>
                 <label className="text-xs text-slate-400">
-                    Profile
+                    Benchmark workload profile
                     <input
                         className={inputClass}
                         value={value.benchmark.workload}
                         onChange={(event) =>
                             updateBenchmark({ workload: event.target.value })
                         }
+                    />
+                </label>
+                <label className="text-xs text-slate-400">
+                    Parallelism (offered load)
+                    <input
+                        type="number"
+                        min="1"
+                        max="128"
+                        className={inputClass}
+                        value={value.benchmark.parallelism}
+                        onChange={(event) => updateBenchmark({ parallelism: Number(event.target.value) })}
                     />
                 </label>
                 <label className="flex items-end gap-2 pb-2 text-xs">
@@ -272,96 +177,7 @@ function WorkloadEditor({ value, index, guides, onChange, onRemove }) {
                     Run deduplicated baseline
                 </label>
             </div>
-            <div className="mt-3">
-                <div className="mb-2 flex justify-between">
-                    <span className="text-xs text-slate-500">
-                        Custom parameters
-                    </span>
-                    <button
-                        type="button"
-                        className="text-xs text-cyan-300"
-                        onClick={() =>
-                            onChange({
-                                custom_parameters: [
-                                    ...value.custom_parameters,
-                                    {
-                                        target: "both",
-                                        kind: "argument",
-                                        name: "block-size",
-                                        value: "64",
-                                    },
-                                ],
-                            })
-                        }
-                    >
-                        + Add parameter
-                    </button>
-                </div>
-                {value.custom_parameters.map((parameter, parameterIndex) => (
-                    <div
-                        key={parameterIndex}
-                        className="mb-2 grid grid-cols-2 gap-2 lg:grid-cols-[90px_105px_1fr_1fr_28px]"
-                    >
-                        <select
-                            className={inputClass}
-                            value={parameter.target}
-                            onChange={(event) =>
-                                updateParameter(parameterIndex, {
-                                    target: event.target.value,
-                                })
-                            }
-                        >
-                            <option>both</option>
-                            <option>prefill</option>
-                            <option>decode</option>
-                        </select>
-                        <select
-                            className={inputClass}
-                            value={parameter.kind}
-                            onChange={(event) =>
-                                updateParameter(parameterIndex, {
-                                    kind: event.target.value,
-                                })
-                            }
-                        >
-                            <option value="argument">CLI arg</option>
-                            <option value="environment">Env</option>
-                        </select>
-                        <input
-                            className={inputClass}
-                            value={parameter.name}
-                            onChange={(event) =>
-                                updateParameter(parameterIndex, {
-                                    name: event.target.value,
-                                })
-                            }
-                        />
-                        <input
-                            className={inputClass}
-                            value={parameter.value}
-                            onChange={(event) =>
-                                updateParameter(parameterIndex, {
-                                    value: event.target.value,
-                                })
-                            }
-                        />
-                        <button
-                            type="button"
-                            onClick={() =>
-                                onChange({
-                                    custom_parameters:
-                                        value.custom_parameters.filter(
-                                            (_item, current) =>
-                                                current !== parameterIndex,
-                                        ),
-                                })
-                            }
-                        >
-                            <X className="mt-2 h-4 w-4 text-slate-500" />
-                        </button>
-                    </div>
-                ))}
-            </div>
+            <p className="mt-2 text-[10px] text-slate-500">Only request generation belongs here. Model, Guide, image, topology, mounts, and custom server parameters remain immutable in Configuration.</p>
         </article>
     );
 }
@@ -403,7 +219,7 @@ function RunDetails({ details, onRefresh }) {
                         >
                             <div className="flex gap-2">
                                 <b className="text-xs">
-                                    {entry.case.kind} · {entry.case.spec.guide}
+                                    {entry.case.kind} · {entry.case.configuration?.guide || entry.case.spec?.guide || "configuration artifact"}
                                 </b>
                                 <span
                                     className={`border px-2 py-0.5 text-[10px] ${tone(entry.case.status)}`}
@@ -558,48 +374,143 @@ function RunDetails({ details, onRefresh }) {
 }
 
 export default function OptimizationEvaluateWorkspaceV2({ onNavigate }) {
-    const [name, setName] = useState("Evaluation");
-    const [source, setSource] = useState({
-        location: "/root/wenxin/llm-d",
-        branch: "",
+    const [pendingIntent] = useState(() => {
+        try {
+            return JSON.parse(sessionStorage.getItem(INTENT_KEY) || "null");
+        } catch {
+            return null;
+        }
     });
-    const [resolvedSource, setResolvedSource] = useState(null);
-    const [runtime, setRuntime] = useState(defaultRuntime);
-    const [workloads, setWorkloads] = useState([newWorkload("workload-1")]);
+    const [name, setName] = useState(pendingIntent?.name || "Evaluation");
+    const [runtime, setRuntime] = useState(pendingIntent?.runtime || defaultRuntime);
+    const [prefilledCount] = useState(() => {
+        try {
+            const raw = sessionStorage.getItem("prism_evaluate_prefill_workloads");
+            if (raw) {
+                const parsed = JSON.parse(raw);
+                return Array.isArray(parsed) ? parsed.length : 0;
+            }
+        } catch {
+            // Ignore malformed prefill payloads.
+        }
+        return 0;
+    });
+    const [prefillDismissed, setPrefillDismissed] = useState(false);
+    const [workloads, setWorkloads] = useState(() => {
+        try {
+            const raw = sessionStorage.getItem("prism_evaluate_prefill_workloads");
+            if (raw) {
+                sessionStorage.removeItem("prism_evaluate_prefill_workloads");
+                const parsed = JSON.parse(raw);
+                if (Array.isArray(parsed) && parsed.length)
+                    return ensureDefaultLoadSweep(parsed.map((item, index) => ({
+                        ...newWorkload(item.id || `workload-${index + 1}`),
+                        configuration_artifact_id: item.configuration_artifact_id || "",
+                        include_baseline: item.include_baseline ?? true,
+                        benchmark: { ...newWorkload(item.id || `workload-${index + 1}`).benchmark, ...item.benchmark },
+                    })));
+            }
+        } catch {
+            // Ignore malformed prefill payloads and fall back to a blank workload.
+        }
+        return defaultLoadSweep(newWorkload("workload-1"));
+    });
     const [runs, setRuns] = useState([]);
+    const [benchmarkRuns, setBenchmarkRuns] = useState([]);
+    const [configurationArtifact, setConfigurationArtifact] = useState(() => {
+        try {
+            const raw = sessionStorage.getItem(ARTIFACT_KEY);
+            return raw ? JSON.parse(raw) : null;
+        } catch {
+            return null;
+        }
+    });
     const [session, setSession] = useState(null);
     const [busy, setBusy] = useState(false);
-    const [resolvingSource, setResolvingSource] = useState(false);
-    const [sourceError, setSourceError] = useState("");
     const [error, setError] = useState("");
+    const [savedArtifacts, setSavedArtifacts] = useState([]);
+    const [artifactsLoading, setArtifactsLoading] = useState(false);
     const sessionId = sessionStorage.getItem("prism_cluster_session_id") || "";
+
+    // Mode B — benchmark an already-deployed service (no redeploy) via POST /runs.
+    const [readyDeployments, setReadyDeployments] = useState([]);
+    const [benchTargetId, setBenchTargetId] = useState("");
+    const [benchParams, setBenchParams] = useState({
+        harness: "inference-perf",
+        workload: "sanity_random.yaml",
+        parallelism: 1,
+    });
+    const [benchBusy, setBenchBusy] = useState(false);
+    const [benchNotice, setBenchNotice] = useState("");
+
+    const loadReadyDeployments = async () => {
+        try {
+            const payload = await api("/api/v1/evaluate/deployments");
+            const items = payload.items || [];
+            setReadyDeployments(items);
+            setBenchTargetId((current) =>
+                items.some((item) => item.deployment_execution_id === current)
+                    ? current
+                    : items[0]?.deployment_execution_id || "",
+            );
+        } catch {
+            // Non-fatal: the existing-deployment picker just stays empty.
+        }
+    };
+
+    const loadSavedArtifacts = async () => {
+        setArtifactsLoading(true);
+        try {
+            setSavedArtifacts(await loadConfigurationArtifacts());
+        } catch (nextError) {
+            setError(nextError.message);
+        } finally {
+            setArtifactsLoading(false);
+        }
+    };
+
+    const selectSavedArtifact = (artifactId) => {
+        const artifact = savedArtifacts.find((item) => item.artifact_id === artifactId) || null;
+        setConfigurationArtifact(artifact);
+        if (!artifact) return;
+        setWorkloads((items) => items.map((item) => ({ ...item, configuration_artifact_id: artifact.artifact_id })));
+        sessionStorage.setItem(ARTIFACT_KEY, JSON.stringify(artifact));
+    };
+
+    const runExistingBenchmark = async () => {
+        if (!benchTargetId) return;
+        setBenchBusy(true);
+        setError("");
+        setBenchNotice("");
+        try {
+            const benchmark = await api("/api/v1/evaluate/runs", {
+                method: "POST",
+                body: JSON.stringify({
+                    deployment_execution_id: benchTargetId,
+                    harness: benchParams.harness,
+                    workload: benchParams.workload,
+                    parallelism: Number(benchParams.parallelism),
+                }),
+            });
+            setBenchNotice(`Benchmark ${benchmark.id} started against the selected deployment.`);
+            await loadBenchmarkRuns();
+        } catch (nextError) {
+            setError(nextError.message);
+        } finally {
+            setBenchBusy(false);
+        }
+    };
 
     const loadRuns = async () =>
         setRuns((await api("/api/v1/evaluate/workflow-runs")).items || []);
-    const resolveSource = async () => {
-        setResolvingSource(true);
-        setError("");
-        setSourceError("");
-        setResolvedSource(null);
-        try {
-            const resolved = await api("/api/v1/evaluate/sources/resolve", {
-                method: "POST",
-                body: JSON.stringify(source),
-            });
-            setResolvedSource(resolved);
-            return resolved;
-        } catch (nextError) {
-            setError(nextError.message);
-            setSourceError(nextError.message);
-            throw nextError;
-        } finally {
-            setResolvingSource(false);
-        }
-    };
+    const loadBenchmarkRuns = async () =>
+        setBenchmarkRuns((await api("/api/v1/evaluate/runs")).items || []);
     useEffect(() => {
         Promise.all([
             loadRuns(),
-            resolveSource(),
+            loadBenchmarkRuns(),
+            loadReadyDeployments(),
+            loadSavedArtifacts(),
             sessionId
                 ? api(
                       `/api/cluster-overview/sessions/${encodeURIComponent(sessionId)}`,
@@ -612,6 +523,8 @@ export default function OptimizationEvaluateWorkspaceV2({ onNavigate }) {
             return undefined;
         const timer = window.setInterval(() => {
             loadRuns();
+            loadBenchmarkRuns();
+            loadReadyDeployments();
         }, 5000);
         return () => window.clearInterval(timer);
     }, [runs]);
@@ -627,19 +540,40 @@ export default function OptimizationEvaluateWorkspaceV2({ onNavigate }) {
         setError("");
         try {
             if (!session) throw new Error("Connect a cluster before starting.");
-            if (!resolvedSource) throw new Error("Resolve the source first.");
+            if (workloads.some((workload) => !workload.configuration_artifact_id) && !configurationArtifact) {
+                sessionStorage.setItem(INTENT_KEY, JSON.stringify({
+                    operation: "create-evaluation",
+                    return_target: "optimization-evaluate",
+                    name,
+                    runtime,
+                    workloads,
+                    created_at: new Date().toISOString(),
+                }));
+                onNavigate("optimization-explore");
+                return;
+            }
             await api("/api/v1/evaluate/evaluations", {
                 method: "POST",
                 body: JSON.stringify({
                     name,
                     cluster_session_id: session.id,
-                    source,
                     runtime,
-                    workloads,
+                    benchmark_plans: workloads.map((workload) => ({
+                        id: workload.id,
+                        configuration_artifact_id: workload.configuration_artifact_id || configurationArtifact?.artifact_id,
+                        benchmark: workload.benchmark,
+                        include_baseline: workload.include_baseline,
+                    })),
                 }),
             });
+            sessionStorage.removeItem(INTENT_KEY);
             await loadRuns();
         } catch (nextError) {
+            if (nextError.details?.code === "CONFIGURATION_REQUIRED") {
+                sessionStorage.setItem(INTENT_KEY, JSON.stringify({ name, runtime, workloads }));
+                onNavigate(nextError.details.action?.target || "optimization-explore");
+                return;
+            }
             setError(nextError.message);
         } finally {
             setBusy(false);
@@ -680,12 +614,116 @@ export default function OptimizationEvaluateWorkspaceV2({ onNavigate }) {
                         : "Connect cluster"}
                 </button>
             </header>
+            <div className={`flex items-center justify-between gap-3 border p-3 text-xs ${workloads.every((item) => item.configuration_artifact_id) || configurationArtifact ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-100" : "border-amber-500/30 bg-amber-500/10 text-amber-100"}`}>
+                <span>
+                    {workloads.every((item) => item.configuration_artifact_id)
+                        ? `${workloads.length} workload deployment configuration artifact${workloads.length === 1 ? '' : 's'} ready.`
+                        : configurationArtifact ? `Legacy deployment configuration ${configurationArtifact.artifact_id}` : "Each workload requires a published deployment configuration artifact."}
+                </span>
+                <button type="button" onClick={() => {
+                    sessionStorage.setItem(INTENT_KEY, JSON.stringify({ name, runtime, workloads }));
+                    onNavigate("optimization-explore");
+                }} className="underline">
+                    {configurationArtifact || workloads.some((item) => item.configuration_artifact_id) ? "Change configuration" : "Create configuration"}
+                </button>
+            </div>
+            <section className="border border-slate-800 bg-slate-950/40 p-4">
+                <div className="flex flex-wrap items-end gap-3">
+                    <label className="min-w-[320px] flex-1 text-xs text-slate-400">
+                        Reuse a previously saved deployment YAML
+                        <select className={inputClass} disabled={artifactsLoading} value={configurationArtifact?.artifact_id || ""} onChange={(event) => selectSavedArtifact(event.target.value)}>
+                            <option value="">Select a saved YAML artifact</option>
+                            {savedArtifacts.map((artifact) => {
+                                const configuration = artifact.deployable_configuration || {};
+                                const cluster = configuration.provenance?.cluster_ref || {};
+                                const modelName = configuration.content?.model?.name || configuration.type;
+                                return <option key={artifact.artifact_id} value={artifact.artifact_id}>{modelName} · {configuration.provider_ref} · cluster {cluster.name || cluster.id || 'unknown'} · {new Date(artifact.created_at).toLocaleString()}</option>;
+                            })}
+                        </select>
+                    </label>
+                    <button type="button" onClick={loadSavedArtifacts} disabled={artifactsLoading} className="h-9 border border-slate-700 px-3 text-xs text-slate-300 disabled:opacity-40">{artifactsLoading ? "Loading…" : "Refresh YAML files"}</button>
+                    {configurationArtifact && <a href={`/api/v1/configurations/artifacts/${configurationArtifact.artifact_id}/manifest`} download className="inline-flex h-9 items-center border border-cyan-500/50 px-3 text-xs text-cyan-200">Download YAML</a>}
+                </div>
+                {configurationArtifact && <p className="mt-2 text-[10px] text-slate-500">Bound target: {configurationArtifact.deployable_configuration?.provenance?.cluster_ref?.name || configurationArtifact.deployable_configuration?.provenance?.cluster_ref?.id} · session {configurationArtifact.deployable_configuration?.provenance?.cluster_ref?.session_id}. Deploy refuses a different cluster session.</p>}
+            </section>
             {error && (
                 <div className="flex gap-2 border border-red-500/30 bg-red-500/10 p-3 text-sm text-red-200">
                     <AlertTriangle className="h-4 w-4" />
                     {error}
                 </div>
             )}
+            {prefilledCount > 0 && !prefillDismissed && (
+                <div className="flex items-center justify-between gap-2 border border-cyan-500/30 bg-cyan-500/10 p-3 text-sm text-cyan-200">
+                    <span>Prefilled {prefilledCount} workload{prefilledCount > 1 ? "s" : ""} from Configuration.</span>
+                    <button type="button" onClick={() => setPrefillDismissed(true)} className="text-cyan-300 hover:text-cyan-100">
+                        <X className="h-4 w-4" />
+                    </button>
+                </div>
+            )}
+            {!session && (
+                <div className="flex flex-wrap items-center justify-between gap-3 border border-amber-500/30 bg-amber-500/10 p-4">
+                    <div className="flex items-start gap-2">
+                        <Server className="mt-0.5 h-4 w-4 text-amber-300" />
+                        <div>
+                            <p className="text-sm font-semibold text-amber-100">No cluster connected</p>
+                            <p className="mt-0.5 text-xs text-amber-200/80">
+                                Evaluate deploys and benchmarks on a connected cluster. Connect one in Cluster overview to enable deploy and benchmark.
+                            </p>
+                        </div>
+                    </div>
+                    <button type="button" onClick={() => onNavigate("optimization-cluster")} className="inline-flex h-9 items-center gap-2 border border-amber-500/50 bg-amber-500/10 px-3 text-xs text-amber-100 hover:border-amber-400">
+                        <Server className="h-4 w-4" /> Connect cluster
+                    </button>
+                </div>
+            )}
+            <section className="border border-slate-800 bg-slate-950/40 p-4">
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                        <h2 className="text-sm font-semibold">Benchmark an existing deployment</h2>
+                        <p className="mt-0.5 text-xs text-slate-400">Run llm-d-benchmark against an already-deployed service — no redeploy.</p>
+                    </div>
+                    <button type="button" onClick={loadReadyDeployments} className="inline-flex h-8 items-center gap-2 border border-slate-700 px-2 text-xs text-slate-300">
+                        <RefreshCw className="h-3.5 w-3.5" /> Refresh
+                    </button>
+                </div>
+                {readyDeployments.length === 0 ? (
+                    <div className="border border-dashed border-slate-700 bg-slate-900/30 p-3 text-xs text-slate-500">
+                        No ready deployments yet. Start an evaluation below to deploy one, or generate a configuration first.
+                    </div>
+                ) : (
+                    <div className="grid gap-3 md:grid-cols-2">
+                        <div className="md:col-span-2">
+                            <span className="text-[11px] font-medium uppercase tracking-wide text-slate-400">Deployment</span>
+                            <select className={inputClass} value={benchTargetId} onChange={(event) => setBenchTargetId(event.target.value)}>
+                                {readyDeployments.map((item) => (
+                                    <option key={item.deployment_execution_id} value={item.deployment_execution_id}>
+                                        {item.model} · {item.namespace || "default"} · {item.endpoint}
+                                    </option>
+                                ))}
+                            </select>
+                        </div>
+                        <div>
+                            <span className="text-[11px] font-medium uppercase tracking-wide text-slate-400">Harness</span>
+                            <input className={inputClass} value={benchParams.harness} onChange={(event) => setBenchParams((previous) => ({ ...previous, harness: event.target.value }))} />
+                        </div>
+                        <div>
+                            <span className="text-[11px] font-medium uppercase tracking-wide text-slate-400">Benchmark workload profile</span>
+                            <input className={inputClass} value={benchParams.workload} onChange={(event) => setBenchParams((previous) => ({ ...previous, workload: event.target.value }))} />
+                            <p className="mt-1 text-[10px] text-slate-500">Controls inference requests; it does not control Kubernetes deployment.</p>
+                        </div>
+                        <div>
+                            <span className="text-[11px] font-medium uppercase tracking-wide text-slate-400">Parallelism</span>
+                            <input type="number" min="1" max="32" className={inputClass} value={benchParams.parallelism} onChange={(event) => setBenchParams((previous) => ({ ...previous, parallelism: event.target.value }))} />
+                        </div>
+                        <div className="flex items-end justify-end">
+                            <button type="button" disabled={benchBusy || !benchTargetId} onClick={runExistingBenchmark} className="inline-flex h-9 items-center gap-2 border border-emerald-500 bg-emerald-500/10 px-3 text-xs text-emerald-200 disabled:opacity-40">
+                                <Play className="h-4 w-4" /> Run benchmark
+                            </button>
+                        </div>
+                    </div>
+                )}
+                {benchNotice && <p className="mt-2 text-xs text-emerald-300">{benchNotice}</p>}
+            </section>
             <div className="grid gap-5 xl:grid-cols-[minmax(0,1.15fr)_minmax(420px,0.85fr)]">
                 <form
                     onSubmit={(event) => {
@@ -696,132 +734,10 @@ export default function OptimizationEvaluateWorkspaceV2({ onNavigate }) {
                 >
                     <section className="border border-slate-800 bg-slate-950/40 p-4">
                         <h2 className="mb-3 text-sm font-semibold">
-                            Source and runtime
+                            Runtime environment overrides
                         </h2>
-                        <div className="grid gap-3 md:grid-cols-3">
-                            <label className="md:col-span-2 text-xs text-slate-400">
-                                GitHub URL or local LLM_D_ROOT
-                                <input
-                                    className={inputClass}
-                                    value={source.location}
-                                    onChange={(event) => {
-                                        setSource({
-                                            ...source,
-                                            location: event.target.value,
-                                        });
-                                        setResolvedSource(null);
-                                        setSourceError("");
-                                    }}
-                                />
-                            </label>
-                            <label className="text-xs text-slate-400">
-                                Branch
-                                <input
-                                    className={inputClass}
-                                    value={source.branch}
-                                    onChange={(event) => {
-                                        setSource({
-                                            ...source,
-                                            branch: event.target.value,
-                                        });
-                                        setResolvedSource(null);
-                                        setSourceError("");
-                                    }}
-                                />
-                            </label>
-                        </div>
-                        <button
-                            type="button"
-                            disabled={resolvingSource}
-                            onClick={() => resolveSource().catch(() => {})}
-                            className="mt-3 inline-flex h-8 items-center gap-2 border border-cyan-500/40 px-3 text-xs text-cyan-200 disabled:cursor-wait disabled:opacity-60"
-                        >
-                            <RefreshCw
-                                className={`h-3.5 w-3.5 ${resolvingSource ? "animate-spin" : ""}`}
-                            />
-                            {resolvingSource
-                                ? "Resolving source..."
-                                : "Resolve source"}
-                        </button>
-                        {sourceError && (
-                            <p className="mt-2 break-all border border-red-500/30 bg-red-500/10 p-2 text-xs text-red-200">
-                                {sourceError}
-                            </p>
-                        )}
-                        {resolvedSource && (
-                            <p className="mt-2 break-all font-mono text-[11px] text-emerald-300">
-                                LLM_D_ROOT={resolvedSource.root} ·{" "}
-                                {resolvedSource.guides.length} guides found
-                            </p>
-                        )}
-                        <div className="mt-4 grid gap-3 md:grid-cols-3">
-                            <label className="text-xs text-slate-400">
-                                Image mode
-                                <select
-                                    className={inputClass}
-                                    value={runtime.image_mode}
-                                    onChange={(event) =>
-                                        setRuntime({
-                                            ...runtime,
-                                            image_mode: event.target.value,
-                                        })
-                                    }
-                                >
-                                    <option value="use-upstream-image">
-                                        Use image
-                                    </option>
-                                    <option value="build-from-source">
-                                        Build source
-                                    </option>
-                                </select>
-                            </label>
-                            {runtime.image_mode === "use-upstream-image" ? (
-                                <label className="md:col-span-2 text-xs text-slate-400">
-                                    vLLM image
-                                    <input
-                                        className={inputClass}
-                                        value={runtime.image}
-                                        onChange={(event) =>
-                                            setRuntime({
-                                                ...runtime,
-                                                image: event.target.value,
-                                            })
-                                        }
-                                    />
-                                </label>
-                            ) : (
-                                <label className="md:col-span-2 text-xs text-slate-400">
-                                    Build image name
-                                    <input
-                                        className={inputClass}
-                                        placeholder="registry.example.com/llm-d-xpu:dev"
-                                        value={runtime.build_image_name}
-                                        onChange={(event) =>
-                                            setRuntime({
-                                                ...runtime,
-                                                build_image_name:
-                                                    event.target.value,
-                                            })
-                                        }
-                                    />
-                                </label>
-                            )}
-                            {runtime.image_mode === "build-from-source" && (
-                                <label className="md:col-span-3 text-xs text-slate-400">
-                                    Build source URL
-                                    <input
-                                        className={inputClass}
-                                        value={runtime.build_source_url}
-                                        onChange={(event) =>
-                                            setRuntime({
-                                                ...runtime,
-                                                build_source_url:
-                                                    event.target.value,
-                                            })
-                                        }
-                                    />
-                                </label>
-                            )}
+                        <p className="text-[10px] text-slate-500">Official source, Guide, image/build settings, and topology come from each immutable Configuration artifact. Evaluate only binds environment-specific proxy values.</p>
+                        <div className="mt-3 grid gap-3 md:grid-cols-3">
                             <label className="text-xs text-slate-400">
                                 HTTP proxy
                                 <input
@@ -886,8 +802,17 @@ export default function OptimizationEvaluateWorkspaceV2({ onNavigate }) {
                             key={index}
                             value={item}
                             index={index}
-                            guides={resolvedSource?.guides || []}
+                            artifact={configurationArtifact}
                             onChange={(patch) => updateWorkload(index, patch)}
+                            onDuplicate={() => setWorkloads((items) => [
+                                ...items.slice(0, index + 1),
+                                {
+                                    ...item,
+                                    id: `${item.id}-load-${items.length + 1}`,
+                                    benchmark: { ...item.benchmark, parallelism: Math.min(32, Math.max(2, Number(item.benchmark.parallelism || 1) * 2)) },
+                                },
+                                ...items.slice(index + 1),
+                            ])}
                             onRemove={
                                 workloads.length > 1
                                     ? () =>
@@ -913,7 +838,7 @@ export default function OptimizationEvaluateWorkspaceV2({ onNavigate }) {
                             />
                         </label>
                         <button
-                            disabled={busy || !session || !resolvedSource}
+                            disabled={busy || !session || (!configurationArtifact && workloads.some((item) => !item.configuration_artifact_id))}
                             className="inline-flex h-10 items-center gap-2 bg-cyan-500 px-4 text-sm font-semibold text-slate-950 disabled:opacity-40"
                         >
                             <Play className="h-4 w-4" />
@@ -999,6 +924,20 @@ export default function OptimizationEvaluateWorkspaceV2({ onNavigate }) {
                             <Clock3 className="h-4 w-4" />
                             No evaluations yet.
                         </p>
+                    )}
+                    {benchmarkRuns.length > 0 && (
+                        <div className="border-t border-slate-800 pt-3">
+                            <h3 className="mb-2 text-xs font-semibold text-slate-400">Standalone benchmarks</h3>
+                            {benchmarkRuns.map((run) => (
+                                <div key={run.id} className="mb-2 border border-slate-800 p-2 text-xs">
+                                    <div className="flex items-center justify-between gap-2">
+                                        <span className="truncate font-mono">{run.id}</span>
+                                        <span className={`border px-2 py-0.5 text-[10px] ${tone(run.status)}`}>{run.status}</span>
+                                    </div>
+                                    <p className="mt-1 text-[10px] text-slate-500">{run.workload} · parallelism {run.parallelism}</p>
+                                </div>
+                            ))}
+                        </div>
                     )}
                 </aside>
             </div>

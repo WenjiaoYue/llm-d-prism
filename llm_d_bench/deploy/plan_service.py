@@ -11,6 +11,7 @@ from llm_d_bench.deploy.contracts import (
     DeploymentRunStatus,
 )
 from llm_d_bench.deploy.run_store import JsonDeploymentRunStore
+from llm_d_bench.utils.artifacts import configuration_checksum
 
 
 class DeploymentPlanService:
@@ -19,13 +20,48 @@ class DeploymentPlanService:
         self._planner = planner or DeploymentConfigurationPlanner()
 
     def create_run(self, request: DeploymentRunCreateRequest) -> DeploymentRun:
+        configurations = [
+            self._apply_runtime_binding(configuration, request)
+            for configuration in request.configurations
+        ]
         run = DeploymentRun(
-            source_configurations=request.configurations,
+            source_configurations=configurations,
             failure_policy=request.failure_policy,
-            provenance=request.provenance,
+            provenance={
+                **request.provenance,
+                **({"runtime_binding": request.runtime_binding.model_dump(mode="json")} if request.runtime_binding else {}),
+            },
         )
-        run.cases = self._planner.plan(request.configurations, run_id=run.id, provenance=request.provenance)
+        run.cases = self._planner.plan(configurations, run_id=run.id, provenance=run.provenance)
         return self._store.create_run(run)
+
+    @staticmethod
+    def _apply_runtime_binding(configuration, request: DeploymentRunCreateRequest):
+        binding = request.runtime_binding
+        if binding is None or not binding.environment:
+            return configuration
+        runtime = configuration.content.get("runtime")
+        if not isinstance(runtime, dict):
+            raise ValueError("deployable configuration requires content.runtime before runtime binding")
+        content = {
+            **configuration.content,
+            "runtime": {
+                **runtime,
+                "environment": {
+                    **(runtime.get("environment") if isinstance(runtime.get("environment"), dict) else {}),
+                    **binding.environment,
+                },
+            },
+        }
+        return configuration.model_copy(update={
+            "content": content,
+            "checksum": configuration_checksum(content),
+            "provenance": {
+                **configuration.provenance,
+                "configuration_checksum": configuration.checksum,
+                "runtime_binding_schema": binding.schema_version,
+            },
+        })
 
     def retry_case(self, run_id: str, case_id: str) -> DeploymentCase:
         run = self._store.get_run(run_id)

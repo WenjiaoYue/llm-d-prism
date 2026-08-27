@@ -22,7 +22,7 @@ import {
     MOCK_MODELS, MOCK_ACCELERATORS, CANDIDATE_SOURCES,
     searchCandidates, runBenchmark, runSimulation, computeTco, recommend,
 } from './mockBackend';
-import { checkOptimalBenchSupport, searchOptimalBenchCandidates } from './candidateBackend';
+import { checkAicSupport, searchAicCandidates } from './candidateBackend';
 import { renderConfiguration, resolveConfigurations, saveConfiguration } from './configurationBackend';
 import { loadGuideCatalog, planGuideDeployment } from './guidePlanningBackend';
 import {
@@ -526,7 +526,7 @@ export function WorkflowProvider({ children }) {
         setCandidateSupportError('');
         setCandidateSupport(null);
         try {
-            const result = await checkOptimalBenchSupport(workload, candidateSearchConfig);
+            const result = await checkAicSupport(workload, candidateSearchConfig);
             setCandidateSupport(result);
             return result;
         } catch (error) {
@@ -557,7 +557,7 @@ export function WorkflowProvider({ children }) {
             const loadSourceIds = [...generatedSourceIds];
             const sourceLoads = generatedSourceIds.map(async (source) => ({
                 source,
-                candidates: await searchOptimalBenchCandidates(workload, [source], candidateSearchConfig, manualCandidate),
+                candidates: await searchAicCandidates(workload, [source], candidateSearchConfig, manualCandidate),
             }));
             if (requestedSourceIds.includes('historical')) {
                 loadSourceIds.push('historical');
@@ -671,7 +671,6 @@ export function WorkflowProvider({ children }) {
             }
             const generated = await Promise.all(resolved.map(async (result, index) => {
                 const rendered = await renderConfiguration(result.candidate_config, {
-                    format: 'helm',
                     guide_ref: `${result.candidate_config.type}-deployment`,
                     template_ref: `templates/${result.candidate_config.type}`,
                 });

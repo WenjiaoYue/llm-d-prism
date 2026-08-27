@@ -29,7 +29,9 @@ import ClusterMonitoringStackDashboard from './components/ClusterMonitoringStack
 import OptimizationClusterOverview from './components/OptimizationClusterOverview';
 import SubmitValidationPage from './components/DataConnections/SubmitValidationPage';
 import OptimizationEvaluateWorkspace from './components/OptimizationEvaluateWorkspaceV2';
+import EvaluationDashboard from './components/EvaluationDashboard';
 import OptimizationEvaluationDetails from './components/OptimizationEvaluationDetails';
+import OptimizationConfiguration from './components/OptimizationConfiguration';
 import SimulationDashboard from './components/SimulationDashboard';
 import OptimizationStage, { OptimizationOverview } from './components/OptimizationWorkspace/OptimizationWorkspace';
 import { WorkflowProvider } from './components/OptimizationWorkspace/WorkflowContext';
@@ -271,10 +273,11 @@ function App() {
             {currentView === 'regressions-analysis' && <RegressionsAnalysisDashboard onNavigateBack={() => handleNavigate('home')} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} />}
             {currentView === 'cluster-monitoring-stack' && <ClusterMonitoringStackDashboard onNavigateBack={() => handleNavigate('home')} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} initialClusterId={navigationParams.clusterId} />}
             {currentView === 'optimization-cluster' && <OptimizationClusterOverview onNavigate={handleNavigate} onNavigateBack={() => handleNavigate('home')} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} />}
-            {currentView === 'optimization-evaluate' && <OptimizationEvaluateWorkspace onNavigate={handleNavigate} />}
+            {currentView === 'optimization-evaluate' && <EvaluationDashboard onNavigate={handleNavigate} />}
             {currentView === 'optimization-evaluation-details' && <OptimizationEvaluationDetails onNavigate={handleNavigate} />}
-            {currentView === 'optimization-explore' && <div className="p-8 text-center text-slate-400 mt-20">Optimization / Explore module is ready for implementation.</div>}
-            {['optimization-workspace', 'optimization-deploy'].includes(currentView) && <OptimizationOverview onNavigateBack={() => handleNavigate('home')} onNavigate={handleNavigate} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} />}
+            {currentView === 'optimization-explore' && <OptimizationConfiguration onNavigate={handleNavigate} />}
+            {currentView === 'optimization-deploy' && <OptimizationEvaluateWorkspace onNavigate={handleNavigate} />}
+            {currentView === 'optimization-workspace' && <OptimizationOverview onNavigateBack={() => handleNavigate('home')} onNavigate={handleNavigate} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} />}
             {currentView === 'optimization-simulate' && <SimulationDashboard onNavigateBack={() => handleNavigate('home')} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} />}
             {['opt-define', 'opt-search', 'opt-deploy', 'opt-benchmark', 'opt-performance'].includes(currentView) && (
               <OptimizationStage stageView={currentView} onNavigateBack={() => handleNavigate('home')} onNavigate={handleNavigate} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} />

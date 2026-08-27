@@ -109,9 +109,11 @@ const jobs = new Map<string, Job>();
 function childEnv(sessionId?: unknown): NodeJS.ProcessEnv {
     const existingNoProxy = process.env.NO_PROXY || process.env.no_proxy || '';
     const noProxy = [existingNoProxy, CLUSTER_NO_PROXY].filter(Boolean).join(',');
+    const sessionKubeconfig = sessionId ? clusterSessionKubeconfig(sessionId) : null;
     return {
         ...process.env,
-        KUBECONFIG: sessionId ? clusterSessionKubeconfig(sessionId) || KUBECONFIG : KUBECONFIG,
+        // A supplied session must never fall back to the BFF host's default cluster.
+        KUBECONFIG: sessionId ? sessionKubeconfig || '/dev/null' : KUBECONFIG,
         LLM_D_ROOT,
         NO_PROXY: noProxy,
         no_proxy: noProxy,

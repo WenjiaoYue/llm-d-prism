@@ -26,7 +26,7 @@ export function resolveConfigurations(request) {
 export function renderConfiguration(candidateConfig, render = {}) {
     return postConfiguration('render', {
         candidate_config: candidateConfig,
-        render: { format: 'helm', ...render },
+        render: { ...render, format: 'manifest' },
     });
 }
 
@@ -35,4 +35,18 @@ export function saveConfiguration(deployableConfiguration, name) {
         deployable_configuration: deployableConfiguration,
         file: { name },
     });
+}
+
+export async function loadConfigurationCapabilities() {
+    const response = await fetch('/api/v1/configurations/capabilities');
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(payload.detail || 'Unable to load deployment capabilities');
+    return payload;
+}
+
+export async function loadConfigurationArtifacts() {
+    const response = await fetch('/api/v1/configurations/artifacts');
+    const payload = await response.json().catch(() => ([]));
+    if (!response.ok) throw new Error(payload.detail || 'Unable to load saved deployment YAML files');
+    return Array.isArray(payload) ? payload : [];
 }

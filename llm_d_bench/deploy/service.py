@@ -213,12 +213,13 @@ class GuideAdapterDeploymentService:
 
         provider_artifact: GuideDeploymentArtifact | None = None
         provider_execution: dict[str, Any] | None = None
-        namespace: str | None = None
+        namespace: str | None = self._namespace_factory(request)
         try:
+            overrides["_deployment_namespace"] = namespace
             provider_artifact = await adapter.render(definition, overrides)
             artifact = self._deployment_artifact(request, artifact_input, provider_artifact)
-            namespace = self._namespace_factory(request)
             provider_execution = await adapter.deploy(provider_artifact, {"namespace": namespace})
+            provider_execution["_artifact"] = provider_artifact
             deployment_snapshot = await adapter.diagnostics(provider_execution)
             self._log_archive.append_snapshot(execution_id, "deployed", deployment_snapshot)
             readiness = await adapter.readiness(provider_execution)
@@ -426,9 +427,11 @@ class GuideAdapterDeploymentService:
             guide_id=provider_ref,
             artifact_hash=execution.artifact.artifact_hash,
             manifest_ref=execution.artifact.manifest_ref,
+            manifest_checksum=execution.artifact.manifest_checksum,
             source_ref=execution.artifact.source_ref,
+            deployment_contract=dict(execution.artifact.rendered_payload.value.get("deployment_contract") or {}),
         )
-        return adapter, artifact, {"namespace": execution.namespace}
+        return adapter, artifact, {"namespace": execution.namespace, "_artifact": artifact}
 
     async def refresh_diagnostics(self, execution: DeploymentExecution) -> DeploymentExecution:
         provider_state = self._provider_executions.get(execution.execution_id)
@@ -593,7 +596,10 @@ class GuideAdapterDeploymentService:
             values_checksum=provider_artifact.values_checksum if provider_artifact else None,
             rendered_payload=VersionedPayload(
                 schema_version="deploy-rendered-artifact.v1",
-                value={"provider_ref": configuration_artifact.provider_ref},
+                value={
+                    "provider_ref": configuration_artifact.provider_ref,
+                    "deployment_contract": provider_artifact.deployment_contract if provider_artifact else {},
+                },
             ),
         )
 

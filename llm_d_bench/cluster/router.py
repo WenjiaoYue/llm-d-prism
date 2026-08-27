@@ -76,7 +76,7 @@ async def cluster_session(
     cluster_id: str = Query(..., alias="clusterId", min_length=1, max_length=128),
 ) -> ClusterSessionResponse:
     cluster, session = service.get_cluster_session(cluster_id)
-    return ClusterSessionResponse(cluster=_record(cluster), session_id=session.id)
+    return ClusterSessionResponse(cluster=_record(cluster, ready=True), session_id=session.id)
 
 
 @router.get("/overview", response_model=OverviewResponse)
@@ -101,8 +101,9 @@ async def overview(
 
 @legacy_router.get("/sessions/{session_id}")
 async def get_overview_session(session_id: str) -> dict[str, object]:
-    session = sessions.get_session(session_id)
-    if session is None or not sessions.session_kubeconfig_path(session.id).is_file():
+    try:
+        session = sessions.require_active_session(session_id)
+    except ValueError:
         raise _inactive()
     return {
         "id": session.id,

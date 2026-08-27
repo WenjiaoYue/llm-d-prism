@@ -8,12 +8,14 @@ version = "0.1.0"
 description = "Simulation backend for llm-d-prism"
 requires-python = ">=3.11"
 dependencies = [
+    "aiconfigurator==0.11.0.dev20260728",
     "aiohttp>=3.9",
     "fastapi>=0.115",
     "paramiko>=3.4",
     "pydantic>=2.8",
     "python-multipart>=0.0.9",
     "pyarrow>=14",
+    "plotext>=5.3.2,<6",
     "PyYAML>=6",
     "uvicorn>=0.30",
 ]
