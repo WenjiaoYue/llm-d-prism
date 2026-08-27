@@ -15,13 +15,17 @@ import {
     Boxes,
     CheckCircle2,
     CloudCog,
+    Cpu,
     RefreshCw,
+    Rocket,
     ShieldCheck,
     Sparkles,
+    Upload,
     Webcam,
     X,
 } from 'lucide-react';
-import { Badge, Button, EmptyState, Input, Label, LoadingState, SectionLabel, Select, ToggleGroup, WellLitHeader } from '../ui';
+import { Badge, Button, EmptyState, Input, Label, LoadingState, SectionLabel, Select, WellLitHeader } from '../ui';
+import { cn } from '../../utils/cn';
 import { AcceleratorObservabilityPanel } from './AcceleratorObservabilityPanel';
 import { ClusterStackComponentTable } from './ClusterStackComponentTable';
 import { ClusterStackOperationProgress } from './ClusterStackOperationProgress';
@@ -34,9 +38,9 @@ const DEFAULT_NAMESPACE = 'llm-d-monitoring';
 const ACTIVE_OPERATION_STATUSES = new Set(['queued', 'running']);
 
 const SERVICE_TABS = [
-    { value: 'cluster', label: 'Cluster infrastructure' },
-    { value: 'accelerator', label: 'Accelerator Observability services' },
-    { value: 'deployment', label: 'Deployment monitoring' },
+    { value: 'cluster', label: 'Cluster', icon: CloudCog },
+    { value: 'accelerator', label: 'Accelerators', icon: Cpu },
+    { value: 'deployment', label: 'Deployments', icon: Rocket },
 ];
 
 export default function ClusterMonitoringStackDashboard({ onNavigateBack, onToggleMobileNav, initialClusterId }) {
@@ -46,6 +50,7 @@ export default function ClusterMonitoringStackDashboard({ onNavigateBack, onTogg
     const [clusterId, setClusterId] = useState('');
     const [clustersError, setClustersError] = useState(null);
     const [installOpen, setInstallOpen] = useState(false);
+    const [reinstallMode, setReinstallMode] = useState(false);
     const [activeServiceTab, setActiveServiceTab] = useState('cluster');
     const [operation, setOperation] = useState(null);
     const [operationError, setOperationError] = useState(null);
@@ -194,6 +199,15 @@ export default function ClusterMonitoringStackDashboard({ onNavigateBack, onTogg
         refreshStatus();
     };
 
+    const openInstall = () => {
+        setReinstallMode(false);
+        setInstallOpen(true);
+    };
+    const openReinstall = () => {
+        setReinstallMode(true);
+        setInstallOpen(true);
+    };
+
     const context = snapshot?.cluster?.context || 'Current kube context';
     const lastRefresh = status.lastUpdated
         ? status.lastUpdated.toLocaleTimeString()
@@ -248,23 +262,29 @@ export default function ClusterMonitoringStackDashboard({ onNavigateBack, onTogg
                                     <span className="text-slate-500">Updated {lastRefresh}</span>
                                 </div>
                             </div>
-                            <div className="w-full shrink-0 lg:w-72">
-                                <Label htmlFor="observability-cluster">Target cluster</Label>
-                                <Select
-                                    id="observability-cluster"
-                                    value={clusterId}
-                                    onChange={(event) => setClusterId(event.target.value)}
-                                    disabled={clusters.length === 0}
-                                >
-                                    {clusters.length === 0 && <option value="">No ready clusters</option>}
-                                    {clusters.map((cluster) => (
-                                        <option key={cluster.id} value={cluster.id}>
-                                            {cluster.name || cluster.id}
-                                        </option>
-                                    ))}
-                                </Select>
+                            <div className="w-full sm:w-96 shrink-0 rounded-2xl border-2 border-dashed border-slate-800 bg-slate-950/40 p-5 transition-all hover:border-cyan-500/50">
+                                <div className="flex items-center gap-2 text-cyan-400 font-semibold text-xs mb-3">
+                                    <Upload size={16} />
+                                    <span className="tracking-wide">Target cluster</span>
+                                </div>
+                                <div className="flex items-center gap-2">
+                                    <Select
+                                        id="observability-cluster"
+                                        value={clusterId}
+                                        onChange={(event) => setClusterId(event.target.value)}
+                                        disabled={clusters.length === 0}
+                                        className="flex-1"
+                                    >
+                                        {clusters.length === 0 && <option value="">No ready clusters</option>}
+                                        {clusters.map((cluster) => (
+                                            <option key={cluster.id} value={cluster.id}>
+                                                {cluster.name || cluster.id}
+                                            </option>
+                                        ))}
+                                    </Select>
+                                </div>
                                 {clustersError && (
-                                    <p className="mt-1.5 flex items-center gap-1.5 text-[11px] text-red-300/90">
+                                    <p className="mt-2 flex items-center gap-1.5 text-[11px] text-red-300/90">
                                         <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
                                         {clustersError.message || 'Unable to load clusters'}
                                     </p>
@@ -276,27 +296,61 @@ export default function ClusterMonitoringStackDashboard({ onNavigateBack, onTogg
                 </section>
 
                 <section>
-                    <div className="mb-3 flex items-end justify-between gap-4">
-                        <div>
-                            <SectionLabel tone="violet">Observability services</SectionLabel>
-                            <p className="text-xs text-slate-500">
-                                Cluster-level, accelerator-level, and per-deployment observability, each with its own panel.
-                            </p>
-                        </div>
+                    <div className="mb-3">
+                        <SectionLabel tone="violet">Observability services</SectionLabel>
                     </div>
-                    <div className="mb-4" role="tablist" aria-label="Observability service">
-                        <ToggleGroup options={SERVICE_TABS} value={activeServiceTab} onChange={setActiveServiceTab} fullWidth />
+                    <div
+                        className="mb-4 inline-flex flex-wrap items-center gap-1 rounded-2xl border border-slate-800/80 bg-slate-900/50 p-1.5 backdrop-blur-xl"
+                        role="tablist"
+                        aria-label="Observability service"
+                    >
+                        {SERVICE_TABS.map((tab) => {
+                            const active = tab.value === activeServiceTab;
+                            const Icon = tab.icon;
+                            return (
+                                <button
+                                    key={tab.value}
+                                    type="button"
+                                    role="tab"
+                                    aria-selected={active}
+                                    onClick={() => setActiveServiceTab(tab.value)}
+                                    className={cn(
+                                        'inline-flex items-center gap-2 rounded-xl px-4 py-2 text-sm font-semibold transition-all duration-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500/50',
+                                        active
+                                            ? 'bg-gradient-to-r from-cyan-500/20 to-emerald-500/15 text-white shadow-[0_0_18px_rgba(34,211,238,0.18)] ring-1 ring-cyan-400/30'
+                                            : 'text-slate-400 hover:bg-slate-800/60 hover:text-slate-100'
+                                    )}
+                                >
+                                    <Icon className={cn('h-4 w-4', active ? 'text-cyan-300' : 'text-slate-500')} />
+                                    {tab.label}
+                                </button>
+                            );
+                        })}
                     </div>
                 </section>
 
                 {activeServiceTab === 'cluster' && (
+                    !clusterId ? (
+                        <section className="relative overflow-hidden rounded-2xl border border-slate-800/80 bg-gradient-to-br from-slate-900/80 via-slate-900/40 to-slate-950/90 p-5 shadow-xl backdrop-blur-xl">
+                            <div className="relative">
+                                <div className="mb-4">
+                                    <SectionLabel tone="sky">Cluster infrastructure</SectionLabel>
+                                </div>
+                                <EmptyState
+                                    icon={<Boxes className="h-10 w-10" />}
+                                    title="No ready cluster selected"
+                                    message="Cluster infrastructure observability requires a ready Kubernetes cluster. No status is shown until a ready cluster is available."
+                                />
+                            </div>
+                        </section>
+                    ) : (
                     <>
                 <section className="relative overflow-hidden rounded-2xl border border-slate-800/80 bg-gradient-to-br from-slate-900/80 via-slate-900/40 to-slate-950/90 p-5 shadow-xl backdrop-blur-xl">
                     <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
                         <div className="relative rounded-xl border border-slate-800/80 bg-slate-950/55 p-4 shadow-inner">
-                            <SectionLabel tone="sky">Dashboards</SectionLabel>
+                            <SectionLabel tone="sky">Observability UI</SectionLabel>
                             <p className="mt-1 text-xs text-slate-500">
-                                Open the Prometheus and Grafana UIs for this namespace through a forwarded tunnel.
+                                Open the Prometheus and Grafana web UIs for this namespace through a forwarded tunnel.
                             </p>
                             <div className="mt-3 flex flex-wrap items-center gap-2">
                                 <Button
@@ -347,6 +401,20 @@ export default function ClusterMonitoringStackDashboard({ onNavigateBack, onTogg
                             </div>
                         </form>
                     </div>
+
+                    {snapshot?.status === 'ready' && !operationId && (
+                        <div className="mt-4 flex flex-col justify-between gap-4 rounded-xl border border-slate-800/80 bg-slate-950/55 p-4 shadow-inner sm:flex-row sm:items-center">
+                            <div>
+                                <SectionLabel tone="sky">Stack lifecycle</SectionLabel>
+                                <p className="mt-1 text-xs text-slate-500">
+                                    Reinstalling removes the existing release and deletes the monitoring namespace, permanently deleting collected metrics.
+                                </p>
+                            </div>
+                            <Button variant="outline" size="sm" onClick={openReinstall}>
+                                <RefreshCw className="h-3.5 w-3.5 text-emerald-300" /> Reinstall stack
+                            </Button>
+                        </div>
+                    )}
                 </section>
 
                 {status.error && (
@@ -449,8 +517,12 @@ export default function ClusterMonitoringStackDashboard({ onNavigateBack, onTogg
                                 </div>
                             </div>
                             {snapshot.status === 'absent' && !operationId ? (
-                                <Button size="sm" onClick={() => setInstallOpen(true)}>
+                                <Button size="sm" onClick={openInstall}>
                                     Install stack
+                                </Button>
+                            ) : snapshot.status === 'degraded' && !operationId ? (
+                                <Button size="sm" onClick={openReinstall}>
+                                    Reinstall stack
                                 </Button>
                             ) : (
                                 <Button variant="secondary" size="sm" onClick={refreshStatus} isLoading={status.loading}>
@@ -469,7 +541,7 @@ export default function ClusterMonitoringStackDashboard({ onNavigateBack, onTogg
                         <ClusterStackOperationProgress
                             operation={operation}
                             error={operationError}
-                            onRetryPreflight={snapshot.status === 'absent' ? () => setInstallOpen(true) : null}
+                            onRetryPreflight={snapshot.status === 'absent' ? openInstall : null}
                         />
                         <ClusterStackComponentTable components={snapshot.components} />
 
@@ -479,7 +551,7 @@ export default function ClusterMonitoringStackDashboard({ onNavigateBack, onTogg
                                     icon={<CloudCog className="h-10 w-10" />}
                                     title="Observability stack is not installed"
                                     message="Run mandatory preflight checks, review the installation plan, then install Prometheus and Grafana infrastructure."
-                                    action={<Button onClick={() => setInstallOpen(true)}>Install observability stack</Button>}
+                                    action={<Button onClick={openInstall}>Install observability stack</Button>}
                                 />
                             </div>
                         )}
@@ -489,8 +561,8 @@ export default function ClusterMonitoringStackDashboard({ onNavigateBack, onTogg
                                 <EmptyState
                                     icon={<AlertTriangle className="h-10 w-10" />}
                                     title="Observability stack is degraded"
-                                    message="Review component diagnostics and refresh after resolving the underlying resources. Reinstallation is not available for an existing release."
-                                    action={<Button variant="outline" onClick={refreshStatus}>Refresh status</Button>}
+                                    message="Review component diagnostics, or reinstall the stack. Reinstalling removes the existing release and deletes stored metrics."
+                                    action={<Button onClick={openReinstall}>Reinstall stack</Button>}
                                 />
                             </div>
                         )}
@@ -505,6 +577,7 @@ export default function ClusterMonitoringStackDashboard({ onNavigateBack, onTogg
                     </div>
                 )}
                     </>
+                    )
                 )}
 
                 {activeServiceTab === 'accelerator' && (
@@ -526,6 +599,7 @@ export default function ClusterMonitoringStackDashboard({ onNavigateBack, onTogg
                 isOpen={installOpen}
                 namespace={namespace}
                 clusterId={clusterId}
+                reinstall={reinstallMode}
                 onClose={() => setInstallOpen(false)}
                 onOperationStarted={startOperation}
             />

@@ -150,56 +150,30 @@ class ClusterStackOperationManager:
         cluster_id: str | None = None,
     ) -> None:
         operation.status = "running"
-        operation.phase = "invoking_installer"
         operation.started_at = datetime.now(UTC)
         self.store.save(operation)
-        argv = [str(script), "--namespace", request.namespace]
+
+        install_argv = [str(script), "--namespace", request.namespace]
         if request.mode == "individual":
-            argv.append("--individual")
+            install_argv.append("--individual")
         if request.enable_tls:
-            argv.append("--enable-tls")
-        allowed_env = {
-            name: value
-            for name, value in os.environ.items()
-            if name in {"PATH", "HOME", "KUBECONFIG", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "SSL_CERT_FILE"}
-        }
-        if cluster_id:
-            try:
-                kubeconfig = kubeconfig_environment(cluster_id).get("KUBECONFIG")
-            except FileNotFoundError:
-                kubeconfig = None
-            if kubeconfig:
-                allowed_env["KUBECONFIG"] = kubeconfig
-        timeout = float(os.getenv("MONITORING_INSTALL_TIMEOUT_SECONDS", "900"))
-        try:
-            process = await shell.spawn(
-                argv,
-                cwd=script.parent,
-                env=allowed_env,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
+            install_argv.append("--enable-tls")
+
+        commands: list[tuple[list[str], str]] = []
+        if request.reinstall:
+            commands.append(
+                ([str(script), "--namespace", request.namespace, "--uninstall"], "uninstalling")
             )
+            self._append(operation, "Reinstalling: removing the existing stack and its metrics data", "warning")
+        commands.append((install_argv, "invoking_installer"))
 
-            async def consume() -> None:
-                assert process.stdout is not None
-                async for raw_line in process.stdout:
-                    line = raw_line.decode(errors="replace")
-                    lowered = line.lower()
-                    if "dashboard" in lowered:
-                        operation.phase = "loading_dashboards"
-                    elif "waiting for" in lowered:
-                        operation.phase = "waiting_for_components"
-                    elif "crd" in lowered:
-                        operation.phase = "installing_crds"
-                    elif "helm" in lowered or "prometheus stack" in lowered:
-                        operation.phase = "installing_chart"
-                    self._append(operation, line)
-                    self.store.save(operation)
-
-            await asyncio.wait_for(asyncio.gather(process.wait(), consume()), timeout)
-            operation.exit_code = process.returncode
-            if process.returncode != 0:
-                raise RuntimeError(f"Installer exited with code {process.returncode}")
+        try:
+            for argv, phase in commands:
+                operation.phase = phase
+                self.store.save(operation)
+                operation.exit_code = await self._run_command(operation, argv, script, cluster_id)
+                if operation.exit_code != 0:
+                    raise RuntimeError(f"Installer exited with code {operation.exit_code}")
             operation.phase = "verifying"
             self.store.save(operation)
             snapshot = await verifier(request.namespace)
@@ -209,9 +183,6 @@ class ClusterStackOperationManager:
             operation.phase = "completed"
             self._append(operation, "Monitoring stack installation verified")
         except TimeoutError:
-            if "process" in locals() and process.returncode is None:
-                process.kill()
-                await process.wait()
             operation.status = "failed"
             operation.error = OperationError(
                 code="COMMAND_TIMEOUT",
@@ -228,3 +199,58 @@ class ClusterStackOperationManager:
             operation.finished_at = datetime.now(UTC)
             self._active.pop(key, None)
             self.store.save(operation)
+
+    async def _run_command(
+        self,
+        operation: ClusterStackOperationResponse,
+        argv: list[str],
+        script: Path,
+        cluster_id: str | None = None,
+    ) -> int:
+        allowed_env = {
+            name: value
+            for name, value in os.environ.items()
+            if name in {"PATH", "HOME", "KUBECONFIG", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "SSL_CERT_FILE"}
+        }
+        if cluster_id:
+            try:
+                kubeconfig = kubeconfig_environment(cluster_id).get("KUBECONFIG")
+            except FileNotFoundError:
+                kubeconfig = None
+            if kubeconfig:
+                allowed_env["KUBECONFIG"] = kubeconfig
+        timeout = float(os.getenv("MONITORING_INSTALL_TIMEOUT_SECONDS", "900"))
+        process = await shell.spawn(
+            argv,
+            cwd=script.parent,
+            env=allowed_env,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+
+        async def consume() -> None:
+            assert process.stdout is not None
+            async for raw_line in process.stdout:
+                line = raw_line.decode(errors="replace")
+                lowered = line.lower()
+                if "uninstall" in lowered or "deleting" in lowered:
+                    operation.phase = "uninstalling"
+                elif "dashboard" in lowered:
+                    operation.phase = "loading_dashboards"
+                elif "waiting for" in lowered:
+                    operation.phase = "waiting_for_components"
+                elif "crd" in lowered:
+                    operation.phase = "installing_crds"
+                elif "helm" in lowered or "prometheus stack" in lowered:
+                    operation.phase = "installing_chart"
+                self._append(operation, line)
+                self.store.save(operation)
+
+        try:
+            await asyncio.wait_for(asyncio.gather(process.wait(), consume()), timeout)
+        except TimeoutError:
+            if process.returncode is None:
+                process.kill()
+                await process.wait()
+            raise
+        return process.returncode

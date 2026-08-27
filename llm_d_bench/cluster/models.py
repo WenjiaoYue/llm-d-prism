@@ -58,6 +58,7 @@ class NodeSummary(StrictModel):
     memory_bytes: int = Field(default=0, alias="memoryBytes")
     gpu: bool = False
     gpu_count: int = Field(default=0, alias="gpuCount")
+    role: str = "worker"
 
 
 class ClusterHardwareSummary(StrictModel):

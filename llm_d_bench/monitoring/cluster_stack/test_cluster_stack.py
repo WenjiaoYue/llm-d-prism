@@ -21,9 +21,10 @@ def _result(argv: list[str], stdout: str = "", stderr: str = "", returncode: int
 
 
 class FakeRunner:
-    def __init__(self, *, installed: bool, include_pods: bool = False) -> None:
+    def __init__(self, *, installed: bool, include_pods: bool = False, use_labels: bool = True) -> None:
         self.installed = installed
         self.include_pods = include_pods
+        self.use_labels = use_labels
 
     def executable(self, name: str) -> str | None:
         return f"/usr/bin/{name}"
@@ -78,7 +79,16 @@ class FakeRunner:
                     ]
             return _result(argv, json.dumps({"items": items}))
         if "app.kubernetes.io/name=prometheus-operator" in command:
+            items = [self._deployment("shared-prometheus-operator")] if self.installed and self.use_labels else []
+            return _result(argv, json.dumps({"items": items}))
+        if "app=node-exporter" in command:
+            items = [self._daemonset("shared-node-exporter")] if self.installed and self.use_labels else []
+            return _result(argv, json.dumps({"items": items}))
+        if "--all-namespaces" in command and "pods,deployments" in command and "-l" not in command:
             items = [self._deployment("shared-prometheus-operator")] if self.installed else []
+            return _result(argv, json.dumps({"items": items}))
+        if "--all-namespaces" in command and "pods,daemonsets" in command and "-l" not in command:
+            items = [self._daemonset("shared-node-exporter")] if self.installed else []
             return _result(argv, json.dumps({"items": items}))
         if "grafana_dashboard=1" in command:
             items = [{"kind": "ConfigMap", "metadata": {"name": "llm-d-dashboard"}}] if self.installed else []
@@ -94,6 +104,14 @@ class FakeRunner:
             "metadata": {"name": name},
             "spec": {"replicas": 1},
             "status": {"replicas": 1, "readyReplicas": 1},
+        }
+
+    @staticmethod
+    def _daemonset(name: str) -> dict:
+        return {
+            "kind": "DaemonSet",
+            "metadata": {"name": name},
+            "status": {"numberReady": 1, "desiredNumberScheduled": 1},
         }
 
     @staticmethod
@@ -140,8 +158,24 @@ async def test_discovery_reports_ready_with_external_operator():
     assert components["prometheus"].status == "ready"
     assert components["grafana"].status == "ready"
     assert components["prometheus_operator"].status == "external"
+    assert components["node_exporter"].status == "external"
+    assert components["node_exporter"].source == "cluster"
     assert components["alertmanager"].status == "ready"
     assert components["monitoring_crds"].ready == 3
+
+
+@pytest.mark.asyncio
+async def test_discovery_reports_external_when_labels_absent():
+    # Operators/node-exporters installed without the standard labels are still
+    # discovered cluster-wide by name, mirroring the installer's detection.
+    status = await discover_cluster_stack("llm-d-monitoring", FakeRunner(installed=True, use_labels=False))
+
+    assert status.status == "ready"
+    components = {component.name: component for component in status.components}
+    assert components["prometheus_operator"].status == "external"
+    assert components["prometheus_operator"].source == "cluster"
+    assert components["node_exporter"].status == "external"
+    assert components["node_exporter"].source == "cluster"
 
 
 @pytest.mark.asyncio
@@ -276,6 +310,54 @@ async def test_install_operation_requires_ready_verification(tmp_path: Path):
     assert completed.phase == "completed"
     assert all("admin" not in entry.message.rsplit(":", 1)[-1].strip() for entry in completed.logs)
     assert os.path.isfile(tmp_path / "operations" / f"{created.operation_id}.json")
+
+
+@pytest.mark.asyncio
+async def test_reinstall_runs_uninstall_then_install(tmp_path: Path):
+    import asyncio
+    from datetime import UTC, datetime
+
+    from llm_d_bench.monitoring.cluster_stack.models import (
+        ClusterStackStatusResponse,
+        ClusterSummary,
+        HelmReleaseSummary,
+    )
+    from llm_d_bench.monitoring.cluster_stack.operations import ClusterStackOperationManager, OperationStore
+
+    script = tmp_path / "install.sh"
+    script.write_text("#!/bin/sh\necho \"argv: $*\"\n", encoding="utf-8")
+    script.chmod(script.stat().st_mode | 0o100)
+    manager = ClusterStackOperationManager(OperationStore(tmp_path / "operations"))
+
+    async def verify(namespace: str) -> ClusterStackStatusResponse:
+        return ClusterStackStatusResponse(
+            cluster=ClusterSummary(context="kind-test", reachable=True, platform="kubernetes"),
+            namespace=namespace,
+            release=HelmReleaseSummary(status="deployed"),
+            status="ready",
+            message="ready",
+            observed_at=datetime.now(UTC),
+        )
+
+    created = await manager.create(
+        ClusterStackInstallRequest(reinstall=True),
+        context="kind-test",
+        script=script,
+        verifier=verify,
+        idempotency_key="reinstall-1",
+    )
+    for _ in range(50):
+        completed = manager.get(created.operation_id)
+        if completed and completed.status in {"succeeded", "failed"}:
+            break
+        await asyncio.sleep(0.01)
+
+    assert completed is not None
+    assert completed.status == "succeeded"
+    argv_lines = [entry.message for entry in completed.logs if entry.message.startswith("argv:")]
+    assert len(argv_lines) == 2
+    assert "--uninstall" in argv_lines[0]
+    assert "--uninstall" not in argv_lines[1]
 
 
 @pytest.mark.asyncio

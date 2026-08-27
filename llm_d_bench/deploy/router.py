@@ -122,6 +122,19 @@ async def list_runs(query: str = ""):
     return _list_runs(query)
 
 
+@router.get("/cluster/{cluster_id}")
+async def list_cluster_deployments(cluster_id: str):
+    """List deployment records (cases) targeting a specific cluster."""
+    deployments: list[dict] = []
+    for run in reversed(_store.list_runs()):
+        if str(run.provenance.get("cluster_server_id") or "") != cluster_id:
+            continue
+        for case in run.cases:
+            execution = _store.get_execution(case.execution_id) if case.execution_id else None
+            deployments.append(_deployment_payload(case, execution))
+    return deployments
+
+
 @router.get("/runs/{run_id}")
 async def get_run(run_id: str):
     run = _store.get_run(run_id)
@@ -212,7 +225,7 @@ async def clean_case(run_id: str, case_id: str, request: CleanCaseRequest):
     return _case_response(case, execution)
 
 
-def _case_response(case, execution):
+def _deployment_payload(case, execution):
     content = {}
     if case and case.create_request.configuration_artifacts:
         try:
@@ -224,6 +237,8 @@ def _case_response(case, execution):
     runtime = content.get("runtime") if isinstance(content, dict) else {}
     manifest_ref = str(execution.artifact.manifest_ref or "") if execution else ""
     provider_ref = case.provider_ref if case else ""
+    policy = case.create_request.deployment_policy.value if case else {}
+    deployment_name = str((policy or {}).get("deployment_name") or "") or provider_ref
     backend = (
         "sglang"
         if "sglang" in manifest_ref or "sglang" in provider_ref
@@ -232,19 +247,24 @@ def _case_response(case, execution):
         else None
     )
     return {
+        "run_id": case.run_id if case else None,
+        "case_id": case.id if case else None,
+        "name": deployment_name or None,
+        "status": case.status.value if case else None,
+        "namespace": execution.namespace if execution else None,
+        "endpoint": execution.endpoint.url if execution and execution.endpoint else None,
+        "guide": provider_ref or None,
+        "backend": backend,
+        "model_name": model.get("name") if isinstance(model, dict) else None,
+        "replicas": decode.get("replicaCount") if isinstance(decode, dict) else None,
+        "tensor_parallel_size": decode.get("tensorParallelSize") if isinstance(decode, dict) else None,
+        "image": runtime.get("image") if isinstance(runtime, dict) else None,
+    }
+
+
+def _case_response(case, execution):
+    return {
         "case": case,
         "execution": execution,
-        "deployment": {
-            "run_id": case.run_id if case else None,
-            "case_id": case.id if case else None,
-            "status": case.status if case else None,
-            "namespace": execution.namespace if execution else None,
-            "endpoint": execution.endpoint.url if execution and execution.endpoint else None,
-            "guide": provider_ref or None,
-            "backend": backend,
-            "model_name": model.get("name") if isinstance(model, dict) else None,
-            "replicas": decode.get("replicaCount") if isinstance(decode, dict) else None,
-            "tensor_parallel_size": decode.get("tensorParallelSize") if isinstance(decode, dict) else None,
-            "image": runtime.get("image") if isinstance(runtime, dict) else None,
-        },
+        "deployment": _deployment_payload(case, execution),
     }

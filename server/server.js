@@ -16,6 +16,7 @@ import express from 'express';
 import compression from 'compression';
 import { GoogleAuth, UserRefreshClient } from 'google-auth-library';
 import fs from 'fs';
+import os from 'os';
 import yaml from 'js-yaml';
 import crypto from 'crypto';
 import rateLimit from 'express-rate-limit';
@@ -36,11 +37,11 @@ const __dirname = path.dirname(__filename);
 
 // Local benchmark reports directory, shared outside the Prism checkout.
 const LOCAL_DIR = path.resolve(
-    process.env.PRISM_LOCAL_DIR || '/root/.llm_d_bench/run_store'
+    process.env.PRISM_LOCAL_DIR || path.join(os.homedir(), '.llm_d_bench', 'run_store')
 );
 
 const app = express();
-const port = process.env.PORT || 3000;
+const port = Number(process.env.SERVER_PORT) || Number(process.env.PORT) || 3000;
 
 // Trust the first proxy (Cloud Run Load Balancer) to properly resolve X-Forwarded-For
 app.set('trust proxy', 1);
@@ -204,7 +205,13 @@ app.get('/api/local/list', async (req, res) => {
     const items = [];
 
     const scanDirectory = (currentDir, relativePrefix = '') => {
-        const files = fs.readdirSync(currentDir, { withFileTypes: true });
+        let files;
+        try {
+            files = fs.readdirSync(currentDir, { withFileTypes: true });
+        } catch (error) {
+            console.warn(`[local/list] skipping unreadable directory ${currentDir}: ${error.message}`);
+            return;
+        }
         for (const f of files) {
             if (f.name.startsWith('.')) continue;
 

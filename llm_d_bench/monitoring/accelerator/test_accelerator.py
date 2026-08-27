@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 
 from llm_d_bench.api.main import app
 from llm_d_bench.monitoring.accelerator.intel_gpu import IntelGpuProvider, _availability
+from llm_d_bench.utils import kubernetes as kubernetes_module
 from llm_d_bench.monitoring.accelerator.models import (
     AcceleratorInstallRequest,
     AcceleratorStatusResponse,
@@ -27,6 +28,8 @@ from llm_d_bench.monitoring.accelerator.service import (
     _grafana_dashboard_path,
     _service_port,
     _slugify,
+    get_links,
+    get_status,
     validate_namespace,
 )
 from llm_d_bench.monitoring.cluster_stack.models import (
@@ -39,6 +42,12 @@ from llm_d_bench.utils.shell import CommandResult
 
 def _result(argv: list[str], stdout: str = "", stderr: str = "", returncode: int = 0) -> CommandResult:
     return CommandResult(tuple(argv), returncode, stdout, stderr)
+
+
+def _patch_runner(monkeypatch, runner: "FakeRunner") -> "FakeRunner":
+    """Route the provider's scoped runner (used by kubernetes/helm helpers) to a fake."""
+    monkeypatch.setattr(kubernetes_module, "scoped_runner", lambda cluster_id=None: runner)
+    return runner
 
 
 class FakeRunner:
@@ -54,6 +63,7 @@ class FakeRunner:
         self.access_mode = access_mode
         self.gpu_nodes = gpu_nodes
         self.degraded = degraded
+        self.labeled_nodes: list[str] = []
 
     def executable(self, name: str) -> str | None:
         return f"/usr/bin/{name}"
@@ -96,8 +106,25 @@ class FakeRunner:
                 items = [{"kind": "ConfigMap", "metadata": {"name": "xpumd-dashboard"}}]
             return _result(argv, json.dumps({"items": items}))
         if command.startswith("kubectl get nodes"):
-            items = [{"metadata": {"name": "gpu-node-1"}}] if self.gpu_nodes else []
+            items = []
+            if self.gpu_nodes:
+                items = [
+                    {
+                        "metadata": {"name": "gpu-node-1"},
+                        "status": {"allocatable": {"gpu.intel.com/monitoring": "1"}},
+                    }
+                ]
             return _result(argv, json.dumps({"items": items}))
+        if command.startswith("kubectl get resourceslices"):
+            items = (
+                [{"spec": {"driver": "gpu.intel.com", "nodeName": "gpu-node-1"}}]
+                if self.gpu_nodes
+                else []
+            )
+            return _result(argv, json.dumps({"items": items}))
+        if command.startswith("kubectl label node"):
+            self.labeled_nodes.append(argv[3])
+            return _result(argv, "node/gpu-node-1 labeled\n")
         if command == "kubectl get daemonsets --all-namespaces -o json":
             return _result(argv, json.dumps({"items": self._access_daemonsets()}))
         if command.startswith("kubectl get namespace"):
@@ -140,9 +167,10 @@ class FakeRunner:
 
 
 @pytest.mark.asyncio
-async def test_discovery_reports_absent():
+async def test_discovery_reports_absent(monkeypatch):
     provider = IntelGpuProvider()
-    status = await provider.discover_status("intel-xpumd", FakeRunner(installed=False))
+    _patch_runner(monkeypatch, FakeRunner(installed=False))
+    status = await provider.discover_status("intel-xpumd", None)
 
     assert status.status == "absent"
     assert status.cluster_reachable is True
@@ -153,9 +181,10 @@ async def test_discovery_reports_absent():
 
 
 @pytest.mark.asyncio
-async def test_discovery_reports_ready():
+async def test_discovery_reports_ready(monkeypatch):
     provider = IntelGpuProvider()
-    status = await provider.discover_status("intel-xpumd", FakeRunner(installed=True))
+    _patch_runner(monkeypatch, FakeRunner(installed=True))
+    status = await provider.discover_status("intel-xpumd", None)
 
     assert status.status == "ready"
     components = {component.name: component for component in status.components}
@@ -167,11 +196,10 @@ async def test_discovery_reports_ready():
 
 
 @pytest.mark.asyncio
-async def test_access_mode_detection_plugin():
+async def test_access_mode_detection_plugin(monkeypatch):
     provider = IntelGpuProvider()
-    status = await provider.discover_status(
-        "intel-xpumd", FakeRunner(installed=False, access_mode="plugin")
-    )
+    _patch_runner(monkeypatch, FakeRunner(installed=False, access_mode="plugin"))
+    status = await provider.discover_status("intel-xpumd", None)
 
     plugin = next(mode for mode in status.access_modes if mode.mode == "plugin")
     assert plugin.detected is True
@@ -194,7 +222,7 @@ def test_plugin_requires_enable_monitoring_flag():
 
 
 @pytest.mark.asyncio
-async def test_preflight_blocks_on_missing_monitoring_stack():
+async def test_preflight_blocks_on_missing_monitoring_stack(monkeypatch):
     provider = IntelGpuProvider()
     monitoring = ClusterStackStatusResponse(
         cluster=ClusterSummary(reachable=True, platform="kubernetes"),
@@ -204,8 +232,9 @@ async def test_preflight_blocks_on_missing_monitoring_stack():
         message="degraded",
         observed_at=datetime.now(UTC),
     )
+    _patch_runner(monkeypatch, FakeRunner(installed=False))
     result = await provider.preflight(
-        AcceleratorInstallRequest(), FakeRunner(installed=False), monitoring_status=monitoring
+        AcceleratorInstallRequest(), None, monitoring_status=monitoring
     )
 
     checks = {check.name: check for check in result.checks}
@@ -214,7 +243,7 @@ async def test_preflight_blocks_on_missing_monitoring_stack():
 
 
 @pytest.mark.asyncio
-async def test_preflight_gpu_nodes_is_advisory():
+async def test_preflight_label_checks_are_non_blocking(monkeypatch):
     provider = IntelGpuProvider()
     monitoring = ClusterStackStatusResponse(
         cluster=ClusterSummary(reachable=True, platform="kubernetes"),
@@ -224,22 +253,25 @@ async def test_preflight_gpu_nodes_is_advisory():
         message="ready",
         observed_at=datetime.now(UTC),
     )
+    _patch_runner(monkeypatch, FakeRunner(installed=False, gpu_nodes=False))
     result = await provider.preflight(
         AcceleratorInstallRequest(),
-        FakeRunner(installed=False, gpu_nodes=False),
+        None,
         monitoring_status=monitoring,
     )
 
     checks = {check.name: check for check in result.checks}
     assert checks["gpu_nodes"].passed is False
-    assert any("Pending" in warning for warning in result.warnings)
+    assert checks["gpu_nodes"].blocking is False
+    assert checks["access_label"].passed is False
+    assert checks["access_label"].blocking is False
     assert result.allowed is True
     assert result.status == "absent"
     assert result.command_preview[0] == "helm"
 
 
 @pytest.mark.asyncio
-async def test_preflight_allows_reconcile_when_degraded():
+async def test_preflight_access_label_only_for_dra(monkeypatch):
     provider = IntelGpuProvider()
     monitoring = ClusterStackStatusResponse(
         cluster=ClusterSummary(reachable=True, platform="kubernetes"),
@@ -249,12 +281,57 @@ async def test_preflight_allows_reconcile_when_degraded():
         message="ready",
         observed_at=datetime.now(UTC),
     )
-    runner = FakeRunner(installed=True, degraded=True)
-    status = await provider.discover_status("intel-xpumd", runner)
+    _patch_runner(monkeypatch, FakeRunner(installed=False, access_mode="plugin", gpu_nodes=False))
+    result = await provider.preflight(
+        AcceleratorInstallRequest(access_mode="plugin"),
+        None,
+        monitoring_status=monitoring,
+    )
+
+    check_names = {check.name for check in result.checks}
+    assert "access_label" not in check_names
+    assert "gpu_nodes" in check_names  # gpu_nodes is shown for plugin too
+
+
+@pytest.mark.asyncio
+async def test_prepare_nodes_labels_gpu_nodes_for_dra(monkeypatch):
+    provider = IntelGpuProvider()
+    runner = _patch_runner(
+        monkeypatch, FakeRunner(installed=False, access_mode="dra", gpu_nodes=True)
+    )
+    await provider.prepare_nodes(None, access_mode="dra")
+
+    assert runner.labeled_nodes == ["gpu-node-1"]
+
+
+@pytest.mark.asyncio
+async def test_prepare_nodes_labels_gpu_nodes_for_plugin(monkeypatch):
+    provider = IntelGpuProvider()
+    runner = _patch_runner(
+        monkeypatch, FakeRunner(installed=False, access_mode="plugin", gpu_nodes=True)
+    )
+    await provider.prepare_nodes(None, access_mode="plugin")
+
+    assert runner.labeled_nodes == ["gpu-node-1"]
+
+
+@pytest.mark.asyncio
+async def test_preflight_allows_reconcile_when_degraded(monkeypatch):
+    provider = IntelGpuProvider()
+    monitoring = ClusterStackStatusResponse(
+        cluster=ClusterSummary(reachable=True, platform="kubernetes"),
+        namespace="llm-d-monitoring",
+        release=HelmReleaseSummary(name="llmd", status="deployed"),
+        status="ready",
+        message="ready",
+        observed_at=datetime.now(UTC),
+    )
+    _patch_runner(monkeypatch, FakeRunner(installed=True, degraded=True))
+    status = await provider.discover_status("intel-xpumd", None)
     assert status.status == "degraded"
 
     result = await provider.preflight(
-        AcceleratorInstallRequest(), runner, monitoring_status=monitoring
+        AcceleratorInstallRequest(), None, monitoring_status=monitoring
     )
 
     checks = {check.name: check for check in result.checks}
@@ -265,7 +342,7 @@ async def test_preflight_allows_reconcile_when_degraded():
 
 
 @pytest.mark.asyncio
-async def test_preflight_allows_reconcile_when_ready():
+async def test_preflight_allows_reconcile_when_ready(monkeypatch):
     provider = IntelGpuProvider()
     monitoring = ClusterStackStatusResponse(
         cluster=ClusterSummary(reachable=True, platform="kubernetes"),
@@ -275,12 +352,12 @@ async def test_preflight_allows_reconcile_when_ready():
         message="ready",
         observed_at=datetime.now(UTC),
     )
-    runner = FakeRunner(installed=True)
-    status = await provider.discover_status("intel-xpumd", runner)
+    _patch_runner(monkeypatch, FakeRunner(installed=True))
+    status = await provider.discover_status("intel-xpumd", None)
     assert status.status == "ready"
 
     result = await provider.preflight(
-        AcceleratorInstallRequest(), runner, monitoring_status=monitoring
+        AcceleratorInstallRequest(), None, monitoring_status=monitoring
     )
 
     checks = {check.name: check for check in result.checks}
@@ -328,45 +405,71 @@ def test_slugify_matches_grafana_title():
 
 
 @pytest.mark.asyncio
-async def test_grafana_dashboard_path_resolves_uid_from_configmap():
-    class DashboardRunner:
-        async def run(self, argv: list[str], timeout: float = 10) -> CommandResult:
-            del timeout
-            assert "grafana_dashboard=1" in " ".join(argv)
-            return _result(
-                argv,
-                json.dumps(
-                    {
-                        "items": [
-                            {
-                                "kind": "ConfigMap",
-                                "metadata": {"name": "xpumd-dashboard"},
-                                "data": {
-                                    "dashboard.json": json.dumps(
-                                        {
-                                            "uid": "9VxbZDPink",
-                                            "title": "Intel XPU Manager v2 Exporter",
-                                        }
-                                    )
-                                },
-                            }
-                        ]
-                    }
-                ),
-            )
+async def test_grafana_dashboard_path_resolves_uid_from_configmap(monkeypatch):
+    async def fake_list_resources(resource, *, namespace=None, selector=None, cluster_id=None):
+        assert resource == "configmaps"
+        assert namespace == "llm-d-monitoring"
+        assert selector == "grafana_dashboard=1"
+        assert cluster_id == "test-cluster"
+        return [
+            {
+                "kind": "ConfigMap",
+                "metadata": {"name": "xpumd-dashboard"},
+                "data": {
+                    "dashboard.json": json.dumps(
+                        {
+                            "uid": "9VxbZDPink",
+                            "title": "Intel XPU Manager v2 Exporter",
+                        }
+                    )
+                },
+            }
+        ]
 
-    path = await _grafana_dashboard_path("llm-d-monitoring", DashboardRunner())
+    monkeypatch.setattr(
+        "llm_d_bench.monitoring.accelerator.service.list_resources", fake_list_resources
+    )
+
+    path = await _grafana_dashboard_path("llm-d-monitoring", "test-cluster")
     assert path == "/d/9VxbZDPink/intel-xpu-manager-v2-exporter"
 
 
 @pytest.mark.asyncio
-async def test_grafana_dashboard_path_returns_none_without_dashboard():
-    class EmptyRunner:
-        async def run(self, argv: list[str], timeout: float = 10) -> CommandResult:
-            del timeout
-            return _result(argv, json.dumps({"items": []}))
+async def test_grafana_dashboard_path_returns_none_without_dashboard(monkeypatch):
+    async def fake_list_resources(resource, *, namespace=None, selector=None, cluster_id=None):
+        return []
 
-    assert await _grafana_dashboard_path("llm-d-monitoring", EmptyRunner()) is None
+    monkeypatch.setattr(
+        "llm_d_bench.monitoring.accelerator.service.list_resources", fake_list_resources
+    )
+
+    assert await _grafana_dashboard_path("llm-d-monitoring", "test-cluster") is None
+
+
+@pytest.mark.asyncio
+async def test_status_without_cluster_does_not_query_ambient(monkeypatch):
+    def unexpected(cluster_id=None):
+        raise AssertionError(f"scoped_runner should not be called without a cluster (got {cluster_id!r})")
+
+    monkeypatch.setattr(kubernetes_module, "scoped_runner", unexpected)
+    status = await get_status("intel_gpu", "intel-xpumd", cluster_id=None)
+
+    assert status.status == "unknown"
+    assert status.cluster_reachable is False
+    assert status.message == "No target cluster selected"
+    assert status.stale is True
+
+
+@pytest.mark.asyncio
+async def test_links_without_cluster_returns_empty(monkeypatch):
+    def unexpected(cluster_id=None):
+        raise AssertionError(f"scoped_runner should not be called without a cluster (got {cluster_id!r})")
+
+    monkeypatch.setattr(kubernetes_module, "scoped_runner", unexpected)
+    links = await get_links("intel_gpu", cluster_id=None)
+
+    assert links.accelerator == "intel_gpu"
+    assert links.links == []
 
 
 def test_install_request_forbids_unknown_fields_and_validates_namespace():

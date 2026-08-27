@@ -20,22 +20,24 @@ function checkPassed(check) {
     return check?.passed === true || ['passed', 'ready', 'ok', 'success'].includes(check?.status);
 }
 
-export function InstallClusterStackModal({ isOpen, namespace, clusterId, onClose, onOperationStarted }) {
-    const [request, setRequest] = useState({ namespace, mode: 'central', enable_tls: false });
+export function InstallClusterStackModal({ isOpen, namespace, clusterId, reinstall = false, onClose, onOperationStarted }) {
+    const [request, setRequest] = useState({ namespace, mode: 'central', enable_tls: false, reinstall });
     const [preflight, setPreflight] = useState(null);
     const [error, setError] = useState(null);
     const [checking, setChecking] = useState(false);
     const [installing, setInstalling] = useState(false);
+    const [confirmed, setConfirmed] = useState(false);
     const keyRef = useRef(null);
     const controllerRef = useRef(null);
 
     useEffect(() => {
         if (!isOpen) return;
-        setRequest({ namespace, mode: 'central', enable_tls: false });
+        setRequest({ namespace, mode: 'central', enable_tls: false, reinstall });
         setPreflight(null);
         setError(null);
+        setConfirmed(false);
         keyRef.current = null;
-    }, [isOpen, namespace]);
+    }, [isOpen, namespace, reinstall]);
 
     useEffect(() => () => controllerRef.current?.abort(), []);
 
@@ -89,7 +91,9 @@ export function InstallClusterStackModal({ isOpen, namespace, clusterId, onClose
                     Run preflight
                 </Button>
             ) : (
-                <Button onClick={startInstall} isLoading={installing}>Install stack</Button>
+                <Button onClick={startInstall} isLoading={installing} disabled={reinstall && !confirmed}>
+                    {reinstall ? 'Reinstall stack' : 'Install stack'}
+                </Button>
             )}
         </>
     );
@@ -98,8 +102,10 @@ export function InstallClusterStackModal({ isOpen, namespace, clusterId, onClose
         <Modal
             isOpen={isOpen}
             onClose={installing ? undefined : onClose}
-            title="Install observability stack"
-            subtitle="Preflight must pass before installation can begin."
+            title={reinstall ? 'Reinstall observability stack' : 'Install observability stack'}
+            subtitle={reinstall
+                ? 'Reinstalling removes existing metrics. Confirm to continue.'
+                : 'Preflight must pass before installation can begin.'}
             size="lg"
             footer={footer}
             closeOnBackdrop={!installing}
@@ -136,6 +142,26 @@ export function InstallClusterStackModal({ isOpen, namespace, clusterId, onClose
                     label="Enable TLS"
                     disabled
                 />
+
+                {reinstall && (
+                    <div className="rounded-lg border border-red-300 dark:border-red-500/40 bg-red-50 dark:bg-red-500/10 p-3">
+                        <div className="flex gap-2 text-xs text-red-700 dark:text-red-300">
+                            <AlertTriangle className="h-4 w-4 shrink-0" />
+                            <span>
+                                <strong>Reinstalling deletes stored metrics.</strong> The existing
+                                Prometheus and Grafana release and its namespace will be removed
+                                before reinstallation, permanently deleting all collected metrics.
+                            </span>
+                        </div>
+                        <div className="mt-3">
+                            <Checkbox
+                                checked={confirmed}
+                                onChange={(event) => setConfirmed(event.target.checked)}
+                                label="I understand existing metrics data will be permanently deleted"
+                            />
+                        </div>
+                    </div>
+                )}
 
                 {error && (
                     <div className="rounded-lg border border-red-300 dark:border-red-500/40 bg-red-50 dark:bg-red-500/10 p-3 text-xs text-red-700 dark:text-red-300">

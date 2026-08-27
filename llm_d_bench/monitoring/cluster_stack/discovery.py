@@ -139,6 +139,24 @@ def _by_label_name(items: list[dict[str, Any]], value: str) -> list[dict[str, An
     ]
 
 
+def _local_or_external_component(
+    name: str,
+    local: list[dict[str, Any]],
+    cluster: list[dict[str, Any]],
+) -> ClusterStackComponent:
+    """Build a component that may be satisfied by a shared cluster-scoped resource.
+
+    The installer deliberately reuses pre-existing Prometheus operators and
+    node-exporters that live in other namespaces (disabling the chart's own copy
+    to avoid conflicts). Those shared resources are reported as ``external``
+    rather than ``missing``.
+    """
+    component = _component(name, local or cluster, source="llmd" if local else "cluster")
+    if component.status == "ready" and not local:
+        component.status = "external"
+    return component
+
+
 def _dashboard_component(
     dashboards: list[dict[str, Any]],
     expected_dashboards: list[str] | None,
@@ -308,6 +326,37 @@ async def discover_cluster_stack(
         ]
     )
     operator_resources = (_json(operator_result, {}) or {}).get("items", [])
+    if not operator_resources:
+        # Existing operators may not carry the standard label; fall back to
+        # matching pod/deployment names, mirroring the installer's detection.
+        operator_any = await runner.run(
+            ["kubectl", "get", "pods,deployments", "--all-namespaces", "-o", "json"]
+        )
+        operator_resources = _matching(
+            (_json(operator_any, {}) or {}).get("items", []),
+            ("prometheus-stack-operator", "prometheus-operator"),
+        )
+    node_exporter_result = await runner.run(
+        [
+            "kubectl",
+            "get",
+            "pods,daemonsets",
+            "--all-namespaces",
+            "-l",
+            "app=node-exporter",
+            "-o",
+            "json",
+        ]
+    )
+    node_exporter_resources = (_json(node_exporter_result, {}) or {}).get("items", [])
+    if not node_exporter_resources:
+        node_exporter_any = await runner.run(
+            ["kubectl", "get", "pods,daemonsets", "--all-namespaces", "-o", "json"]
+        )
+        node_exporter_resources = _matching(
+            (_json(node_exporter_any, {}) or {}).get("items", []),
+            ("node-exporter", "nodeexporter"),
+        )
     dashboards_result = await runner.run(
         ["kubectl", "get", "configmaps", "-n", namespace, "-l", "grafana_dashboard=1", "-o", "json"]
     )
@@ -326,13 +375,7 @@ async def discover_cluster_stack(
     prometheus = _component("prometheus", _by_label_name(monitoring_resources, "prometheus"))
     grafana = _component("grafana", _matching(resources, ("grafana",)))
     local_operator_resources = _matching(resources, ("prometheus-stack-operator", "prometheus-operator"))
-    operator = _component(
-        "prometheus_operator",
-        local_operator_resources or operator_resources,
-        source="llmd" if local_operator_resources else "cluster",
-    )
-    if operator.status == "ready" and not local_operator_resources:
-        operator.status = "external"
+    operator = _local_or_external_component("prometheus_operator", local_operator_resources, operator_resources)
     alertmanager = _component(
         "alertmanager",
         _by_label_name(monitoring_resources, "alertmanager"),
@@ -341,10 +384,8 @@ async def discover_cluster_stack(
         "kube_state_metrics",
         _matching(resources, ("kube-state-metrics",)),
     )
-    node_exporter = _component(
-        "node_exporter",
-        _matching(resources, ("node-exporter",)),
-    )
+    local_node_exporter = _matching(resources, ("node-exporter", "nodeexporter"))
+    node_exporter = _local_or_external_component("node_exporter", local_node_exporter, node_exporter_resources)
     dashboard_component = _dashboard_component(dashboards, expected_dashboards)
     crds = ClusterStackComponent(
         name="monitoring_crds",

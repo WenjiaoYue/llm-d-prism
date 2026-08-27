@@ -25,6 +25,12 @@ from llm_d_bench.utils.artifacts import configuration_checksum
 router = APIRouter(prefix="/api/v1/evaluate", tags=["evaluate"])
 _store = deployment_run_manager.store
 _root = Path(os.environ.get("LLM_D_BENCH_ROOT", "/root/wenxin/llm-d-benchmark")).resolve()
+_results_root = Path(
+    os.environ.get(
+        "LLM_D_BENCH_EVALUATE_RESULTS_DIR",
+        str(Path.home() / ".cache" / "llm-d-bench" / "prism-evaluate-results"),
+    )
+).resolve()
 _runs_directory = Path(os.environ.get("LLM_D_BENCH_EVALUATE_STORE", "/root/.llm_d_bench/run_store/evaluate")).resolve()
 _benchmark_directory = _runs_directory / "runs"
 _workflow_directory = _runs_directory / "workflows"
@@ -868,7 +874,7 @@ async def _execute(run_id: str) -> None:
         cli = _cli()
         if not cli:
             raise ValueError("local llmdbenchmark CLI is not installed")
-        output = _root / ".prism-evaluate-results" / run_id
+        output = _results_root / run_id
         output.mkdir(parents=True, exist_ok=True)
         command = [
             cli, "--spec", run["specification_file"], "--workspace", str(output), "run",

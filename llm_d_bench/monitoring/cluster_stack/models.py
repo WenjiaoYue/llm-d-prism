@@ -29,6 +29,7 @@ class ClusterStackInstallRequest(StrictModel):
     namespace: str = "llm-d-monitoring"
     mode: MonitoringMode = "central"
     enable_tls: bool = False
+    reinstall: bool = False
 
     @field_validator("namespace")
     @classmethod
@@ -102,6 +103,7 @@ class PreflightCheck(StrictModel):
     name: str
     passed: bool
     message: str
+    blocking: bool = True
 
 
 class ClusterStackPreflightResponse(StrictModel):
