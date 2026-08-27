@@ -18,3 +18,8 @@ export function selectCluster(clusterId) {
     const query = new URLSearchParams({ clusterId });
     return clusterRequest(`/api/cluster/session?${query.toString()}`);
 }
+
+export function loadClusterOverview(clusterId) {
+    const query = new URLSearchParams({ clusterId });
+    return clusterRequest(`/api/cluster/overview?${query.toString()}`);
+}

@@ -29,6 +29,7 @@ import ClusterMonitoringStackDashboard from './components/ClusterMonitoringStack
 import OptimizationClusterOverview from './components/OptimizationClusterOverview';
 import SubmitValidationPage from './components/DataConnections/SubmitValidationPage';
 import OptimizationEvaluateWorkspace from './components/OptimizationEvaluateWorkspaceV2';
+import EvaluationDashboard from './components/EvaluationDashboard';
 import OptimizationEvaluationDetails from './components/OptimizationEvaluationDetails';
 import OptimizationConfiguration from './components/OptimizationConfiguration';
 import SimulationDashboard from './components/SimulationDashboard';
@@ -272,7 +273,7 @@ function App() {
             {currentView === 'regressions-analysis' && <RegressionsAnalysisDashboard onNavigateBack={() => handleNavigate('home')} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} />}
             {currentView === 'cluster-monitoring-stack' && <ClusterMonitoringStackDashboard onNavigateBack={() => handleNavigate('home')} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} initialClusterId={navigationParams.clusterId} />}
             {currentView === 'optimization-cluster' && <OptimizationClusterOverview onNavigate={handleNavigate} onNavigateBack={() => handleNavigate('home')} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} />}
-            {currentView === 'optimization-evaluate' && <OptimizationEvaluateWorkspace onNavigate={handleNavigate} />}
+            {currentView === 'optimization-evaluate' && <EvaluationDashboard onNavigate={handleNavigate} />}
             {currentView === 'optimization-evaluation-details' && <OptimizationEvaluationDetails onNavigate={handleNavigate} />}
             {currentView === 'optimization-explore' && <OptimizationConfiguration onNavigate={handleNavigate} />}
             {currentView === 'optimization-deploy' && <OptimizationEvaluateWorkspace onNavigate={handleNavigate} />}

@@ -8,10 +8,10 @@
 // (optional recommendation), then publish an immutable artifact for Evaluate.
 
 import { useEffect, useMemo, useState } from 'react';
-import { AlertTriangle, ChevronRight, Cpu, FileCode, Loader2, Send, WandSparkles } from 'lucide-react';
+import { AlertTriangle, ChevronRight, FileCode, Loader2, Send, WandSparkles } from 'lucide-react';
 import { loadGuideCatalog, planGuideDeployment } from './OptimizationWorkspace/guidePlanningBackend';
 import { checkAicSupport, searchAicCandidates } from './OptimizationWorkspace/candidateBackend';
-import { loadClusters, selectCluster } from './OptimizationWorkspace/clusterBackend';
+import { loadClusterOverview, loadClusters, selectCluster } from './OptimizationWorkspace/clusterBackend';
 import { loadConfigurationCapabilities, renderConfiguration, saveConfiguration } from './OptimizationWorkspace/configurationBackend';
 
 const PREFILL_KEY = 'prism_evaluate_prefill_workloads';
@@ -80,6 +80,8 @@ export default function OptimizationConfiguration({ onNavigate }) {
         () => sessionStorage.getItem('prism_cluster_server_id') || '',
     );
     const [connectedCluster, setConnectedCluster] = useState(null);
+    const [clusterHardware, setClusterHardware] = useState(null);
+    const [clusterHardwareLoading, setClusterHardwareLoading] = useState(false);
 
     // Shared model context.
     const [model, setModel] = useState('Qwen/Qwen3-0.6B');
@@ -106,9 +108,8 @@ export default function OptimizationConfiguration({ onNavigate }) {
     const [planError, setPlanError] = useState('');
 
     // AIC state.
-    const [aicSystem, setAicSystem] = useState('b60');
-    const [aicBackend, setAicBackend] = useState('vllm');
-    const [aicGpus, setAicGpus] = useState(8);
+    const [aicSystem] = useState('b60');
+    const [aicBackend] = useState('vllm');
     const [aicLoading, setAicLoading] = useState(false);
     const [aicError, setAicError] = useState('');
     const [aicCandidates, setAicCandidates] = useState(null);
@@ -152,25 +153,33 @@ export default function OptimizationConfiguration({ onNavigate }) {
     useEffect(() => {
         if (!selectedClusterId) {
             setConnectedCluster(null);
+            setClusterHardware(null);
             persistClusterSession(null);
             return undefined;
         }
         let active = true;
         setConnectedCluster(null);
+        setClusterHardware(null);
         setClusterSessionLoading(true);
+        setClusterHardwareLoading(true);
         setClusterError('');
-        resolveClusterSession(selectedClusterId)
-            .then((cluster) => {
+        Promise.all([resolveClusterSession(selectedClusterId), loadClusterOverview(selectedClusterId)])
+            .then(([cluster, overview]) => {
                 if (!active) return;
                 persistClusterSession(cluster);
                 setConnectedCluster(cluster);
+                setClusterHardware(overview?.kubernetes?.hardware || null);
             })
             .catch((error) => {
                 if (!active) return;
                 persistClusterSession(null);
                 setClusterError(error.message || 'Could not activate the selected cluster');
             })
-            .finally(() => active && setClusterSessionLoading(false));
+            .finally(() => {
+                if (!active) return;
+                setClusterSessionLoading(false);
+                setClusterHardwareLoading(false);
+            });
         return () => { active = false; };
     }, [selectedClusterId]);
 
@@ -338,7 +347,7 @@ export default function OptimizationConfiguration({ onNavigate }) {
             sendWorkloadsToEvaluate([{
                 id: workload.id,
                 configuration_artifact_id: saved.artifact.artifact_id,
-                include_baseline: workload.include_baseline,
+                include_baseline: false,
                 benchmark: workload.benchmark,
             }], saved.artifact, onNavigate);
         } catch (error) {
@@ -372,6 +381,15 @@ export default function OptimizationConfiguration({ onNavigate }) {
     };
 
     const runAic = async (pdOnly = false) => {
+        const availableGpus = Number(clusterHardware?.usableGpuCount ?? clusterHardware?.availableGpuCount ?? 0);
+        if (!connectedCluster || clusterHardwareLoading) {
+            setAicError('Wait for the selected cluster capacity check to finish.');
+            return;
+        }
+        if (availableGpus < 1) {
+            setAicError('The selected cluster has no available XPU cards for a new topology.');
+            return;
+        }
         setAicLoading(true);
         setAicError('');
         setAicCandidates(null);
@@ -380,7 +398,7 @@ export default function OptimizationConfiguration({ onNavigate }) {
             aicSystemName: aicSystem.trim(),
             aicBackendName: aicBackend,
             aicDatabaseMode: 'SILICON',
-            totalGpus: Number(aicGpus),
+            totalGpus: availableGpus,
         };
         try {
             await checkAicSupport(workload, searchConfig);
@@ -413,7 +431,7 @@ export default function OptimizationConfiguration({ onNavigate }) {
         setTensorParallelSize(candidate.decodeTp || 1);
         setAicCandidates(null);
         setPlanResult(null);
-        setPlanError('AIC topology applied. Generate to render and validate the official Guide YAML for the selected cluster.');
+        setPlanError(null);
     };
 
     const summary = planResult?.summary || {};
@@ -611,6 +629,20 @@ export default function OptimizationConfiguration({ onNavigate }) {
                                 <input type="number" min="1" className={inputClass} value={tensorParallelSize} onChange={(event) => setTensorParallelSize(event.target.value)} />
                             </div>
                         </div>
+                        {selection.guide === 'pd-disaggregation' && <div className="mt-4 border border-violet-500/30 bg-violet-500/5 p-3">
+                            <div className="flex items-center justify-between gap-3"><div><p className="text-xs text-violet-200">AIC P/D recommendation</p><p className="mt-1 text-[10px] text-slate-500">AIC constrains the topology to the XPU cards allowed for this Prism instance.</p><p className="mt-1 text-[10px] text-violet-300">{clusterHardwareLoading ? 'Checking cluster XPU capacity…' : clusterHardware ? `${clusterHardware.usableGpuCount ?? clusterHardware.availableGpuCount} available to Prism · ${clusterHardware.configuredGpuLimit ?? clusterHardware.gpuCount} configured · ${clusterHardware.gpuCount} physical total` : 'Select a ready cluster to check XPU capacity.'}</p></div><button type="button" disabled={aicLoading || clusterHardwareLoading || !connectedCluster || Number(clusterHardware?.usableGpuCount ?? clusterHardware?.availableGpuCount ?? 0) < 1 || !model.trim()} onClick={() => { setPdRecommendation(true); runAic(true); }} className="inline-flex items-center gap-2 border border-violet-500 px-3 py-2 text-xs text-violet-200 disabled:opacity-40">{aicLoading || clusterHardwareLoading ? <Loader2 className="h-4 w-4 animate-spin" /> : <WandSparkles className="h-4 w-4" />}Use AIC for PD</button></div>
+                            {aicError && <div className="mt-3 border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-200">{aicError}</div>}
+                            {aicCandidates && <div className="mt-3 space-y-2">
+                                {aicCandidates.length === 0 && <p className="text-xs text-slate-500">AIC returned no deployable P/D candidates.</p>}
+                                {aicCandidates.map((candidate) => <div key={candidate.id} className="flex flex-wrap items-center gap-3 border border-slate-800 bg-slate-950/60 p-3 text-xs">
+                                    <span className="font-mono text-slate-200">{candidate.name || candidate.id}</span>
+                                    <span className="font-mono text-slate-400">P {candidate.prefillTp || 1}×{candidate.prefillReplicas || 1}</span>
+                                    <span className="font-mono text-slate-400">D {candidate.decodeTp || 1}×{candidate.decodeReplicas || 1}</span>
+                                    {candidate.predicted && <span className="text-slate-500">TTFT {candidate.predicted.ttftMs}ms · {candidate.predicted.throughputTps} tok/s</span>}
+                                    <button type="button" disabled={candidate.deployable === false} onClick={() => applyAicCandidate(candidate)} className="ml-auto border border-cyan-500 px-2 py-1.5 text-cyan-200 disabled:opacity-40">Use this topology</button>
+                                </div>)}
+                            </div>}
+                        </div>}
                         {catalog && guideSourceMode === 'official' && (
                             <p className="mt-3 text-[10px] text-slate-500">
                                 Source: {catalog.repository || 'llm-d/llm-d'}@{catalog.ref || 'main'} / guides / {selection.guide} / {selection.accelerator} / {selection.modelServer}
@@ -624,20 +656,6 @@ export default function OptimizationConfiguration({ onNavigate }) {
                                 Generate
                             </button>
                         </div>
-                        {selection.guide === 'pd-disaggregation' && <div className="mt-4 border border-violet-500/30 bg-violet-500/5 p-3">
-                            <div className="flex items-center justify-between gap-3"><div><p className="text-xs text-violet-200">AIC P/D recommendation</p><p className="mt-1 text-[10px] text-slate-500">Run AIC now, select a recommendation below, and fill the prefill/decode fields on this page.</p></div><button type="button" disabled={aicLoading || !model.trim()} onClick={() => { setPdRecommendation(true); runAic(true); }} className="inline-flex items-center gap-2 border border-violet-500 px-3 py-2 text-xs text-violet-200 disabled:opacity-40">{aicLoading ? <Loader2 className="h-4 w-4 animate-spin" /> : <WandSparkles className="h-4 w-4" />}Use AIC for PD</button></div>
-                            {aicError && <div className="mt-3 border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-200">{aicError}</div>}
-                            {aicCandidates && <div className="mt-3 space-y-2">
-                                {aicCandidates.length === 0 && <p className="text-xs text-slate-500">AIC returned no deployable P/D candidates.</p>}
-                                {aicCandidates.map((candidate) => <div key={candidate.id} className="flex flex-wrap items-center gap-3 border border-slate-800 bg-slate-950/60 p-3 text-xs">
-                                    <span className="font-mono text-slate-200">{candidate.name || candidate.id}</span>
-                                    <span className="font-mono text-slate-400">P {candidate.prefillTp || 1}×{candidate.prefillReplicas || 1}</span>
-                                    <span className="font-mono text-slate-400">D {candidate.decodeTp || 1}×{candidate.decodeReplicas || 1}</span>
-                                    {candidate.predicted && <span className="text-slate-500">TTFT {candidate.predicted.ttftMs}ms · {candidate.predicted.throughputTps} tok/s</span>}
-                                    <button type="button" disabled={candidate.deployable === false} onClick={() => applyAicCandidate(candidate)} className="ml-auto border border-cyan-500 px-2 py-1.5 text-cyan-200 disabled:opacity-40">Use this topology</button>
-                                </div>)}
-                            </div>}
-                        </div>}
                     </section>
 
                     {planError && (
@@ -654,9 +672,8 @@ export default function OptimizationConfiguration({ onNavigate }) {
                                     {planResult.status || validation.status || 'planned'}
                                 </span>
                             </div>
-                            <div className="mb-3 grid grid-cols-2 gap-2 text-xs md:grid-cols-4">
-                                <div><span className="block text-slate-600">Machine</span><span className="text-slate-300"><Cpu className="mr-1 inline h-3 w-3" />{planResult.machineProfile?.cpu?.logicalCores ?? '—'} CPU · {planResult.machineProfile?.memoryGiB ?? '—'} GiB</span></div>
-                                <div><span className="block text-slate-600">Accelerator</span><span className="text-slate-300">{planResult.machineProfile?.accelerator?.count ?? 0} × {planResult.machineProfile?.accelerator?.model || 'not detected'}</span></div>
+                            <div className="mb-3 grid grid-cols-2 gap-2 text-xs md:grid-cols-3">
+                                <div><span className="block text-slate-600">Selected accelerator</span><span className="text-slate-300">{String(planResult.source?.accelerator || selection.accelerator).toUpperCase()} · {summary.availableAccelerators ?? planResult.machineProfile?.accelerator?.count ?? 0} available{planResult.machineProfile?.accelerator?.model ? ` · ${planResult.machineProfile.accelerator.model}` : ''}</span></div>
                                 <div><span className="block text-slate-600">Replicas</span><span className="text-slate-300">{summary.guideReplicas ?? '—'} → {summary.plannedReplicas ?? '—'}</span></div>
                                 <div><span className="block text-slate-600">Tensor parallel</span><span className="text-slate-300">TP {summary.tensorParallelSize ?? tensorParallelSize}</span></div>
                             </div>
@@ -679,8 +696,7 @@ export default function OptimizationConfiguration({ onNavigate }) {
                     )}
                 </div>
 
-            <div className="flex items-center justify-between border border-slate-800 bg-slate-900/40 px-4 py-3 text-xs text-slate-500">
-                <span>Configuration publishes an immutable artifact; deployment and benchmark status live in Evaluate.</span>
+            <div className="flex justify-end border border-slate-800 bg-slate-900/40 px-4 py-3 text-xs text-slate-500">
                 <button onClick={() => onNavigate('optimization-evaluate')} className="inline-flex items-center gap-1 text-slate-400 hover:text-slate-200">
                     Open Evaluate <ChevronRight className="h-3 w-3" />
                 </button>

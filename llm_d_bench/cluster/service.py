@@ -294,14 +294,50 @@ def _node_summary(node: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _hardware_summary(node_summaries: list[dict[str, Any]]) -> dict[str, Any]:
+def _active_gpu_allocations(pods: list[dict[str, Any]], resource_claims: list[dict[str, Any]]) -> int:
+    """Count Intel GPUs reserved by active pods and allocated DRA claims."""
+    pod_allocations = 0
+    for pod in pods:
+        if str((pod.get("status") or {}).get("phase") or "") in {"Succeeded", "Failed"}:
+            continue
+        spec = pod.get("spec") or {}
+        for container in [*(spec.get("initContainers") or []), *(spec.get("containers") or [])]:
+            resources = container.get("resources") or {}
+            requests = resources.get("requests") or resources.get("limits") or {}
+            pod_allocations += _gpu_count(requests)
+
+    dra_allocations = 0
+    for claim in resource_claims:
+        results = (((claim.get("status") or {}).get("allocation") or {}).get("devices") or {}).get("results") or []
+        dra_allocations += sum(
+            1
+            for result in results
+            if "gpu.intel.com" in str(result.get("driver") or "").lower()
+        )
+    return pod_allocations + dra_allocations
+
+
+def _hardware_summary(node_summaries: list[dict[str, Any]], allocated_gpu_count: int = 0) -> dict[str, Any]:
     """Aggregate per-node capacity into a cluster-level hardware summary."""
+    gpu_count = sum(node.get("gpuCount") or 0 for node in node_summaries)
+    allocated_gpu_count = min(gpu_count, max(0, allocated_gpu_count))
+    available_gpu_count = max(0, gpu_count - allocated_gpu_count)
+    configured_devices = [
+        address.strip()
+        for address in os.environ.get("PRISM_GPU_PCI_ALLOWLIST", "").split(",")
+        if address.strip()
+    ]
+    configured_gpu_limit = len(dict.fromkeys(configured_devices)) or None
     return {
         "nodes": len(node_summaries),
         "cpuCores": round(sum(node.get("cpu") or 0.0 for node in node_summaries), 2),
         "memoryBytes": sum(node.get("memoryBytes") or 0 for node in node_summaries),
         "gpuNodes": sum(1 for node in node_summaries if node.get("gpu")),
-        "gpuCount": sum(node.get("gpuCount") or 0 for node in node_summaries),
+        "gpuCount": gpu_count,
+        "allocatedGpuCount": allocated_gpu_count,
+        "availableGpuCount": available_gpu_count,
+        "usableGpuCount": min(available_gpu_count, configured_gpu_limit) if configured_gpu_limit else available_gpu_count,
+        "configuredGpuLimit": configured_gpu_limit,
     }
 
 
@@ -309,11 +345,13 @@ async def build_overview(cluster: registry.Cluster) -> dict[str, Any]:
     kubeconfig = registry.kubeconfig_path(cluster.id)
     if not kubeconfig.is_file():
         raise ClusterOverviewError("Cluster kubeconfig is not readable", status_code=409, code="cluster_kubeconfig_missing")
-    nodes_result, namespaces_result, deployments_result, components_result = await asyncio.gather(
+    nodes_result, namespaces_result, deployments_result, components_result, pods_result, claims_result = await asyncio.gather(
         run_kubectl(["get", "nodes", "-o", "json"], kubeconfig),
         run_kubectl(["get", "namespaces", "-o", "json"], kubeconfig),
         run_kubectl(["get", "deployments", "-A", "-o", "json"], kubeconfig),
         run_kubectl(["get", "daemonsets,deployments,statefulsets", "-A", "-o", "json"], kubeconfig),
+        run_kubectl(["get", "pods", "-A", "-o", "json"], kubeconfig),
+        run_kubectl(["get", "resourceclaims.resource.k8s.io", "-A", "-o", "json"], kubeconfig),
     )
     nodes = json_output(nodes_result, "kubectl get nodes").get("items") or []
     namespaces = [
@@ -323,10 +361,17 @@ async def build_overview(cluster: registry.Cluster) -> dict[str, Any]:
     ]
     deployments = json_output(deployments_result, "kubectl get deployments").get("items") or []
     components = component_status(json_output(components_result, "kubectl get cluster components").get("items") or [])
+    pods = json_output(pods_result, "kubectl get pods").get("items") or []
+    resource_claims = (
+        json_output(claims_result, "kubectl get resource claims").get("items") or []
+        if claims_result.returncode == 0
+        else []
+    )
     node_summaries = [_node_summary(node) for node in nodes]
+    allocated_gpu_count = _active_gpu_allocations(pods, resource_claims)
     return {
         "components": components,
         "nodes": node_summaries,
         "namespaces": namespace_summary(namespaces, deployments),
-        "hardware": _hardware_summary(node_summaries),
+        "hardware": _hardware_summary(node_summaries, allocated_gpu_count),
     }

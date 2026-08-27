@@ -15,7 +15,7 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
-from llm_d_bench.cluster import deployment_runtime_overrides
+from llm_d_bench.cluster import deployment_runtime_overrides, sessions
 from llm_d_bench.configuration.service import get_configuration_artifact
 from llm_d_bench.deploy.application import deployment_run_manager
 from llm_d_bench.deploy.contracts import DeployableConfiguration, DeploymentRunCreateRequest, DeploymentStatus, RuntimeBinding
@@ -95,21 +95,35 @@ def _evaluation_cases(request: EvaluationCreateRequest, artifacts: dict) -> list
             "baseline_case_id": baseline_id, "benchmark": benchmark,
             "deployment_run_id": None, "evaluation_run_id": None,
             "configuration_artifact_id": plan.configuration_artifact_id,
+            "deployment_configuration": artifact.deployable_configuration.model_dump(mode="json"),
         })
     return cases
 
 
-def _case_configuration(workflow: dict, case: dict) -> DeployableConfiguration:
+def _embedded_configuration(case: dict) -> DeployableConfiguration | None:
     embedded = case.get("deployment_configuration")
-    if isinstance(embedded, dict):
-        return DeployableConfiguration.model_validate(embedded)
+    if not isinstance(embedded, dict):
+        return None
+    configuration = DeployableConfiguration.model_validate(embedded)
+    if configuration.checksum != configuration_checksum(configuration.content):
+        raise ValueError(f"stored configuration snapshot for case {case['id']} failed checksum validation")
+    return configuration
+
+
+def _case_configuration(workflow: dict, case: dict) -> DeployableConfiguration:
+    embedded = _embedded_configuration(case)
+    if embedded is not None:
+        return embedded
     artifact_id = case.get("configuration_artifact_id")
     legacy_artifact_id = workflow.get("configuration_artifact_id") if not artifact_id else None
     artifact_id = artifact_id or legacy_artifact_id
     if artifact_id:
         artifact = get_configuration_artifact(artifact_id)
         if artifact is None:
-            raise ValueError("the selected configuration artifact is no longer available")
+            raise ValueError(
+                f"configuration snapshot for case {case['id']} was not retained and artifact {artifact_id} "
+                "is no longer available; retry cannot reproduce the original configuration"
+            )
         configuration = artifact.deployable_configuration
         content = configuration.content
         runtime_source = "configuration"
@@ -188,12 +202,52 @@ def _runtime_binding(workflow: dict) -> RuntimeBinding:
     )
 
 
+def _rebind_retry_session(workflow: dict) -> None:
+    """Bind Retry runtime to the current session for the original target cluster."""
+    session_id = workflow.get("cluster_session_id")
+    if not session_id:
+        return
+    try:
+        deployment_runtime_overrides(session_id)
+        return
+    except ValueError as error:
+        if str(error) != "cluster session is no longer active":
+            raise
+    cluster_ids = set()
+    for case in workflow.get("cases", []):
+        configuration = _case_configuration(workflow, case)
+        cluster_ref = configuration.provenance.get("cluster_ref")
+        if isinstance(cluster_ref, dict) and cluster_ref.get("id"):
+            cluster_ids.add(str(cluster_ref["id"]))
+            continue
+        official = configuration.content.get("officialGuide")
+        cluster = official.get("cluster") if isinstance(official, dict) else None
+        if isinstance(cluster, dict) and cluster.get("id"):
+            cluster_ids.add(str(cluster["id"]))
+    if len(cluster_ids) != 1:
+        raise ValueError(
+            "the original target cluster cannot be determined from this evaluation; "
+            "create a new evaluation on the ready cluster"
+        )
+    cluster_id = next(iter(cluster_ids))
+    session = sessions.get_session_for_server(cluster_id)
+    if session is None:
+        raise ValueError(
+            f"cluster {cluster_id} has no active session; reconnect that cluster before retrying"
+        )
+    deployment_runtime_overrides(session.id)
+    workflow["cluster_session_id"] = session.id
+
+
 def _benchmark_specification(case: dict) -> str:
     configured = os.environ.get("LLM_D_BENCH_SPECIFICATION_FILE")
     if configured:
         return configured
     if case["kind"] == "baseline":
         return "guides/optimized-baseline"
+    embedded = _embedded_configuration(case)
+    if embedded is not None:
+        return f"guides/{embedded.provider_ref}"
     artifact = get_configuration_artifact(case.get("configuration_artifact_id", ""))
     if artifact is not None:
         return f"guides/{artifact.deployable_configuration.provider_ref}"
@@ -201,15 +255,19 @@ def _benchmark_specification(case: dict) -> str:
 
 
 def _configuration_facts(case: dict) -> dict:
-    artifact = get_configuration_artifact(case.get("configuration_artifact_id", ""))
-    if artifact is None:
+    configuration = _embedded_configuration(case)
+    artifact_id = case.get("configuration_artifact_id")
+    if configuration is None:
+        artifact = get_configuration_artifact(artifact_id or "")
+        configuration = artifact.deployable_configuration if artifact is not None else None
+        artifact_id = artifact.artifact_id if artifact is not None else artifact_id
+    if configuration is None:
         return case.get("spec", {})
-    configuration = artifact.deployable_configuration
     content = configuration.content
     decode = content.get("decode") or content.get("serving") or {}
     prefill = content.get("prefill") or {}
     return {
-        "configuration_artifact_id": artifact.artifact_id,
+        "configuration_artifact_id": artifact_id,
         "model": (content.get("model") or {}).get("name"),
         "guide": configuration.provider_ref,
         "replicas": decode.get("replicaCount"),
@@ -223,10 +281,13 @@ def _configuration_facts(case: dict) -> dict:
 
 
 def _deployment_source(case: dict) -> dict:
-    artifact = get_configuration_artifact(case.get("configuration_artifact_id", ""))
-    if artifact is None:
+    configuration = _embedded_configuration(case)
+    if configuration is None:
+        artifact = get_configuration_artifact(case.get("configuration_artifact_id", ""))
+        configuration = artifact.deployable_configuration if artifact is not None else None
+    if configuration is None:
         return {}
-    guide_source = artifact.deployable_configuration.provenance.get("guide_source")
+    guide_source = configuration.provenance.get("guide_source")
     if not isinstance(guide_source, dict):
         return {}
     repository = str(guide_source.get("repository") or "").strip()
@@ -528,6 +589,17 @@ def _metric_summary(result_root: Path) -> dict:
     load = payload.get("load_summary") or {}
     latency = successes.get("latency") or {}
     throughput = successes.get("throughput") or {}
+    token_lengths = {
+        name: {
+            key: value
+            for key, source in {
+                "mean": "mean", "min": "min", "max": "max", "p50": "median",
+                "p75": "p75", "p90": "p90", "p95": "p95", "p99": "p99",
+            }.items()
+            if isinstance((value := (successes.get(source_name) or {}).get(source)), (int, float))
+        }
+        for name, source_name in {"input": "prompt_len", "output": "output_len"}.items()
+    }
     success_count = successes.get("count") if isinstance(successes.get("count"), int) else 0
     failure_count = failures.get("count") if isinstance(failures.get("count"), int) else 0
     total_count = success_count + failure_count
@@ -552,6 +624,9 @@ def _metric_summary(result_root: Path) -> dict:
         "ntpot_ms": distributions["ntpot"].get("p50_ms"),
         "request_latency_ms": distributions["request_latency"].get("p50_ms"),
         "latency_distributions": distributions,
+        "token_distributions": token_lengths,
+        "total_input_tokens": (successes.get("prompt_tokens") or {}).get("total"),
+        "total_output_tokens": (successes.get("output_tokens") or {}).get("total"),
         "success_count": success_count,
         "failure_count": failure_count,
         "request_count": total_count,
@@ -581,7 +656,7 @@ def _latency_distribution(values: dict) -> dict:
 
 def _backfill_metric_summary(record: dict) -> bool:
     metrics = record.get("metrics")
-    if not isinstance(metrics, dict) or metrics.get("latency_distributions"):
+    if not isinstance(metrics, dict):
         return False
     summary_path = metrics.get("summary_path")
     if not isinstance(summary_path, str) or not Path(summary_path).is_file():
@@ -589,8 +664,12 @@ def _backfill_metric_summary(record: dict) -> bool:
     expanded = _metric_summary(Path(summary_path).parent)
     if not expanded:
         return False
-    record["metrics"] = expanded
-    return True
+    changed = False
+    for key, value in expanded.items():
+        if key not in metrics and value not in (None, {}, []):
+            metrics[key] = value
+            changed = True
+    return changed
 
 
 async def _kubectl_json(arguments: list[str], environment: dict[str, str]) -> dict | None:
@@ -993,6 +1072,10 @@ async def retry_workflow_run(workflow_id: str) -> dict:
         raise HTTPException(status_code=404, detail="evaluate workflow run not found")
     if workflow.get("status") not in {"failed", "cancelled"} or "cases" not in workflow:
         raise HTTPException(status_code=409, detail="only failed or cancelled multi-workload evaluations can be retried")
+    try:
+        _rebind_retry_session(workflow)
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=f"Evaluation cannot be retried: {error}") from error
     for case in workflow["cases"]:
         if case["status"] == "succeeded":
             continue
@@ -1007,6 +1090,17 @@ async def retry_workflow_run(workflow_id: str) -> dict:
                 execution_id=ready_case.execution_id,
             )
         else:
+            try:
+                _case_configuration(workflow, case)
+            except ValueError as error:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"Case {case['id']} cannot be retried: {error}. "
+                        "Publish the intended configuration again and create a new evaluation; "
+                        "the historical run has not been changed."
+                    ),
+                ) from error
             case.update(status="queued", error=None, deployment_run_id=None, evaluation_run_id=None, deployment_case_id=None, execution_id=None)
     workflow.update(status="queued", error=None, report=None, finished_at=None)
     _save(workflow)
@@ -1130,7 +1224,17 @@ async def get_run(run_id: str) -> dict:
 
 @router.get("/workflow-runs")
 async def list_workflow_runs() -> dict:
-    return {"items": sorted(_records("workflow"), key=lambda run: run["created_at"], reverse=True)}
+    records = sorted(_records("workflow"), key=lambda run: run["created_at"], reverse=True)
+    items = []
+    for workflow in records:
+        response = dict(workflow)
+        if "cases" in workflow:
+            response["cases"] = [
+                {**case, "configuration": _configuration_facts(case)}
+                for case in workflow["cases"]
+            ]
+        items.append(response)
+    return {"items": items}
 
 
 @router.get("/workflow-runs/{workflow_id}")

@@ -72,6 +72,16 @@ def get_session_for_server(server_id: str) -> ClusterSession | None:
     for session in _sessions.values():
         if session.server_id == server_id:
             return session
+    durable_sessions = sorted(
+        _SESSION_DIRECTORY.glob("*.yaml"),
+        key=lambda path: path.stat().st_mtime,
+        reverse=True,
+    ) if _SESSION_DIRECTORY.is_dir() else []
+    for kubeconfig in durable_sessions:
+        if not _SESSION_ID.fullmatch(kubeconfig.stem):
+            continue
+        if _server_id_for_kubeconfig(kubeconfig) == server_id:
+            return register_session(server_id, kubeconfig, kubeconfig.stem)
     return None
 
 
