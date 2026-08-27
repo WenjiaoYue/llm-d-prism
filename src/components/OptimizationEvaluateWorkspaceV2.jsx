@@ -30,6 +30,7 @@ const newWorkload = (id) => ({
     id,
     configuration_artifact_id: "",
     include_baseline: true,
+    preserve_deployment: false,
     benchmark: {
         harness: "inference-perf",
         workload: "sanity_random.yaml",
@@ -175,6 +176,16 @@ function WorkloadEditor({ value, index, artifact, onChange, onDuplicate, onRemov
                         }
                     />
                     Run deduplicated baseline
+                </label>
+                <label className="flex items-end gap-2 pb-2 text-xs">
+                    <input
+                        type="checkbox"
+                        checked={value.preserve_deployment}
+                        onChange={(event) =>
+                            onChange({ preserve_deployment: event.target.checked })
+                        }
+                    />
+                    Keep deployment namespace for Monitoring
                 </label>
             </div>
             <p className="mt-2 text-[10px] text-slate-500">Only request generation belongs here. Model, Guide, image, topology, mounts, and custom server parameters remain immutable in Configuration.</p>
@@ -407,6 +418,7 @@ export default function OptimizationEvaluateWorkspaceV2({ onNavigate }) {
                         ...newWorkload(item.id || `workload-${index + 1}`),
                         configuration_artifact_id: item.configuration_artifact_id || "",
                         include_baseline: item.include_baseline ?? true,
+                        preserve_deployment: item.preserve_deployment ?? pendingIntent?.preserve_deployment ?? false,
                         benchmark: { ...newWorkload(item.id || `workload-${index + 1}`).benchmark, ...item.benchmark },
                     })));
             }
@@ -563,6 +575,7 @@ export default function OptimizationEvaluateWorkspaceV2({ onNavigate }) {
                         configuration_artifact_id: workload.configuration_artifact_id || configurationArtifact?.artifact_id,
                         benchmark: workload.benchmark,
                         include_baseline: workload.include_baseline,
+                        preserve_deployment: workload.preserve_deployment,
                     })),
                 }),
             });

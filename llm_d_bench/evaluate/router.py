@@ -10,6 +10,7 @@ import signal
 import shutil
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlparse
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, HTTPException
@@ -21,17 +22,23 @@ from llm_d_bench.deploy.application import deployment_run_manager
 from llm_d_bench.deploy.contracts import DeployableConfiguration, DeploymentRunCreateRequest, DeploymentStatus, RuntimeBinding
 from llm_d_bench.evaluate.models import EvaluationCreateRequest
 from llm_d_bench.utils.artifacts import configuration_checksum
+from llm_d_bench.utils.kubernetes import PortForwardError, ensure_port_forward
 
 router = APIRouter(prefix="/api/v1/evaluate", tags=["evaluate"])
 _store = deployment_run_manager.store
-_root = Path(os.environ.get("LLM_D_BENCH_ROOT", "/root/wenxin/llm-d-benchmark")).resolve()
+_root = Path(os.environ.get("LLM_D_BENCH_ROOT", Path(__file__).resolve().parents[2])).resolve()
 _results_root = Path(
     os.environ.get(
         "LLM_D_BENCH_EVALUATE_RESULTS_DIR",
         str(Path.home() / ".cache" / "llm-d-bench" / "prism-evaluate-results"),
     )
 ).resolve()
-_runs_directory = Path(os.environ.get("LLM_D_BENCH_EVALUATE_STORE", "/root/.llm_d_bench/run_store/evaluate")).resolve()
+_runs_directory = Path(
+    os.environ.get(
+        "LLM_D_BENCH_EVALUATE_STORE",
+        str(Path.home() / ".llm_d_bench" / "run_store" / "evaluate"),
+    )
+).resolve()
 _benchmark_directory = _runs_directory / "runs"
 _workflow_directory = _runs_directory / "workflows"
 _benchmark_directory.mkdir(parents=True, exist_ok=True)
@@ -93,14 +100,18 @@ def _evaluation_cases(request: EvaluationCreateRequest, artifacts: dict) -> list
                     "id": baseline_id, "kind": "baseline", "status": "queued", "workload_ids": [plan.id],
                     "benchmark": benchmark, "deployment_run_id": None, "evaluation_run_id": None,
                     "configuration_artifact_id": None,
+                    "preserve_deployment": plan.preserve_deployment,
                 })
             else:
-                next(item for item in cases if item["id"] == baseline_id)["workload_ids"].append(plan.id)
+                baseline_case = next(item for item in cases if item["id"] == baseline_id)
+                baseline_case["workload_ids"].append(plan.id)
+                baseline_case["preserve_deployment"] = baseline_case["preserve_deployment"] or plan.preserve_deployment
         cases.append({
             "id": f"guide-{ordinal + 1}", "kind": "guide", "status": "queued", "workload_ids": [plan.id],
             "baseline_case_id": baseline_id, "benchmark": benchmark,
             "deployment_run_id": None, "evaluation_run_id": None,
             "configuration_artifact_id": plan.configuration_artifact_id,
+            "preserve_deployment": plan.preserve_deployment,
             "deployment_configuration": artifact.deployable_configuration.model_dump(mode="json"),
         })
     return cases
@@ -190,6 +201,10 @@ def _case_configuration(workflow: dict, case: dict) -> DeployableConfiguration:
         checksum=configuration_checksum(content),
         provenance={"evaluation_id": workflow["id"], "evaluation_case_id": case["id"]},
     )
+
+
+def _should_cleanup_deployment(*, owns_deployment: bool, benchmark_succeeded: bool, case: dict) -> bool:
+    return owns_deployment and benchmark_succeeded and not bool(case.get("preserve_deployment", False))
 
 
 def _runtime_binding(workflow: dict) -> RuntimeBinding:
@@ -452,13 +467,26 @@ async def _execute_evaluation(workflow_id: str) -> None:
                     ]
                     ready_case = max(ready_cases, key=lambda item: item.attempt, default=None)
                     if ready_case is not None:
-                        case.update(status="benchmarking", deployment_case_id=ready_case.id, execution_id=ready_case.execution_id, error=None)
+                        execution = _store.get_execution(ready_case.execution_id)
+                        case.update(
+                            status="benchmarking", deployment_case_id=ready_case.id,
+                            execution_id=ready_case.execution_id,
+                            namespace=execution.namespace if execution else None,
+                            endpoint=execution.endpoint.url if execution and execution.endpoint else None,
+                            error=None,
+                        )
                     elif deployment.status.value not in {"failed", "cancelled", "cleaned"}:
                         deployment_run_manager.resume_run(deployment.id)
                         case.update(status="deploying", error=None)
                         _save(workflow)
                         _deployment, ready_case = await _wait_for_deployment(deployment.id)
-                        case.update(status="benchmarking", deployment_case_id=ready_case.id, execution_id=ready_case.execution_id)
+                        execution = _store.get_execution(ready_case.execution_id)
+                        case.update(
+                            status="benchmarking", deployment_case_id=ready_case.id,
+                            execution_id=ready_case.execution_id,
+                            namespace=execution.namespace if execution else None,
+                            endpoint=execution.endpoint.url if execution and execution.endpoint else None,
+                        )
             if ready_case is None:
                 case.update(status="deploying", started_at=_now(), error=None)
             workflow["active_case_id"] = case["id"]
@@ -475,13 +503,20 @@ async def _execute_evaluation(workflow_id: str) -> None:
                                 "resolved_repository": workflow.get("source", {}).get("resolved_root")
                             },
                             "evaluate_workflow": True,
+                            "preserve_deployment": bool(case.get("preserve_deployment")),
                         },
                     ))
                     owns_deployment = True
                     case["deployment_run_id"] = deployment.id
                     _save(workflow)
                     _deployment, ready_case = await _wait_for_deployment(deployment.id)
-                    case.update(status="benchmarking", deployment_case_id=ready_case.id, execution_id=ready_case.execution_id)
+                    execution = _store.get_execution(ready_case.execution_id)
+                    case.update(
+                        status="benchmarking", deployment_case_id=ready_case.id,
+                        execution_id=ready_case.execution_id,
+                        namespace=execution.namespace if execution else None,
+                        endpoint=execution.endpoint.url if execution and execution.endpoint else None,
+                    )
                 _save(workflow)
                 benchmark_spec = case.get("benchmark") or case["spec"]["benchmark"]
                 benchmark = await create_run(EvaluateRunRequest(
@@ -506,7 +541,14 @@ async def _execute_evaluation(workflow_id: str) -> None:
                     raise ValueError(result.get("error") or f"case {case['id']} failed")
                 benchmark_succeeded = True
             finally:
-                if owns_deployment and benchmark_succeeded and deployment is not None and ready_case is not None:
+                if (
+                    _should_cleanup_deployment(
+                        owns_deployment=owns_deployment,
+                        benchmark_succeeded=benchmark_succeeded,
+                        case=case,
+                    )
+                    and deployment is not None and ready_case is not None
+                ):
                     try:
                         await deployment_run_manager.worker_for_run(deployment.id).clean_case(deployment.id, ready_case.id)
                     except ValueError as cleanup_error:
@@ -1107,7 +1149,10 @@ async def retry_workflow_run(workflow_id: str) -> dict:
                         "the historical run has not been changed."
                     ),
                 ) from error
-            case.update(status="queued", error=None, deployment_run_id=None, evaluation_run_id=None, deployment_case_id=None, execution_id=None)
+            case.update(
+                status="queued", error=None, deployment_run_id=None, evaluation_run_id=None,
+                deployment_case_id=None, execution_id=None, namespace=None, endpoint=None,
+            )
     workflow.update(status="queued", error=None, report=None, finished_at=None)
     _save(workflow)
     _workflow_tasks[workflow_id] = asyncio.create_task(_execute_evaluation(workflow_id))
@@ -1188,8 +1233,8 @@ async def reconcile_evaluate_runs() -> None:
 
 @router.get("/deployments")
 async def list_ready_deployments() -> dict:
-    """Ready deployment executions that a benchmark-only run can target."""
-    items = []
+    """Ready deployments and their local OpenAI-compatible Model APIs."""
+    candidates = []
     for run in _store.list_runs():
         for case in run.cases:
             if not case.execution_id:
@@ -1198,16 +1243,60 @@ async def list_ready_deployments() -> dict:
             if execution is None or execution.status != DeploymentStatus.READY or execution.endpoint is None:
                 continue
             created_at = getattr(run, "created_at", None)
-            items.append({
+            candidates.append((execution, {
                 "deployment_execution_id": case.execution_id,
                 "deployment_run_id": run.id,
                 "model": _execution_model(execution),
                 "namespace": execution.namespace,
                 "endpoint": execution.endpoint.url,
+                "internal_endpoint": execution.endpoint.url,
+                "local_endpoint": None,
+                "model_api_url": None,
+                "models_api_url": None,
                 "guide": case.provider_ref,
+                "deployment_status": execution.status.value,
+                "preserve_deployment": bool(execution.provenance.get("preserve_deployment")),
                 "cluster_session_id": execution.provenance.get("cluster_session_id"),
                 "created_at": created_at.isoformat() if hasattr(created_at, "isoformat") else created_at,
-            })
+            }))
+
+    async def add_model_api(execution, item: dict) -> dict:
+        try:
+            parsed = urlparse(execution.endpoint.url)
+            service = (parsed.hostname or "").split(".", 1)[0]
+            remote_port = parsed.port
+            session_id = execution.provenance.get("cluster_session_id")
+            if not execution.namespace or not service or not remote_port or not session_id:
+                item["port_forward"] = {
+                    "status": "unavailable",
+                    "error": "deployment endpoint is missing namespace, service, port, or cluster session",
+                }
+                return item
+            environment = deployment_runtime_overrides(session_id)
+            forward = await ensure_port_forward(
+                execution.namespace,
+                service,
+                remote_port,
+                env=environment,
+                cluster_id=execution.provenance.get("cluster_server_id"),
+                session_id=session_id,
+            )
+            local_endpoint = f"http://127.0.0.1:{forward.local_port}"
+            item.update(
+                local_endpoint=local_endpoint,
+                model_api_url=f"{local_endpoint}/v1/chat/completions",
+                models_api_url=f"{local_endpoint}/v1/models",
+                port_forward={
+                    "status": "ready",
+                    "id": forward.id,
+                    "local_port": forward.local_port,
+                },
+            )
+        except (FileNotFoundError, OSError, PortForwardError, ValueError) as error:
+            item["port_forward"] = {"status": "error", "error": str(error)}
+        return item
+
+    items = await asyncio.gather(*(add_model_api(execution, item) for execution, item in candidates))
     items.sort(key=lambda item: str(item.get("created_at") or ""), reverse=True)
     return {"items": items}
 

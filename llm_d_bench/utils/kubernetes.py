@@ -370,6 +370,7 @@ async def ensure_port_forward(
     address: str | None = None,
     env: Mapping[str, str] | None = None,
     cluster_id: str | None = None,
+    session_id: str | None = None,
 ) -> PortForward:
     """Start (or reuse) a ``kubectl port-forward`` tunnel and return its handle.
 
@@ -406,10 +407,13 @@ async def ensure_port_forward(
                 address=address,
                 process=process,
                 local_port=selected_port,
+                session_id=session_id,
                 cluster_id=cluster_id,
             )
             _port_forwards[key] = forward
             asyncio.create_task(_watch_port_forward(forward))
+            if session_id:
+                asyncio.create_task(_watch_port_forward_session(forward))
             return forward
         if stderr:
             last_error = stderr
