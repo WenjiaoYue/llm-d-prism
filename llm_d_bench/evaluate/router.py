@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import json
 import os
 import re
 import signal
 import shutil
+import subprocess
+import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
@@ -26,7 +30,7 @@ from llm_d_bench.utils.kubernetes import PortForwardError, ensure_port_forward
 
 router = APIRouter(prefix="/api/v1/evaluate", tags=["evaluate"])
 _store = deployment_run_manager.store
-_root = Path(os.environ.get("LLM_D_BENCH_ROOT", Path(__file__).resolve().parents[2])).resolve()
+_application_root = Path(__file__).resolve().parents[2]
 _results_root = Path(
     os.environ.get(
         "LLM_D_BENCH_EVALUATE_RESULTS_DIR",
@@ -45,6 +49,10 @@ _benchmark_directory.mkdir(parents=True, exist_ok=True)
 _workflow_directory.mkdir(parents=True, exist_ok=True)
 _tasks: dict[str, asyncio.Task[None]] = {}
 _workflow_tasks: dict[str, asyncio.Task[None]] = {}
+_benchmark_install_lock = asyncio.Lock()
+_BENCHMARK_REPOSITORY = "https://github.com/llm-d/llm-d-benchmark.git"
+_BENCHMARK_REVISION = "87d03da11e057e7eb5acf97f2cc01d79a35c7858"
+_BENCHMARK_PLANNER = "git+https://github.com/llm-d-incubation/llm-d-planner.git@v0.1.0"
 
 
 class EvaluateRunRequest(BaseModel):
@@ -850,9 +858,85 @@ async def _kubernetes_resource_snapshot(session_id: str | None, namespace: str |
     }
 
 
-def _cli() -> str:
-    candidate = _root / ".venv/bin/llmdbenchmark"
-    return str(candidate) if candidate.is_file() else shutil.which("llmdbenchmark") or ""
+def _managed_benchmark_root() -> Path:
+    cache = Path(
+        os.environ.get("LLM_D_BENCHMARK_CACHE_DIR", "~/.cache/llm-d-bench/backends")
+    ).expanduser().resolve()
+    return cache / "llmdbenchmark" / _BENCHMARK_REVISION
+
+
+def _benchmark_runtime() -> tuple[str, Path] | None:
+    configured = os.environ.get("LLM_D_BENCHMARK_EXECUTABLE", "").strip()
+    configured_root = os.environ.get("LLM_D_BENCHMARK_ROOT", "").strip()
+    if configured:
+        executable = Path(configured).expanduser().resolve()
+        root = Path(configured_root).expanduser().resolve() if configured_root else executable.parents[2]
+        return (str(executable), root) if executable.is_file() and root.is_dir() else None
+    executable = shutil.which("llmdbenchmark")
+    if executable:
+        root = Path(configured_root).expanduser().resolve() if configured_root else Path.cwd()
+        return executable, root
+    root = _managed_benchmark_root()
+    executable_path = root / ".venv" / "bin" / "llmdbenchmark"
+    return (str(executable_path), root) if executable_path.is_file() else None
+
+
+def _install_benchmark(root: Path) -> None:
+    root.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = root.parent / ".install.lock"
+    with lock_path.open("w", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if (root / ".venv" / "bin" / "llmdbenchmark").is_file():
+            return
+        temporary = Path(tempfile.mkdtemp(prefix=".llmdbenchmark-", dir=root.parent))
+        try:
+            clone = subprocess.run(
+                ["git", "clone", "--no-checkout", _BENCHMARK_REPOSITORY, str(temporary)],
+                capture_output=True, text=True, timeout=300, check=False,
+            )
+            if clone.returncode:
+                raise RuntimeError(clone.stderr.strip() or "git clone failed")
+            checkout = subprocess.run(
+                ["git", "-C", str(temporary), "checkout", "--detach", _BENCHMARK_REVISION],
+                capture_output=True, text=True, timeout=120, check=False,
+            )
+            if checkout.returncode:
+                raise RuntimeError(checkout.stderr.strip() or "git checkout failed")
+            subprocess.run([sys.executable, "-m", "venv", str(temporary / ".venv")], timeout=120, check=True)
+            install = subprocess.run(
+                [
+                    str(temporary / ".venv" / "bin" / "python"), "-m", "pip", "install",
+                    "-e", str(temporary), _BENCHMARK_PLANNER,
+                ],
+                capture_output=True, text=True, timeout=1800, check=False,
+            )
+            if install.returncode:
+                raise RuntimeError(install.stderr.strip()[-2000:] or "pip install failed")
+            verify = subprocess.run(
+                [
+                    str(temporary / ".venv" / "bin" / "python"), "-c",
+                    "import llmdbenchmark; from planner.capacity_planner import model_memory_req",
+                ],
+                capture_output=True, text=True, timeout=120, check=False,
+            )
+            if verify.returncode:
+                raise RuntimeError(verify.stderr.strip()[-2000:] or "benchmark dependency verification failed")
+            os.replace(temporary, root)
+        finally:
+            shutil.rmtree(temporary, ignore_errors=True)
+
+
+async def _prepare_benchmark_runtime() -> tuple[str, Path]:
+    runtime = _benchmark_runtime()
+    if runtime is not None:
+        return runtime
+    if os.environ.get("LLM_D_BENCHMARK_EXECUTABLE"):
+        raise ValueError("configured LLM_D_BENCHMARK_EXECUTABLE or LLM_D_BENCHMARK_ROOT is unavailable")
+    async with _benchmark_install_lock:
+        root = _managed_benchmark_root()
+        if not (root / ".venv" / "bin" / "llmdbenchmark").is_file():
+            await asyncio.to_thread(_install_benchmark, root)
+        return str(root / ".venv" / "bin" / "llmdbenchmark"), root
 
 
 def _harness_proxy_environment(run: dict) -> dict[str, str]:
@@ -913,9 +997,7 @@ async def _execute(run_id: str) -> None:
         environment = {**os.environ, **deployment_runtime_overrides(session_id)} if session_id else dict(os.environ)
         harness_environment = _harness_proxy_environment(run)
         environment.update(harness_environment)
-        cli = _cli()
-        if not cli:
-            raise ValueError("local llmdbenchmark CLI is not installed")
+        cli, benchmark_root = await _prepare_benchmark_runtime()
         output = _results_root / run_id
         output.mkdir(parents=True, exist_ok=True)
         command = [
@@ -931,7 +1013,7 @@ async def _execute(run_id: str) -> None:
             command = [item for item in command if item != "--kubeconfig" and item != ""]
         process = await asyncio.create_subprocess_exec(
             *command,
-            cwd=str(_root),
+            cwd=str(benchmark_root),
             env=environment,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -1251,6 +1333,7 @@ async def list_ready_deployments() -> dict:
                 "endpoint": execution.endpoint.url,
                 "internal_endpoint": execution.endpoint.url,
                 "local_endpoint": None,
+                "public_endpoint": None,
                 "model_api_url": None,
                 "models_api_url": None,
                 "guide": case.provider_ref,
@@ -1273,19 +1356,23 @@ async def list_ready_deployments() -> dict:
                 }
                 return item
             environment = deployment_runtime_overrides(session_id)
+            public_host = os.environ.get("PRISM_MODEL_API_PUBLIC_HOST", "").strip()
             forward = await ensure_port_forward(
                 execution.namespace,
                 service,
                 remote_port,
+                address="0.0.0.0" if public_host else None,
                 env=environment,
                 cluster_id=execution.provenance.get("cluster_server_id"),
                 session_id=session_id,
             )
             local_endpoint = f"http://127.0.0.1:{forward.local_port}"
+            model_endpoint = f"http://{public_host}:{forward.local_port}" if public_host else local_endpoint
             item.update(
                 local_endpoint=local_endpoint,
-                model_api_url=f"{local_endpoint}/v1/chat/completions",
-                models_api_url=f"{local_endpoint}/v1/models",
+                public_endpoint=model_endpoint if public_host else None,
+                model_api_url=f"{model_endpoint}/v1/chat/completions",
+                models_api_url=f"{model_endpoint}/v1/models",
                 port_forward={
                     "status": "ready",
                     "id": forward.id,

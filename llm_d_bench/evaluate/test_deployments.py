@@ -93,3 +93,43 @@ async def test_one_port_forward_failure_does_not_hide_other_deployments(monkeypa
     assert by_execution["execution-2"]["model_api_url"] == (
         "http://127.0.0.1:18002/v1/chat/completions"
     )
+
+
+@pytest.mark.asyncio
+async def test_public_model_api_host_binds_forward_to_all_interfaces(monkeypatch):
+    execution, case = _candidate("execution-1")
+    run = SimpleNamespace(id="run-1", cases=[case], created_at=datetime.now(UTC))
+    monkeypatch.setattr(router, "_store", SimpleNamespace(
+        list_runs=lambda: [run], get_execution=lambda _execution_id: execution,
+    ))
+    monkeypatch.setattr(router, "deployment_runtime_overrides", lambda _session_id: {})
+    monkeypatch.setenv("PRISM_MODEL_API_PUBLIC_HOST", "prism.example.test")
+    forwarded = []
+
+    async def fake_ensure(_namespace, _service, _remote_port, **kwargs):
+        forwarded.append(kwargs)
+        return SimpleNamespace(id="forward-public", local_port=18003)
+
+    monkeypatch.setattr(router, "ensure_port_forward", fake_ensure)
+
+    response = await router.list_ready_deployments()
+    item = response["items"][0]
+
+    assert forwarded[0]["address"] == "0.0.0.0"
+    assert item["local_endpoint"] == "http://127.0.0.1:18003"
+    assert item["public_endpoint"] == "http://prism.example.test:18003"
+    assert item["model_api_url"] == "http://prism.example.test:18003/v1/chat/completions"
+    assert item["models_api_url"] == "http://prism.example.test:18003/v1/models"
+
+
+def test_managed_benchmark_runtime_uses_versioned_cache(monkeypatch, tmp_path):
+    monkeypatch.delenv("LLM_D_BENCHMARK_EXECUTABLE", raising=False)
+    monkeypatch.delenv("LLM_D_BENCHMARK_ROOT", raising=False)
+    monkeypatch.setenv("LLM_D_BENCHMARK_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(router.shutil, "which", lambda _name: None)
+    root = tmp_path / "llmdbenchmark" / router._BENCHMARK_REVISION
+    executable = root / ".venv" / "bin" / "llmdbenchmark"
+    executable.parent.mkdir(parents=True)
+    executable.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    assert router._benchmark_runtime() == (str(executable), root)
