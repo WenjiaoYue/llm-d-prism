@@ -438,6 +438,31 @@ class BaseTrace:
         )
         return self.count_requests(trace.start_seconds, end_seconds, include_end=include_end)
 
+    def arrival_schedule(
+        self,
+        *,
+        start_seconds: float,
+        end_seconds: float,
+        speedup_ratio: float = 1.0,
+        include_end: bool = False,
+    ) -> list[float]:
+        """Relative arrival times (seconds) for every request whose source timestamp
+        falls within the selected window.
+
+        Times are offset by ``start_seconds`` and scaled by ``speedup_ratio`` so they
+        map onto simulation wall-clock time. This includes requests that were never
+        completed, which per-request backend output omits.
+        """
+        index = self.build_timeline_index()
+        minimum = float(index["minimum_timestamp"])
+        ratio = speedup_ratio if speedup_ratio and speedup_ratio > 0 else 1.0
+        arrivals: list[float] = []
+        for timestamp in self._timestamps():
+            relative = timestamp - minimum
+            if start_seconds <= relative and (relative <= end_seconds if include_end else relative < end_seconds):
+                arrivals.append((relative - start_seconds) / ratio)
+        return arrivals
+
     def validate(self) -> None:
         first_line = None
         with self.path.open("r", encoding="utf-8") as handle:

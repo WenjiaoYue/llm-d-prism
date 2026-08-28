@@ -123,6 +123,22 @@ class TraceReplayerBackend(CommandBackend):
     DEFAULT_NUM_PRODUCERS = 16
     DEFAULT_CHANNEL_CAPACITY = 32
     DEFAULT_THREADS = 32
+    # Per-request time budget passed to the client. Trace-Replayer derives a
+    # hard per-request timeout from TTFT/TPOT SLOs (max(15s, ttft_slo + tpot_slo
+    # * output_length)) and aborts requests that exceed it. The dashboard treats
+    # SLOs as post-run goodput thresholds only, so we give the client a
+    # permissive budget (24h) that is never hit in practice; the process is
+    # still bounded by the backend command timeout. Goodput is computed from the
+    # user-provided SLOs independently (see parse()).
+    REQUEST_TIMEOUT_SECONDS = 24 * 60 * 60
+    # The client drains in-flight requests indefinitely after the send window
+    # (it has no grace-period flag). Bound the run to the configured duration +
+    # grace period and treat a slow tail as a partial completion (like AIPerf)
+    # instead of failing the task.
+    tolerate_timeout: ClassVar[bool] = True
+    # Fixed overhead beyond the duration + grace window for client teardown and
+    # artifact flushing before the watchdog reports the partial result.
+    TIMEOUT_OVERHEAD_SECONDS = 60
     DATASET_NAMES: ClassVar[dict[type[BaseTrace], str]] = {
         MooncakeTrace: "mooncake",
         BailianTrace: "bailian",
@@ -487,19 +503,26 @@ class TraceReplayerBackend(CommandBackend):
         ]
         if task.simulation.stream:
             args.append("--stream")
-        flags = {
-            "ttft_slo": "--ttft-slo",
-            "tpot_slo": "--tpot-slo",
-            "early_stop_error_threshold": "--early-stop-error-threshold",
-        }
-        for option, flag in flags.items():
-            if option in options:
-                args.extend([flag, str(options[option])])
+        # Do not forward the user TTFT/TPOT SLOs as the client's per-request
+        # timeout budget. The client computes max(15s, ttft_slo + tpot_slo *
+        # output_length) and aborts requests that run longer, which produces the
+        # "status: timeout" records the dashboard shows as "no HTTP response
+        # code". The SLOs are meant for post-run goodput reporting (see parse()),
+        # so we hand the client a permissive budget instead and keep the real
+        # SLOs in task.simulation.backend_options.
+        args.extend(["--ttft-slo", str(self.REQUEST_TIMEOUT_SECONDS)])
+        args.extend(["--tpot-slo", "0"])
+        if "early_stop_error_threshold" in options:
+            args.extend(["--early-stop-error-threshold", str(options["early_stop_error_threshold"])])
         if isinstance(options.get("metric_percentiles"), (list, tuple)):
             args.extend(["--metric-percentile", ",".join(map(str, options["metric_percentiles"]))])
         return BackendCommand(
             args=tuple(args),
-            timeout_seconds=math.ceil(task.simulation.duration_seconds + task.simulation.grace_period_seconds + 180),
+            timeout_seconds=math.ceil(
+                task.simulation.duration_seconds
+                + task.simulation.grace_period_seconds
+                + self.TIMEOUT_OVERHEAD_SECONDS
+            ),
         )
 
     def artifact_records(
@@ -568,9 +591,16 @@ class TraceReplayerBackend(CommandBackend):
         root = Path(task.task_dir) / "artifacts" / self.name
         summary_path = root / "summary.json"
         requests_path = root / "requests.jsonl"
-        raw = _read_object(summary_path, "Invalid Trace-Replayer summary")
+        # summary.json is only written after the client drains all in-flight
+        # requests. When the grace-period watchdog stopped the client early it
+        # is empty/missing, so fall back to the per-request records.
+        raw: dict = {}
+        if summary_path.is_file() and summary_path.stat().st_size > 0:
+            raw = _read_object(summary_path, "Invalid Trace-Replayer summary")
         request_count = 0
+        successful_count = 0
         total_input_tokens = 0.0
+        total_output_tokens = 0.0
         drift_values: list[float] = []
         arrival_seconds: list[float] = []
         completion_seconds: list[float] = []
@@ -582,9 +612,10 @@ class TraceReplayerBackend(CommandBackend):
         rate_records: list[tuple[float, float, float, bool]] = []
 
         def visit(record: dict) -> None:
-            nonlocal request_count, total_input_tokens
+            nonlocal request_count, successful_count, total_input_tokens, total_output_tokens
             request_count += 1
             total_input_tokens += _number(record.get("input_length"))
+            total_output_tokens += _number(record.get("output_length"))
             drift = _number(record.get("s_time_drift"), float("nan"))
             if math.isfinite(drift):
                 drift_values.append(drift)
@@ -605,6 +636,8 @@ class TraceReplayerBackend(CommandBackend):
                     tpot_records.append((arrived_seconds, tpot))
             status = int(_number(record.get("status"), 0))
             failed = bool(record.get("error") or record.get("timeout")) or not 200 <= status < 300
+            if not failed:
+                successful_count += 1
             if math.isfinite(completed):
                 (failed_completion_seconds if failed else successful_completion_seconds).append(completed / 1000)
                 rate_records.append(
@@ -621,15 +654,49 @@ class TraceReplayerBackend(CommandBackend):
         transport_errors = _transport_error_records(command.stdout_path)
         total = _number(raw.get("requests_total"), request_count) + len(transport_errors)
         successful = _number(raw.get("requests_success"))
+        if "requests_success" not in raw:
+            successful = successful_count
+        duration_seconds = _number(raw.get("duration_ms")) / 1000
+        if "duration_ms" not in raw:
+            duration_seconds = (command.completed_at - command.started_at).total_seconds()
 
-        def latency(prefix: str) -> dict:
-            return {
+        def latency(prefix: str, records: list[tuple[float, float]]) -> dict:
+            result = {
                 "mean_ms": _number(raw.get(f"{prefix}_mean_ms")),
                 "p50_ms": _number(raw.get(f"{prefix}_p50_ms")),
                 "p90_ms": _number(raw.get(f"{prefix}_p90_ms")),
                 "p95_ms": _number(raw.get(f"{prefix}_p95_ms")),
                 "p99_ms": _number(raw.get(f"{prefix}_p99_ms")),
             }
+            # summary.json is only written once every in-flight request drains.
+            # When the grace-period watchdog stopped the client early the
+            # summary is empty, so derive the distribution from the per-request
+            # records that did complete instead of reporting all zeros.
+            if not any(value > 0 for value in result.values()):
+                fallback = _distribution([value for _, value in records])
+                if fallback:
+                    result.update({key: fallback[key] for key in result})
+            return result
+
+        output_tokens_total = (
+            _number(raw.get("output_tokens_total"))
+            if "output_tokens_total" in raw
+            else total_output_tokens
+        )
+        # Trace-Replayer only writes throughput fields once its summary.json is
+        # finalized. When the grace-period watchdog stopped the client early the
+        # summary is empty, so derive throughput from the per-request records:
+        # requests and output tokens over the observed request window
+        # (max end time - min start time), matching the client's own summary.
+        request_window_seconds = 0.0
+        if arrival_seconds and completion_seconds:
+            request_window_seconds = max(completion_seconds) - min(arrival_seconds)
+        throughput_rps = _number(raw.get("throughput_rps"))
+        throughput_tps = _number(raw.get("throughput_tps"))
+        if throughput_rps <= 0 and request_window_seconds > 0:
+            throughput_rps = total / request_window_seconds
+        if throughput_tps <= 0 and request_window_seconds > 0:
+            throughput_tps = output_tokens_total / request_window_seconds
 
         artifacts = self.command_artifacts(command)
         artifacts.append(_artifact("summary", summary_path, "application/json"))
@@ -646,14 +713,14 @@ class TraceReplayerBackend(CommandBackend):
                 "successful_requests": successful,
                 "failed_requests": max(0, total - successful),
                 "success_rate": successful / total * 100 if total else 0,
-                "duration_seconds": _number(raw.get("duration_ms")) / 1000,
-                "throughput_rps": _number(raw.get("throughput_rps")),
-                "throughput_tps": _number(raw.get("throughput_tps")),
+                "duration_seconds": duration_seconds,
+                "throughput_rps": throughput_rps,
+                "throughput_tps": throughput_tps,
                 "total_input_tokens": total_input_tokens,
-                "total_output_tokens": _number(raw.get("output_tokens_total")),
+                "total_output_tokens": output_tokens_total,
                 "completion_timeline": _completion_timeline(
                     completion_seconds,
-                    arrival_seconds=arrival_seconds,
+                    arrival_seconds=self.arrival_schedule_seconds(task) or arrival_seconds,
                     successful_completion_seconds=successful_completion_seconds,
                     failed_completion_seconds=failed_completion_seconds,
                 ),
@@ -679,13 +746,20 @@ class TraceReplayerBackend(CommandBackend):
                 "error_timeline": error_timeline,
                 "status_code_breakdown": self.status_code_breakdown_from_artifacts(task),
                 "client_error_requests": len(transport_errors),
-                "latency": latency("e2e"),
-                "ttft": latency("ttft"),
-                "tpot": latency("tpot"),
+                "latency": latency("e2e", latency_records),
+                "ttft": latency("ttft", ttft_records),
+                "tpot": latency("tpot", tpot_records),
                 "drift": _distribution(drift_values),
             },
             artifacts=artifacts,
             per_request=[],
             backend_metrics=raw,
-            warnings=[],
+            warnings=(
+                [
+                    "Simulation reached the grace-period limit while requests were still in-flight; "
+                    "results reflect only the requests that completed before the limit."
+                ]
+                if command.timed_out
+                else []
+            ),
         )

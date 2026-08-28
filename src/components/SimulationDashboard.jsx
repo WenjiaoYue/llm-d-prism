@@ -148,6 +148,11 @@ function formatNumber(value, suffix = '') {
     return `${formatted}${suffix}`;
 }
 
+function formatMilliseconds(value) {
+    if (value === null || value === undefined) return '—';
+    return `${new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 }).format(value)} ms`;
+}
+
 function formatCount(value) {
     if (value === null || value === undefined) return '—';
     return new Intl.NumberFormat(undefined, { maximumFractionDigits: 0 }).format(value);
@@ -299,7 +304,7 @@ function MetricBars({ series, emptyMessage = 'No distribution data is available 
                     <div className="h-2 overflow-hidden rounded-full bg-slate-800">
                         <div className={`h-full rounded-full ${row.tone}`} style={{ width: maximum > 0 ? `${Math.max(2, row.value / maximum * 100)}%` : '2%' }} />
                     </div>
-                    <span className="min-w-16 text-right font-mono text-slate-300">{formatNumber(row.value, ' ms')}</span>
+                    <span className="min-w-16 text-right font-mono text-slate-300">{formatMilliseconds(row.value)}</span>
                 </div>
             ))}
         </div>
@@ -315,7 +320,7 @@ function StatisticsPanel({ title, values }) {
                     {rows.map(([label, value]) => (
                         <div key={label} className="flex items-center justify-between py-2 text-xs">
                             <dt className="text-slate-500">{label}</dt>
-                            <dd className="font-mono font-semibold text-slate-200">{formatNumber(value, ' ms')}</dd>
+                            <dd className="font-mono font-semibold text-slate-200">{formatMilliseconds(value)}</dd>
                         </div>
                     ))}
                 </dl>
@@ -397,7 +402,7 @@ function LatencyMetricTimeline({ title, metric, data, color }) {
                                 <YAxis yAxisId="metric" orientation="right" width={56} tick={{ fill: '#64748b', fontSize: 10 }} stroke="#334155" label={{ value: 'ms', angle: 90, position: 'insideRight', fill: '#64748b', fontSize: 10 }} />
                                 <Tooltip
                                     labelFormatter={(value) => `Elapsed ${formatNumber(value)}s`}
-                                    formatter={(value, name) => [formatNumber(value, name === 'Request arrival rate' ? ' req/s' : ' ms'), name]}
+                                    formatter={(value, name) => [name === 'Request arrival rate' ? formatNumber(value, ' req/s') : formatMilliseconds(value), name]}
                                     contentStyle={{ background: '#020617', border: '1px solid #334155', borderRadius: 8, fontSize: 11 }}
                                 />
                                 <Area yAxisId="pressure" type="monotone" dataKey="request_arrival_rps" name="Request arrival rate" stroke="#60a5fa" strokeWidth={2} fill="#60a5fa" fillOpacity={0.14} dot={false} isAnimationActive={false} />
@@ -493,7 +498,7 @@ function LatencyHeatmap({ title, metric, data }) {
                                 strokeWidth="0.5"
                             >
                                 <title>
-                                    {`Time ${formatNumber(cell.start_seconds)}–${formatNumber(cell.end_seconds)}s\n${sequenceLabel} ${formatNumber(cell.sequence_length_start)}–${formatNumber(cell.sequence_length_end)} tokens\nAverage ${metric} ${formatNumber(cell.average_metric_ms)} ms\n${formatCount(cell.request_count)} requests`}
+                                    {`Time ${formatNumber(cell.start_seconds)}–${formatNumber(cell.end_seconds)}s\n${sequenceLabel} ${formatNumber(cell.sequence_length_start)}–${formatNumber(cell.sequence_length_end)} tokens\nAverage ${metric} ${formatMilliseconds(cell.average_metric_ms)}\n${formatCount(cell.request_count)} requests`}
                                 </title>
                             </rect>
                         );
@@ -503,12 +508,12 @@ function LatencyHeatmap({ title, metric, data }) {
                 </svg>
             </div>
             <div className="mt-2 flex items-center justify-end gap-2 text-[10px] text-slate-500">
-                <span>{formatNumber(minimumMetric)} ms</span>
+                <span>{formatMilliseconds(minimumMetric)}</span>
                 <span
                     className="h-2.5 w-28 rounded-sm"
                     style={{ background: `linear-gradient(90deg, ${HEATMAP_COLORS.join(', ')})` }}
                 />
-                <span>{formatNumber(maximumMetric)} ms</span>
+                <span>{formatMilliseconds(maximumMetric)}</span>
             </div>
         </Panel>
     );
@@ -1477,6 +1482,13 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
         if (form.ttftSlo !== '') backendOptions.ttft_slo = Number(form.ttftSlo) / 1000;
         if (form.tpotSlo !== '') backendOptions.tpot_slo = Number(form.tpotSlo) / 1000;
         if (form.errorRateSlo !== '') backendOptions.error_rate_slo = Number(form.errorRateSlo);
+        const [endpointDeploymentRunId = '', endpointDeploymentCaseId = ''] = (
+            form.endpointMode === 'deployment' ? (form.endpointDeployment || '') : ''
+        ).split('/');
+        const endpointCluster = endpointClusters.find((cluster) => cluster.id === form.endpointClusterId);
+        const endpointDeployment = endpointDeployments.find((deployment) => (
+            `${deployment.run_id}/${deployment.case_id}` === form.endpointDeployment
+        ));
         const body = {
             name: form.runName.trim() || `${scenarioDisplayName(form.scenario)} simulation`,
             description: form.description.trim()
@@ -1486,6 +1498,11 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
             endpoint_mode: form.endpointMode,
             endpoint_namespace: null,
             endpoint_service: null,
+            endpoint_deployment_run_id: form.endpointMode === 'deployment' ? (endpointDeploymentRunId || null) : null,
+            endpoint_deployment_case_id: form.endpointMode === 'deployment' ? (endpointDeploymentCaseId || null) : null,
+            endpoint_cluster_id: form.endpointMode === 'deployment' ? (form.endpointClusterId || null) : null,
+            endpoint_cluster_name: form.endpointMode === 'deployment' ? (endpointCluster?.name || null) : null,
+            endpoint_deployment_name: form.endpointMode === 'deployment' ? (endpointDeployment?.name || null) : null,
             endpoint_url: form.endpointUrl.trim(),
             model_name: form.modelName.trim(),
             trace_dataset: form.dataset,
@@ -1603,8 +1620,34 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
         setRerunningTaskId(id);
         setActionError('');
         try {
+            // Legacy deployment tasks created before deployment identity was persisted
+            // have no run_id/case_id, so a rerun would replay their stale endpoint URL.
+            // Fall back to the currently selected ready deployment so the backend can
+            // re-resolve the latest port-forward URL.
+            let rerunBody = null;
+            if (String(item?.endpoint_mode || '').toLowerCase() === 'deployment'
+                && !item?.endpoint_deployment_run_id
+                && !item?.endpoint_deployment_case_id
+                && form.endpointDeployment) {
+                const [runId = '', caseId = ''] = String(form.endpointDeployment || '').split('/');
+                if (runId && caseId) {
+                    const cluster = endpointClusters.find((candidate) => candidate.id === form.endpointClusterId);
+                    const deployment = endpointDeployments.find((candidate) => (
+                        `${candidate.run_id}/${candidate.case_id}` === form.endpointDeployment
+                    ));
+                    rerunBody = {
+                        endpoint_deployment_run_id: runId,
+                        endpoint_deployment_case_id: caseId,
+                        endpoint_cluster_id: form.endpointClusterId || null,
+                        endpoint_cluster_name: cluster?.name || null,
+                        endpoint_deployment_name: deployment?.name || null,
+                    };
+                }
+            }
             const payload = await requestJson(`/api/v1/simulation/tasks/${encodeURIComponent(id)}/rerun`, {
                 method: 'POST',
+                headers: rerunBody ? { 'Content-Type': 'application/json' } : undefined,
+                body: rerunBody ? JSON.stringify(rerunBody) : undefined,
             });
             const rerun = unwrapTask(payload);
             const rerunId = rerun?.id || payload?.task_id;
@@ -2160,13 +2203,13 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
                                                 <div>
                                                     <div className="text-slate-600">TTFT</div>
                                                     <div className={`font-semibold ${metrics.ttft === null || metrics.ttftSloMs === null ? 'text-slate-300' : metrics.ttft > metrics.ttftSloMs ? 'text-rose-300' : 'text-emerald-300'}`}>
-                                                        {formatNumber(metrics.ttft, ' ms')}
+                                                        {formatMilliseconds(metrics.ttft)}
                                                     </div>
                                                 </div>
                                                 <div>
                                                     <div className="text-slate-600">TPOT</div>
                                                     <div className={`font-semibold ${metrics.tpot === null || metrics.tpotSloMs === null ? 'text-slate-300' : metrics.tpot > metrics.tpotSloMs ? 'text-rose-300' : 'text-emerald-300'}`}>
-                                                        {formatNumber(metrics.tpot, ' ms')}
+                                                        {formatMilliseconds(metrics.tpot)}
                                                     </div>
                                                 </div>
                                                 <div>
@@ -3247,8 +3290,8 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
                         </section>}
 
                         {detailTab === 'summary' && <section className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4" aria-label="Key performance metrics">
-                            <DetailCard label="Average TTFT" value={formatNumber(ttftMean, ' ms')} accent={ttftAccent} />
-                            <DetailCard label="Average TPOT" value={formatNumber(tpotMean, ' ms')} accent={tpotAccent} />
+                            <DetailCard label="Average TTFT" value={formatMilliseconds(ttftMean)} accent={ttftAccent} />
+                            <DetailCard label="Average TPOT" value={formatMilliseconds(tpotMean)} accent={tpotAccent} />
                             <DetailCard label="Request Throughput" value={formatNumber(requestRate, ' req/s')} />
                             <DetailCard label="Output Token Throughput" value={formatNumber(tokenRate, ' tok/s')} />
                         </section>}
@@ -3437,11 +3480,11 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
                         {detailTab === 'latency' && <section className="grid gap-3 md:grid-cols-2" aria-label="Latency highlights">
                             <div className="rounded-xl border border-violet-400/20 bg-gradient-to-br from-violet-500/80 to-violet-700/80 p-5 text-white shadow-lg">
                                 <div className="flex items-center justify-between text-xs text-violet-100"><span>Avg TTFT</span><Clock3 className="h-5 w-5" /></div>
-                                <div className="mt-2 text-3xl font-bold">{formatNumber(ttftMean)}</div><div className="text-xs text-violet-100/80">milliseconds</div>
+                                <div className="mt-2 text-3xl font-bold">{formatMilliseconds(ttftMean)}</div>
                             </div>
                             <div className="rounded-xl border border-emerald-400/20 bg-gradient-to-br from-emerald-500/80 to-emerald-700/80 p-5 text-white shadow-lg">
                                 <div className="flex items-center justify-between text-xs text-emerald-100"><span>Avg TPOT</span><Activity className="h-5 w-5" /></div>
-                                <div className="mt-2 text-3xl font-bold">{formatNumber(tpotMean)}</div><div className="text-xs text-emerald-100/80">milliseconds</div>
+                                <div className="mt-2 text-3xl font-bold">{formatMilliseconds(tpotMean)}</div>
                             </div>
                         </section>}
 
@@ -3482,7 +3525,7 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
                                                 />
                                                 <Tooltip
                                                     labelFormatter={(value) => `Elapsed ${formatNumber(value)}s`}
-                                                    formatter={(value, name) => [formatNumber(value, name.includes('latency') ? ' ms' : ' req/s'), name]}
+                                                    formatter={(value, name) => [name.includes('latency') ? formatMilliseconds(value) : formatNumber(value, ' req/s'), name]}
                                                     contentStyle={{ background: '#020617', border: '1px solid #334155', borderRadius: 8, fontSize: 11 }}
                                                 />
                                                 <Area
@@ -3614,6 +3657,10 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
                             <div className="grid gap-4 xl:grid-cols-2">
                                 <ConfigurationGroup title="Endpoint" items={[
                                     ['Endpoint mode', task.endpoint_mode ? displayName(task.endpoint_mode) : 'External'],
+                                    ...(String(task.endpoint_mode).toLowerCase() === 'deployment' ? [
+                                        ['Cluster', task.endpoint_cluster_name],
+                                        ['Deployment', task.endpoint_deployment_name],
+                                    ] : []),
                                     ['Endpoint', task.endpoint_url],
                                     ['Model', task.model_name],
                                     ['Streaming', task.simulation?.stream === undefined ? null : task.simulation.stream ? 'Enabled' : 'Disabled'],
@@ -3823,7 +3870,7 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
                                                     {issue.started_at_seconds == null ? '—' : `${formatNumber(issue.started_at_seconds)}s`}
                                                 </td>
                                                 <td className="px-3 py-3 font-mono text-slate-400">
-                                                    {issue.latency_ms == null ? '—' : `${formatNumber(issue.latency_ms)} ms`}
+                                                    {issue.latency_ms == null ? '—' : `${formatMilliseconds(issue.latency_ms)}`}
                                                 </td>
                                                 <td className="px-3 py-3 font-mono text-slate-400">
                                                     {issue.input_tokens == null ? '—' : formatCount(issue.input_tokens)}

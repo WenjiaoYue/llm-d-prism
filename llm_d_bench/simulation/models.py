@@ -64,6 +64,11 @@ class SimulationTaskCreateRequest(FrozenDomainModel):
     cluster_session_id: str | None = Field(default=None, min_length=36, max_length=36)
     endpoint_namespace: str | None = None
     endpoint_service: str | None = None
+    endpoint_deployment_run_id: str | None = None
+    endpoint_deployment_case_id: str | None = None
+    endpoint_cluster_id: str | None = None
+    endpoint_cluster_name: str | None = None
+    endpoint_deployment_name: str | None = None
     endpoint_url: str
     model_name: str = Field(min_length=1)
     trace_dataset: str = Field(min_length=1)
@@ -90,6 +95,23 @@ class SimulationTaskCreateRequest(FrozenDomainModel):
         if self.trace_end_seconds is not None and self.trace_end_seconds <= self.trace_start_seconds:
             raise ValueError("trace_end_seconds must be greater than trace_start_seconds")
         return self
+
+
+class SimulationTaskRerunRequest(FrozenDomainModel):
+    """Optional overrides accepted when re-running a simulation task.
+
+    These fields let a client re-bind a legacy task (created before deployment
+    identity was persisted) to the currently selected ready deployment, so the
+    backend can re-resolve the latest port-forward URL instead of replaying the
+    stale ``endpoint_url`` captured when the task was first created.
+    """
+
+    endpoint_url: str | None = None
+    endpoint_deployment_run_id: str | None = None
+    endpoint_deployment_case_id: str | None = None
+    endpoint_cluster_id: str | None = None
+    endpoint_cluster_name: str | None = None
+    endpoint_deployment_name: str | None = None
 
 
 class TraceDatasetDownloadRequest(FrozenDomainModel):
@@ -191,6 +213,11 @@ class SimulationTask(BaseModel):
     endpoint_mode: EndpointMode = "external"
     endpoint_namespace: str | None = None
     endpoint_service: str | None = None
+    endpoint_deployment_run_id: str | None = None
+    endpoint_deployment_case_id: str | None = None
+    endpoint_cluster_id: str | None = None
+    endpoint_cluster_name: str | None = None
+    endpoint_deployment_name: str | None = None
     endpoint_url: str
     model_name: str
     simulation: SimulationConfig

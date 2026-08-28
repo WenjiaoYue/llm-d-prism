@@ -25,6 +25,7 @@ class CommandResult:
     completed_at: datetime
     stdout_path: Path
     stderr_path: Path
+    timed_out: bool = False
 
 
 @dataclass
@@ -82,6 +83,7 @@ async def execute_command(
     timeout_seconds: int,
     context: RunContext,
     progress_request_counts: Callable[[], tuple[int, int | None] | None] | None = None,
+    tolerate_timeout: bool = False,
 ) -> CommandResult:
     artifact_dir.mkdir(parents=True, exist_ok=True)
     stdout_path = artifact_dir / "stdout.log"
@@ -139,6 +141,15 @@ async def execute_command(
             if timeout_task in done:
                 await terminate_process(process)
                 await asyncio.gather(stdout_task, stderr_task)
+                if tolerate_timeout:
+                    return CommandResult(
+                        return_code=process.returncode if process.returncode is not None else -1,
+                        started_at=started_at,
+                        completed_at=utc_now(),
+                        stdout_path=stdout_path,
+                        stderr_path=stderr_path,
+                        timed_out=True,
+                    )
                 raise SimulationExecutionError(f"Simulation timed out after {timeout_seconds} seconds")
             return_code = exit_task.result()
             await asyncio.gather(stdout_task, stderr_task)

@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import uuid
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -42,6 +43,7 @@ from .models import (
     SimulationTask,
     SimulationTaskCreateRequest,
     SimulationTaskListPage,
+    SimulationTaskRerunRequest,
     SimulationTaskStatus,
     SimulationTrace,
     TraceFormat,
@@ -453,6 +455,62 @@ async def list_tasks(
     )
 
 
+@dataclass(frozen=True)
+class ResolvedTaskEndpoint:
+    """A reachable endpoint plus optional deployment display metadata."""
+
+    url: str
+    cluster_id: str | None = None
+    cluster_name: str | None = None
+    deployment_name: str | None = None
+
+
+async def _resolve_task_endpoint_url(
+    *,
+    endpoint_mode: str,
+    endpoint_url: str,
+    endpoint_deployment_run_id: str | None,
+    endpoint_deployment_case_id: str | None,
+) -> ResolvedTaskEndpoint:
+    """Resolve the reachable endpoint URL for a task.
+
+    For deployment-bound tasks this re-establishes (or reuses) the port-forward so a
+    fresh ``127.0.0.1`` URL is used even if the previous tunnel died (for example
+    after a backend restart changed the local port). External/in-cluster tasks keep
+    their provided URL unchanged.
+    """
+    url = endpoint_url.rstrip("/")
+    if (
+        endpoint_mode != "deployment"
+        or not endpoint_deployment_run_id
+        or not endpoint_deployment_case_id
+    ):
+        return ResolvedTaskEndpoint(url=url)
+
+    from llm_d_bench.deploy.endpoint import (
+        DeploymentEndpointResolutionError,
+        resolve_deployment_endpoint,
+    )
+    from llm_d_bench.utils.kubernetes import PortForwardError
+
+    try:
+        resolved = await resolve_deployment_endpoint(
+            endpoint_deployment_run_id, endpoint_deployment_case_id
+        )
+    except DeploymentEndpointResolutionError as error:
+        raise SimulationConfigurationError(str(error)) from error
+    except FileNotFoundError as error:
+        raise SimulationConfigurationError(f"kubectl is unavailable: {error}") from error
+    except PortForwardError as error:
+        raise SimulationConfigurationError(str(error)) from error
+    return ResolvedTaskEndpoint(
+        url=resolved.endpoint,
+        cluster_id=resolved.cluster_id,
+        cluster_name=resolved.cluster_name,
+        deployment_name=resolved.deployment_name,
+    )
+
+
 async def create_task(request: SimulationTaskCreateRequest) -> SimulationTask:
     global pending_creates
     request = request.model_copy(deep=True)
@@ -528,6 +586,13 @@ async def create_task(request: SimulationTaskCreateRequest) -> SimulationTask:
                 range_end,
             )
             duration_seconds = max(1, math.ceil((range_end - range_start) / request.scale_factor))
+        resolved_endpoint = await _resolve_task_endpoint_url(
+            endpoint_mode=request.endpoint_mode,
+            endpoint_url=request.endpoint_url,
+            endpoint_deployment_run_id=request.endpoint_deployment_run_id,
+            endpoint_deployment_case_id=request.endpoint_deployment_case_id,
+        )
+        endpoint_url = resolved_endpoint.url
         while True:
             task_id = uuid.uuid4().hex[:8]
             if task_id not in tasks and not (task_root() / task_id).exists():
@@ -541,7 +606,12 @@ async def create_task(request: SimulationTaskCreateRequest) -> SimulationTask:
             endpoint_mode=request.endpoint_mode,
             endpoint_namespace=request.endpoint_namespace,
             endpoint_service=request.endpoint_service,
-            endpoint_url=request.endpoint_url.rstrip("/"),
+            endpoint_deployment_run_id=request.endpoint_deployment_run_id,
+            endpoint_deployment_case_id=request.endpoint_deployment_case_id,
+            endpoint_cluster_id=request.endpoint_cluster_id or resolved_endpoint.cluster_id,
+            endpoint_cluster_name=request.endpoint_cluster_name or resolved_endpoint.cluster_name,
+            endpoint_deployment_name=request.endpoint_deployment_name or resolved_endpoint.deployment_name,
+            endpoint_url=endpoint_url,
             model_name=request.model_name,
             simulation=SimulationConfig(
                 backend=request.backend,
@@ -597,7 +667,11 @@ async def create_task(request: SimulationTaskCreateRequest) -> SimulationTask:
     return task
 
 
-async def rerun_task(task_id: str) -> SimulationTask:
+async def rerun_task(
+    task_id: str,
+    *,
+    override: SimulationTaskRerunRequest | None = None,
+) -> SimulationTask:
     global pending_creates
     source = await load_task(task_id)
     if source is None:
@@ -607,10 +681,27 @@ async def rerun_task(task_id: str) -> SimulationTask:
 
     if source.prompt.dataset.name is None:
         raise SimulationConfigurationError("Simulation task does not reference a trace dataset")
+    override = override or SimulationTaskRerunRequest()
+    run_id = override.endpoint_deployment_run_id or source.endpoint_deployment_run_id
+    case_id = override.endpoint_deployment_case_id or source.endpoint_deployment_case_id
+    cluster_id = override.endpoint_cluster_id or source.endpoint_cluster_id
+    cluster_name = override.endpoint_cluster_name or source.endpoint_cluster_name
+    deployment_name = override.endpoint_deployment_name or source.endpoint_deployment_name
+    base_url = override.endpoint_url or source.endpoint_url
     base_name = re.sub(r" · rerun [0-9a-f]{8}$", "", source.name)
     async with _get_create_lock():
         pending_creates += 1
     try:
+        resolved_endpoint = await _resolve_task_endpoint_url(
+            endpoint_mode=source.endpoint_mode,
+            endpoint_url=base_url,
+            endpoint_deployment_run_id=run_id,
+            endpoint_deployment_case_id=case_id,
+        )
+        endpoint_url = resolved_endpoint.url
+        cluster_id = cluster_id or resolved_endpoint.cluster_id
+        cluster_name = cluster_name or resolved_endpoint.cluster_name
+        deployment_name = deployment_name or resolved_endpoint.deployment_name
         while True:
             rerun_id = uuid.uuid4().hex[:8]
             if rerun_id not in tasks and not (task_root() / rerun_id).exists():
@@ -618,6 +709,12 @@ async def rerun_task(task_id: str) -> SimulationTask:
         rerun = source.model_copy(
             update={
                 "id": rerun_id,
+                "endpoint_url": endpoint_url,
+                "endpoint_deployment_run_id": run_id,
+                "endpoint_deployment_case_id": case_id,
+                "endpoint_cluster_id": cluster_id,
+                "endpoint_cluster_name": cluster_name,
+                "endpoint_deployment_name": deployment_name,
                 "name": f"{base_name} · rerun {rerun_id}",
                 "status": "queued",
                 "task_dir": str(task_root() / rerun_id),
@@ -675,6 +772,14 @@ async def _run_task(task: SimulationTask) -> None:
     task.progress_message = "Simulation running"
     await save_task(task)
     try:
+        resolved_endpoint = await _resolve_task_endpoint_url(
+            endpoint_mode=task.endpoint_mode,
+            endpoint_url=task.endpoint_url,
+            endpoint_deployment_run_id=task.endpoint_deployment_run_id,
+            endpoint_deployment_case_id=task.endpoint_deployment_case_id,
+        )
+        task.endpoint_url = resolved_endpoint.url
+        await save_task(task)
         task.result = await get_backend(task.simulation.backend).run(task, context)
         task.status = "completed"
         task.progress_percent = 100

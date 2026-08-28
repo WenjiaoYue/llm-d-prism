@@ -13,7 +13,7 @@ from functools import singledispatchmethod
 from pathlib import Path
 from typing import ClassVar
 
-from ..errors import SimulationConfigurationError, SimulationResultParseError
+from ..errors import SimulationConfigurationError, SimulationError, SimulationResultParseError
 from ..models import (
     ArtifactRecord,
     BackendCommand,
@@ -678,6 +678,19 @@ class AIPerfBackend(CommandBackend):
                     f"{unavailable} metrics are unavailable because this task used non-streaming "
                     "responses. Enable Stream responses to collect them."
                 )
+        # AIPerf ends its own benchmark cleanly after the grace period, cancelling
+        # any still in-flight requests, so `command.timed_out` is rarely set. Detect
+        # the same condition from the summary: fewer completed requests than the
+        # trace schedule expected means the grace period cut requests short.
+        try:
+            expected = self.expected_request_count(task)
+        except SimulationError:
+            expected = None
+        if command.timed_out or (expected is not None and total < expected):
+            warnings.append(
+                "Simulation reached the grace-period limit while requests were still in-flight; "
+                "results reflect only the requests that completed before the limit."
+            )
         drift_values = {
             percentile: _average(raw, f"replay_sched_lag_{percentile}")
             for percentile in ("p50", "p90", "p99")
@@ -695,9 +708,10 @@ class AIPerfBackend(CommandBackend):
             if path:
                 artifacts.append(_artifact(kind, path, media))
         wall_time = (command.completed_at - command.started_at).total_seconds()
+        origin_seconds = min(request_start_seconds) if request_start_seconds else 0
         throughput_timeline, error_timeline = _rate_timelines(
             rate_records,
-            origin_seconds=(min(request_start_seconds) if request_start_seconds else 0),
+            origin_seconds=origin_seconds,
         )
         latency_heatmaps = self.latency_timelines_from_artifacts(task)
         return SimulationResult(
@@ -720,10 +734,14 @@ class AIPerfBackend(CommandBackend):
                 "total_output_tokens": total_output,
                 "completion_timeline": _completion_timeline(
                     completion_seconds,
-                    arrival_seconds=request_start_seconds,
+                    arrival_seconds=(
+                        [origin_seconds + value for value in schedule]
+                        if (schedule := self.arrival_schedule_seconds(task))
+                        else request_start_seconds
+                    ),
                     successful_completion_seconds=successful_completion_seconds,
                     failed_completion_seconds=failed_completion_seconds,
-                    origin_seconds=(min(request_start_seconds) if request_start_seconds else 0),
+                    origin_seconds=origin_seconds,
                 ),
                 "latency_timeline": _latency_timeline(
                     latency_records,

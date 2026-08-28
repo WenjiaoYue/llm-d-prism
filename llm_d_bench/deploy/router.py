@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from urllib.parse import urlparse
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
@@ -16,8 +15,12 @@ from llm_d_bench.deploy.contracts import (
     DeploymentRunCreateRequest,
     DeploymentRunStatus,
 )
+from llm_d_bench.deploy.endpoint import (
+    DeploymentEndpointResolutionError,
+    resolve_deployment_endpoint,
+)
 from llm_d_bench.deploy import monitoring as deployment_monitoring
-from llm_d_bench.utils.kubernetes import PortForwardError, ensure_port_forward
+from llm_d_bench.utils.kubernetes import PortForwardError
 
 router = APIRouter(prefix="/api/v1/deployments", tags=["deployments"])
 _store = deployment_run_manager.store
@@ -180,31 +183,11 @@ async def manage_deployment_monitoring(
 @router.post("/runs/{run_id}/cases/{case_id}/endpoint")
 async def connect_deployment_endpoint(run_id: str, case_id: str):
     """Port-forward a deployment's in-cluster endpoint and return a reachable URL."""
-    case = _store.get_case(run_id, case_id)
-    if case is None:
-        raise HTTPException(status_code=404, detail="deployment case not found")
-    execution = _store.get_execution(case.execution_id) if case.execution_id else None
-    if execution is None or execution.endpoint is None:
-        raise HTTPException(status_code=404, detail="deployment endpoint is not available")
-
-    namespace = execution.namespace
-    parsed = urlparse(execution.endpoint.url)
-    service = (parsed.hostname or "").split(".", 1)[0]
-    remote_port = parsed.port
-    cluster_id = execution.provenance.get("cluster_server_id")
-    if not namespace or not service or not remote_port:
-        raise HTTPException(
-            status_code=422,
-            detail="deployment endpoint is missing namespace, service, or port",
-        )
-
     try:
-        forward = await ensure_port_forward(
-            namespace,
-            service,
-            remote_port,
-            cluster_id=str(cluster_id) if cluster_id else None,
-        )
+        resolved = await resolve_deployment_endpoint(run_id, case_id)
+    except DeploymentEndpointResolutionError as error:
+        status_code = 422 if "missing namespace" in str(error) else 404
+        raise HTTPException(status_code=status_code, detail=str(error)) from error
     except FileNotFoundError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
     except PortForwardError as error:
@@ -212,12 +195,12 @@ async def connect_deployment_endpoint(run_id: str, case_id: str):
 
     return {
         "success": True,
-        "id": forward.id,
-        "local_port": forward.local_port,
-        "endpoint": f"http://127.0.0.1:{forward.local_port}",
-        "namespace": namespace,
-        "service": service,
-        "remote_port": remote_port,
+        "id": resolved.forward_id,
+        "local_port": resolved.local_port,
+        "endpoint": resolved.endpoint,
+        "namespace": resolved.namespace,
+        "service": resolved.service,
+        "remote_port": resolved.remote_port,
     }
 
 
@@ -339,6 +322,7 @@ def _deployment_payload(case, execution):
         "status": case.status.value if case else None,
         "namespace": execution.namespace if execution else None,
         "endpoint": execution.endpoint.url if execution and execution.endpoint else None,
+        "forwarded_endpoint": execution.forwarded_endpoint if execution else None,
         "guide": provider_ref or None,
         "backend": backend,
         "model_name": model.get("name") if isinstance(model, dict) else None,

@@ -20,6 +20,7 @@ from .models import (
     SimulationTask,
     SimulationTaskCreateRequest,
     SimulationTaskListPage,
+    SimulationTaskRerunRequest,
     SimulationTaskStatus,
     TraceDatasetDownloadRequest,
     TraceFormat,
@@ -251,9 +252,12 @@ async def stop_simulation_task(task_id: str) -> dict[str, str]:
 
 
 @router.post("/tasks/{task_id}/rerun", status_code=status.HTTP_202_ACCEPTED)
-async def rerun_simulation_task(task_id: str) -> dict[str, Any]:
+async def rerun_simulation_task(
+    task_id: str,
+    request: SimulationTaskRerunRequest | None = None,
+) -> dict[str, Any]:
     try:
-        task = await rerun_task(task_id)
+        task = await rerun_task(task_id, override=request)
         return {"task_id": task.id, "status": "queued", "task": _task_json(task)}
     except SimulationConfigurationError as error:
         code = 404 if str(error) == "Simulation task not found" else 400
