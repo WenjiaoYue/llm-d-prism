@@ -23,6 +23,7 @@ class BenchmarkPlan(BaseModel):
     configuration_artifact_id: str = Field(min_length=36, max_length=36)
     benchmark: BenchmarkSpec = Field(default_factory=BenchmarkSpec)
     include_baseline: bool = True
+    preserve_deployment: bool = False
 
 
 class EvaluationCreateRequest(BaseModel):

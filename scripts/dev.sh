@@ -35,6 +35,10 @@ RUST_MIN_VERSION="${RUST_MIN_VERSION:-1.80.0}"
 # FastAPI backend requires the evaluate run-store location.
 EVALUATE_STORE="${LLM_D_BENCH_EVALUATE_STORE:-$ROOT_DIR/private/run_store/evaluate}"
 
+# Optional IP address or DNS name advertised for deployment Model APIs. When
+# empty, port-forwards remain localhost-only.
+PRISM_MODEL_API_PUBLIC_HOST="${PRISM_MODEL_API_PUBLIC_HOST:-}"
+
 # Optional comma-separated PCI allowlist restricting which XPUs/GPUs can be
 # selected for deployment (read by the FastAPI backend and the Express server).
 PRISM_GPU_PCI_ALLOWLIST="${PRISM_GPU_PCI_ALLOWLIST:-}"
@@ -236,6 +240,7 @@ cmd_start() {
     cmd_check
 
     start_one backend env LLM_D_BENCH_EVALUATE_STORE="$EVALUATE_STORE" \
+        PRISM_MODEL_API_PUBLIC_HOST="$PRISM_MODEL_API_PUBLIC_HOST" \
         PRISM_GPU_PCI_ALLOWLIST="$PRISM_GPU_PCI_ALLOWLIST" \
         .venv/bin/python -m uvicorn llm_d_bench.api:app \
         --host 127.0.0.1 --port "$BACKEND_PORT"

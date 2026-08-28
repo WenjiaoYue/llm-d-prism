@@ -59,6 +59,7 @@ scripts/*
 !scripts/dev.sh
 .dev-pids/
 .dev-logs/
+.kube/cache/
 tests/
 
 # Python

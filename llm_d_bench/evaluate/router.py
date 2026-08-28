@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import json
 import os
 import re
 import signal
 import shutil
+import subprocess
+import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlparse
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, HTTPException
@@ -21,23 +26,33 @@ from llm_d_bench.deploy.application import deployment_run_manager
 from llm_d_bench.deploy.contracts import DeployableConfiguration, DeploymentRunCreateRequest, DeploymentStatus, RuntimeBinding
 from llm_d_bench.evaluate.models import EvaluationCreateRequest
 from llm_d_bench.utils.artifacts import configuration_checksum
+from llm_d_bench.utils.kubernetes import PortForwardError, ensure_port_forward
 
 router = APIRouter(prefix="/api/v1/evaluate", tags=["evaluate"])
 _store = deployment_run_manager.store
-_root = Path(os.environ.get("LLM_D_BENCH_ROOT", "/root/wenxin/llm-d-benchmark")).resolve()
+_application_root = Path(__file__).resolve().parents[2]
 _results_root = Path(
     os.environ.get(
         "LLM_D_BENCH_EVALUATE_RESULTS_DIR",
         str(Path.home() / ".cache" / "llm-d-bench" / "prism-evaluate-results"),
     )
 ).resolve()
-_runs_directory = Path(os.environ.get("LLM_D_BENCH_EVALUATE_STORE", "/root/.llm_d_bench/run_store/evaluate")).resolve()
+_runs_directory = Path(
+    os.environ.get(
+        "LLM_D_BENCH_EVALUATE_STORE",
+        str(Path.home() / ".llm_d_bench" / "run_store" / "evaluate"),
+    )
+).resolve()
 _benchmark_directory = _runs_directory / "runs"
 _workflow_directory = _runs_directory / "workflows"
 _benchmark_directory.mkdir(parents=True, exist_ok=True)
 _workflow_directory.mkdir(parents=True, exist_ok=True)
 _tasks: dict[str, asyncio.Task[None]] = {}
 _workflow_tasks: dict[str, asyncio.Task[None]] = {}
+_benchmark_install_lock = asyncio.Lock()
+_BENCHMARK_REPOSITORY = "https://github.com/llm-d/llm-d-benchmark.git"
+_BENCHMARK_REVISION = "87d03da11e057e7eb5acf97f2cc01d79a35c7858"
+_BENCHMARK_PLANNER = "git+https://github.com/llm-d-incubation/llm-d-planner.git@v0.1.0"
 
 
 class EvaluateRunRequest(BaseModel):
@@ -93,14 +108,18 @@ def _evaluation_cases(request: EvaluationCreateRequest, artifacts: dict) -> list
                     "id": baseline_id, "kind": "baseline", "status": "queued", "workload_ids": [plan.id],
                     "benchmark": benchmark, "deployment_run_id": None, "evaluation_run_id": None,
                     "configuration_artifact_id": None,
+                    "preserve_deployment": plan.preserve_deployment,
                 })
             else:
-                next(item for item in cases if item["id"] == baseline_id)["workload_ids"].append(plan.id)
+                baseline_case = next(item for item in cases if item["id"] == baseline_id)
+                baseline_case["workload_ids"].append(plan.id)
+                baseline_case["preserve_deployment"] = baseline_case["preserve_deployment"] or plan.preserve_deployment
         cases.append({
             "id": f"guide-{ordinal + 1}", "kind": "guide", "status": "queued", "workload_ids": [plan.id],
             "baseline_case_id": baseline_id, "benchmark": benchmark,
             "deployment_run_id": None, "evaluation_run_id": None,
             "configuration_artifact_id": plan.configuration_artifact_id,
+            "preserve_deployment": plan.preserve_deployment,
             "deployment_configuration": artifact.deployable_configuration.model_dump(mode="json"),
         })
     return cases
@@ -190,6 +209,10 @@ def _case_configuration(workflow: dict, case: dict) -> DeployableConfiguration:
         checksum=configuration_checksum(content),
         provenance={"evaluation_id": workflow["id"], "evaluation_case_id": case["id"]},
     )
+
+
+def _should_cleanup_deployment(*, owns_deployment: bool, benchmark_succeeded: bool, case: dict) -> bool:
+    return owns_deployment and benchmark_succeeded and not bool(case.get("preserve_deployment", False))
 
 
 def _runtime_binding(workflow: dict) -> RuntimeBinding:
@@ -452,13 +475,26 @@ async def _execute_evaluation(workflow_id: str) -> None:
                     ]
                     ready_case = max(ready_cases, key=lambda item: item.attempt, default=None)
                     if ready_case is not None:
-                        case.update(status="benchmarking", deployment_case_id=ready_case.id, execution_id=ready_case.execution_id, error=None)
+                        execution = _store.get_execution(ready_case.execution_id)
+                        case.update(
+                            status="benchmarking", deployment_case_id=ready_case.id,
+                            execution_id=ready_case.execution_id,
+                            namespace=execution.namespace if execution else None,
+                            endpoint=execution.endpoint.url if execution and execution.endpoint else None,
+                            error=None,
+                        )
                     elif deployment.status.value not in {"failed", "cancelled", "cleaned"}:
                         deployment_run_manager.resume_run(deployment.id)
                         case.update(status="deploying", error=None)
                         _save(workflow)
                         _deployment, ready_case = await _wait_for_deployment(deployment.id)
-                        case.update(status="benchmarking", deployment_case_id=ready_case.id, execution_id=ready_case.execution_id)
+                        execution = _store.get_execution(ready_case.execution_id)
+                        case.update(
+                            status="benchmarking", deployment_case_id=ready_case.id,
+                            execution_id=ready_case.execution_id,
+                            namespace=execution.namespace if execution else None,
+                            endpoint=execution.endpoint.url if execution and execution.endpoint else None,
+                        )
             if ready_case is None:
                 case.update(status="deploying", started_at=_now(), error=None)
             workflow["active_case_id"] = case["id"]
@@ -475,13 +511,20 @@ async def _execute_evaluation(workflow_id: str) -> None:
                                 "resolved_repository": workflow.get("source", {}).get("resolved_root")
                             },
                             "evaluate_workflow": True,
+                            "preserve_deployment": bool(case.get("preserve_deployment")),
                         },
                     ))
                     owns_deployment = True
                     case["deployment_run_id"] = deployment.id
                     _save(workflow)
                     _deployment, ready_case = await _wait_for_deployment(deployment.id)
-                    case.update(status="benchmarking", deployment_case_id=ready_case.id, execution_id=ready_case.execution_id)
+                    execution = _store.get_execution(ready_case.execution_id)
+                    case.update(
+                        status="benchmarking", deployment_case_id=ready_case.id,
+                        execution_id=ready_case.execution_id,
+                        namespace=execution.namespace if execution else None,
+                        endpoint=execution.endpoint.url if execution and execution.endpoint else None,
+                    )
                 _save(workflow)
                 benchmark_spec = case.get("benchmark") or case["spec"]["benchmark"]
                 benchmark = await create_run(EvaluateRunRequest(
@@ -506,7 +549,14 @@ async def _execute_evaluation(workflow_id: str) -> None:
                     raise ValueError(result.get("error") or f"case {case['id']} failed")
                 benchmark_succeeded = True
             finally:
-                if owns_deployment and benchmark_succeeded and deployment is not None and ready_case is not None:
+                if (
+                    _should_cleanup_deployment(
+                        owns_deployment=owns_deployment,
+                        benchmark_succeeded=benchmark_succeeded,
+                        case=case,
+                    )
+                    and deployment is not None and ready_case is not None
+                ):
                     try:
                         await deployment_run_manager.worker_for_run(deployment.id).clean_case(deployment.id, ready_case.id)
                     except ValueError as cleanup_error:
@@ -808,9 +858,85 @@ async def _kubernetes_resource_snapshot(session_id: str | None, namespace: str |
     }
 
 
-def _cli() -> str:
-    candidate = _root / ".venv/bin/llmdbenchmark"
-    return str(candidate) if candidate.is_file() else shutil.which("llmdbenchmark") or ""
+def _managed_benchmark_root() -> Path:
+    cache = Path(
+        os.environ.get("LLM_D_BENCHMARK_CACHE_DIR", "~/.cache/llm-d-bench/backends")
+    ).expanduser().resolve()
+    return cache / "llmdbenchmark" / _BENCHMARK_REVISION
+
+
+def _benchmark_runtime() -> tuple[str, Path] | None:
+    configured = os.environ.get("LLM_D_BENCHMARK_EXECUTABLE", "").strip()
+    configured_root = os.environ.get("LLM_D_BENCHMARK_ROOT", "").strip()
+    if configured:
+        executable = Path(configured).expanduser().resolve()
+        root = Path(configured_root).expanduser().resolve() if configured_root else executable.parents[2]
+        return (str(executable), root) if executable.is_file() and root.is_dir() else None
+    executable = shutil.which("llmdbenchmark")
+    if executable:
+        root = Path(configured_root).expanduser().resolve() if configured_root else Path.cwd()
+        return executable, root
+    root = _managed_benchmark_root()
+    executable_path = root / ".venv" / "bin" / "llmdbenchmark"
+    return (str(executable_path), root) if executable_path.is_file() else None
+
+
+def _install_benchmark(root: Path) -> None:
+    root.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = root.parent / ".install.lock"
+    with lock_path.open("w", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if (root / ".venv" / "bin" / "llmdbenchmark").is_file():
+            return
+        temporary = Path(tempfile.mkdtemp(prefix=".llmdbenchmark-", dir=root.parent))
+        try:
+            clone = subprocess.run(
+                ["git", "clone", "--no-checkout", _BENCHMARK_REPOSITORY, str(temporary)],
+                capture_output=True, text=True, timeout=300, check=False,
+            )
+            if clone.returncode:
+                raise RuntimeError(clone.stderr.strip() or "git clone failed")
+            checkout = subprocess.run(
+                ["git", "-C", str(temporary), "checkout", "--detach", _BENCHMARK_REVISION],
+                capture_output=True, text=True, timeout=120, check=False,
+            )
+            if checkout.returncode:
+                raise RuntimeError(checkout.stderr.strip() or "git checkout failed")
+            subprocess.run([sys.executable, "-m", "venv", str(temporary / ".venv")], timeout=120, check=True)
+            install = subprocess.run(
+                [
+                    str(temporary / ".venv" / "bin" / "python"), "-m", "pip", "install",
+                    "-e", str(temporary), _BENCHMARK_PLANNER,
+                ],
+                capture_output=True, text=True, timeout=1800, check=False,
+            )
+            if install.returncode:
+                raise RuntimeError(install.stderr.strip()[-2000:] or "pip install failed")
+            verify = subprocess.run(
+                [
+                    str(temporary / ".venv" / "bin" / "python"), "-c",
+                    "import llmdbenchmark; from planner.capacity_planner import model_memory_req",
+                ],
+                capture_output=True, text=True, timeout=120, check=False,
+            )
+            if verify.returncode:
+                raise RuntimeError(verify.stderr.strip()[-2000:] or "benchmark dependency verification failed")
+            os.replace(temporary, root)
+        finally:
+            shutil.rmtree(temporary, ignore_errors=True)
+
+
+async def _prepare_benchmark_runtime() -> tuple[str, Path]:
+    runtime = _benchmark_runtime()
+    if runtime is not None:
+        return runtime
+    if os.environ.get("LLM_D_BENCHMARK_EXECUTABLE"):
+        raise ValueError("configured LLM_D_BENCHMARK_EXECUTABLE or LLM_D_BENCHMARK_ROOT is unavailable")
+    async with _benchmark_install_lock:
+        root = _managed_benchmark_root()
+        if not (root / ".venv" / "bin" / "llmdbenchmark").is_file():
+            await asyncio.to_thread(_install_benchmark, root)
+        return str(root / ".venv" / "bin" / "llmdbenchmark"), root
 
 
 def _harness_proxy_environment(run: dict) -> dict[str, str]:
@@ -871,9 +997,7 @@ async def _execute(run_id: str) -> None:
         environment = {**os.environ, **deployment_runtime_overrides(session_id)} if session_id else dict(os.environ)
         harness_environment = _harness_proxy_environment(run)
         environment.update(harness_environment)
-        cli = _cli()
-        if not cli:
-            raise ValueError("local llmdbenchmark CLI is not installed")
+        cli, benchmark_root = await _prepare_benchmark_runtime()
         output = _results_root / run_id
         output.mkdir(parents=True, exist_ok=True)
         command = [
@@ -889,7 +1013,7 @@ async def _execute(run_id: str) -> None:
             command = [item for item in command if item != "--kubeconfig" and item != ""]
         process = await asyncio.create_subprocess_exec(
             *command,
-            cwd=str(_root),
+            cwd=str(benchmark_root),
             env=environment,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -1107,7 +1231,10 @@ async def retry_workflow_run(workflow_id: str) -> dict:
                         "the historical run has not been changed."
                     ),
                 ) from error
-            case.update(status="queued", error=None, deployment_run_id=None, evaluation_run_id=None, deployment_case_id=None, execution_id=None)
+            case.update(
+                status="queued", error=None, deployment_run_id=None, evaluation_run_id=None,
+                deployment_case_id=None, execution_id=None, namespace=None, endpoint=None,
+            )
     workflow.update(status="queued", error=None, report=None, finished_at=None)
     _save(workflow)
     _workflow_tasks[workflow_id] = asyncio.create_task(_execute_evaluation(workflow_id))
@@ -1188,8 +1315,8 @@ async def reconcile_evaluate_runs() -> None:
 
 @router.get("/deployments")
 async def list_ready_deployments() -> dict:
-    """Ready deployment executions that a benchmark-only run can target."""
-    items = []
+    """Ready deployments and their local OpenAI-compatible Model APIs."""
+    candidates = []
     for run in _store.list_runs():
         for case in run.cases:
             if not case.execution_id:
@@ -1198,16 +1325,65 @@ async def list_ready_deployments() -> dict:
             if execution is None or execution.status != DeploymentStatus.READY or execution.endpoint is None:
                 continue
             created_at = getattr(run, "created_at", None)
-            items.append({
+            candidates.append((execution, {
                 "deployment_execution_id": case.execution_id,
                 "deployment_run_id": run.id,
                 "model": _execution_model(execution),
                 "namespace": execution.namespace,
                 "endpoint": execution.endpoint.url,
+                "internal_endpoint": execution.endpoint.url,
+                "local_endpoint": None,
+                "public_endpoint": None,
+                "model_api_url": None,
+                "models_api_url": None,
                 "guide": case.provider_ref,
+                "deployment_status": execution.status.value,
+                "preserve_deployment": bool(execution.provenance.get("preserve_deployment")),
                 "cluster_session_id": execution.provenance.get("cluster_session_id"),
                 "created_at": created_at.isoformat() if hasattr(created_at, "isoformat") else created_at,
-            })
+            }))
+
+    async def add_model_api(execution, item: dict) -> dict:
+        try:
+            parsed = urlparse(execution.endpoint.url)
+            service = (parsed.hostname or "").split(".", 1)[0]
+            remote_port = parsed.port
+            session_id = execution.provenance.get("cluster_session_id")
+            if not execution.namespace or not service or not remote_port or not session_id:
+                item["port_forward"] = {
+                    "status": "unavailable",
+                    "error": "deployment endpoint is missing namespace, service, port, or cluster session",
+                }
+                return item
+            environment = deployment_runtime_overrides(session_id)
+            public_host = os.environ.get("PRISM_MODEL_API_PUBLIC_HOST", "").strip()
+            forward = await ensure_port_forward(
+                execution.namespace,
+                service,
+                remote_port,
+                address="0.0.0.0" if public_host else None,
+                env=environment,
+                cluster_id=execution.provenance.get("cluster_server_id"),
+                session_id=session_id,
+            )
+            local_endpoint = f"http://127.0.0.1:{forward.local_port}"
+            model_endpoint = f"http://{public_host}:{forward.local_port}" if public_host else local_endpoint
+            item.update(
+                local_endpoint=local_endpoint,
+                public_endpoint=model_endpoint if public_host else None,
+                model_api_url=f"{model_endpoint}/v1/chat/completions",
+                models_api_url=f"{model_endpoint}/v1/models",
+                port_forward={
+                    "status": "ready",
+                    "id": forward.id,
+                    "local_port": forward.local_port,
+                },
+            )
+        except (FileNotFoundError, OSError, PortForwardError, ValueError) as error:
+            item["port_forward"] = {"status": "error", "error": str(error)}
+        return item
+
+    items = await asyncio.gather(*(add_model_api(execution, item) for execution, item in candidates))
     items.sort(key=lambda item: str(item.get("created_at") or ""), reverse=True)
     return {"items": items}
 

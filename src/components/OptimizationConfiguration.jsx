@@ -123,6 +123,9 @@ export default function OptimizationConfiguration({ onNavigate }) {
             return null;
         }
     });
+    const [preserveDeployment, setPreserveDeployment] = useState(
+        () => pendingIntent?.preserve_deployment === true,
+    );
 
     useEffect(() => {
         let active = true;
@@ -348,6 +351,7 @@ export default function OptimizationConfiguration({ onNavigate }) {
                 id: workload.id,
                 configuration_artifact_id: saved.artifact.artifact_id,
                 include_baseline: false,
+                preserve_deployment: preserveDeployment,
                 benchmark: workload.benchmark,
             }], saved.artifact, onNavigate);
         } catch (error) {
@@ -648,6 +652,20 @@ export default function OptimizationConfiguration({ onNavigate }) {
                                 Source: {catalog.repository || 'llm-d/llm-d'}@{catalog.ref || 'main'} / guides / {selection.guide} / {selection.accelerator} / {selection.modelServer}
                             </p>
                         )}
+                        <label className={`mt-4 flex cursor-pointer items-start gap-3 border p-3 ${preserveDeployment ? 'border-cyan-400/40 bg-cyan-400/[0.07]' : 'border-slate-800 bg-slate-950/40'}`}>
+                            <input
+                                type="checkbox"
+                                checked={preserveDeployment}
+                                onChange={(event) => setPreserveDeployment(event.target.checked)}
+                                className="mt-0.5 accent-cyan-400"
+                            />
+                            <span>
+                                <span className="block text-xs font-semibold text-slate-200">Keep deployment namespace after evaluation</span>
+                                <span className="mt-1 block text-[10px] leading-4 text-slate-500">
+                                    Keep the generated Kubernetes namespace and Model API available for Benchmark, Simulation, and Monitoring. The deployment continues using cluster resources until it is cleaned manually.
+                                </span>
+                            </span>
+                        </label>
                         <div className="mt-4 flex justify-end">
                             <button type="button" disabled={!canGenerate || planning}
                                 onClick={generate}

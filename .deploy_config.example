@@ -31,6 +31,9 @@ LLM_D_BENCH_KUBECTL_TIMEOUT_SECONDS = "120"
 # Preserve failed namespaces and their Pods for troubleshooting instead of
 # deleting them after diagnostics capture.
 LLM_D_BENCH_RETAIN_NAMESPACE_ON_FAILURE = "false"
+# Optional IP address or DNS name reachable by Model API clients. Setting this
+# exposes kubectl port-forward listeners on all host interfaces.
+PRISM_MODEL_API_PUBLIC_HOST = ""
 # Values in this allowlist are injected into the local Deploy runtime's
 # modelserver Deployment. They also initialize the corresponding Remote Deploy
 # Target fields when that browser has no saved override.
