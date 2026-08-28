@@ -865,6 +865,27 @@ def _managed_benchmark_root() -> Path:
     return cache / "llmdbenchmark" / _BENCHMARK_REVISION
 
 
+def _benchmark_ready(root: Path) -> bool:
+    """True when the managed benchmark install is present *and* executable.
+
+    A venv is not relocatable: its console scripts embed an absolute shebang. If the
+    venv was ever moved after install, the script still exists but its interpreter
+    points at a deleted path. Validate the shebang so such a broken install is
+    detected and rebuilt rather than surfaced as a confusing ENOENT at exec time.
+    """
+    script = root / ".venv" / "bin" / "llmdbenchmark"
+    if not script.is_file():
+        return False
+    try:
+        shebang = script.read_text(encoding="utf-8").splitlines()[0]
+    except (OSError, IndexError):
+        return False
+    if not shebang.startswith("#!"):
+        return False
+    interpreter = shebang[2:].strip()
+    return bool(interpreter) and Path(interpreter).exists()
+
+
 def _benchmark_runtime() -> tuple[str, Path] | None:
     configured = os.environ.get("LLM_D_BENCHMARK_EXECUTABLE", "").strip()
     configured_root = os.environ.get("LLM_D_BENCHMARK_ROOT", "").strip()
@@ -878,7 +899,7 @@ def _benchmark_runtime() -> tuple[str, Path] | None:
         return executable, root
     root = _managed_benchmark_root()
     executable_path = root / ".venv" / "bin" / "llmdbenchmark"
-    return (str(executable_path), root) if executable_path.is_file() else None
+    return (str(executable_path), root) if _benchmark_ready(root) else None
 
 
 def _install_benchmark(root: Path) -> None:
@@ -886,8 +907,10 @@ def _install_benchmark(root: Path) -> None:
     lock_path = root.parent / ".install.lock"
     with lock_path.open("w", encoding="utf-8") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        if (root / ".venv" / "bin" / "llmdbenchmark").is_file():
+        if _benchmark_ready(root):
             return
+        # Drop any prior partial/broken install so it can be rebuilt atomically.
+        shutil.rmtree(root, ignore_errors=True)
         temporary = Path(tempfile.mkdtemp(prefix=".llmdbenchmark-", dir=root.parent))
         try:
             clone = subprocess.run(
@@ -902,11 +925,15 @@ def _install_benchmark(root: Path) -> None:
             )
             if checkout.returncode:
                 raise RuntimeError(checkout.stderr.strip() or "git checkout failed")
-            subprocess.run([sys.executable, "-m", "venv", str(temporary / ".venv")], timeout=120, check=True)
+            # Move the repository into its final location *before* creating the venv so
+            # the venv and its console-script shebangs reference `root` rather than the
+            # temporary directory (which is renamed away and deleted).
+            os.replace(temporary, root)
+            subprocess.run([sys.executable, "-m", "venv", str(root / ".venv")], timeout=120, check=True)
             install = subprocess.run(
                 [
-                    str(temporary / ".venv" / "bin" / "python"), "-m", "pip", "install",
-                    "-e", str(temporary), _BENCHMARK_PLANNER,
+                    str(root / ".venv" / "bin" / "python"), "-m", "pip", "install",
+                    "-e", str(root), _BENCHMARK_PLANNER,
                 ],
                 capture_output=True, text=True, timeout=1800, check=False,
             )
@@ -914,14 +941,17 @@ def _install_benchmark(root: Path) -> None:
                 raise RuntimeError(install.stderr.strip()[-2000:] or "pip install failed")
             verify = subprocess.run(
                 [
-                    str(temporary / ".venv" / "bin" / "python"), "-c",
+                    str(root / ".venv" / "bin" / "python"), "-c",
                     "import llmdbenchmark; from planner.capacity_planner import model_memory_req",
                 ],
                 capture_output=True, text=True, timeout=120, check=False,
             )
             if verify.returncode:
                 raise RuntimeError(verify.stderr.strip()[-2000:] or "benchmark dependency verification failed")
-            os.replace(temporary, root)
+        except BaseException:
+            # Remove a partially built root so a later attempt starts clean.
+            shutil.rmtree(root, ignore_errors=True)
+            raise
         finally:
             shutil.rmtree(temporary, ignore_errors=True)
 
@@ -934,7 +964,7 @@ async def _prepare_benchmark_runtime() -> tuple[str, Path]:
         raise ValueError("configured LLM_D_BENCHMARK_EXECUTABLE or LLM_D_BENCHMARK_ROOT is unavailable")
     async with _benchmark_install_lock:
         root = _managed_benchmark_root()
-        if not (root / ".venv" / "bin" / "llmdbenchmark").is_file():
+        if not _benchmark_ready(root):
             await asyncio.to_thread(_install_benchmark, root)
         return str(root / ".venv" / "bin" / "llmdbenchmark"), root
 

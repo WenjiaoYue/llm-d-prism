@@ -55,9 +55,11 @@ export function WellLitHeader({
             }
             badge={
                 <div className="flex items-center gap-2">
-                    <Badge tone="brand" size="sm" className="hidden sm:inline-flex font-mono">
-                        {badgeLabel}
-                    </Badge>
+                    {badgeLabel && (
+                        <Badge tone="brand" size="sm" className="hidden sm:inline-flex font-mono">
+                            {badgeLabel}
+                        </Badge>
+                    )}
                     {isPrototype && (
                         <Badge tone="warning" size="sm" className="hidden sm:inline-flex font-mono">
                             Prototype

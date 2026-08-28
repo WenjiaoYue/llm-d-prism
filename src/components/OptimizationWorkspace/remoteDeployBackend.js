@@ -8,8 +8,15 @@ async function post(path, body) {
         body: JSON.stringify(body),
     });
     const payload = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(payload.detail || payload.error || `Request failed (${response.status})`);
+    if (!response.ok) throw new Error(extractError(payload, response));
     return payload;
+}
+
+function extractError(payload, response) {
+    if (payload?.detail && typeof payload.detail === 'object') {
+        return payload.detail.message || payload.detail.code || `Request failed (${response.status})`;
+    }
+    return payload?.error || payload?.detail || `Request failed (${response.status})`;
 }
 
 async function rebindLocalDeploymentRun(runId) {
@@ -54,6 +61,28 @@ export async function getLocalDeploymentRun(runId) {
     const payload = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(payload.detail || `Request failed (${response.status})`);
     return payload;
+}
+
+export async function getClusterDeployments(clusterId) {
+    const response = await fetch(`/api/v1/deployments/cluster/${encodeURIComponent(clusterId)}`);
+    const payload = await response.json().catch(() => []);
+    if (!response.ok) throw new Error(extractError(payload, response));
+    if (!Array.isArray(payload)) throw new Error('Deployment list response is invalid');
+    return payload;
+}
+
+export async function getClusterDeploymentMonitoring(clusterId) {
+    const response = await fetch(`/api/v1/deployments/cluster/${encodeURIComponent(clusterId)}/monitoring`);
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(extractError(payload, response));
+    return payload;
+}
+
+export async function manageDeploymentMonitoring(clusterId, runId, caseId, action) {
+    return post(
+        `/api/v1/deployments/runs/${encodeURIComponent(runId)}/cases/${encodeURIComponent(caseId)}/monitoring/${encodeURIComponent(action)}?cluster_id=${encodeURIComponent(clusterId)}`,
+        {},
+    );
 }
 
 export async function getLocalDeploymentCase(runId, caseId) {

@@ -76,7 +76,9 @@ def _positive_environment(name: str, default: int) -> int:
 
 
 def task_root() -> Path:
-    configured = os.environ.get("SIMULATION_TASK_ROOT", str(Path.home() / ".llm-d-prism" / "simulations"))
+    configured = os.environ.get(
+        "SIMULATION_TASK_ROOT", str(Path.home() / ".cache" / "llm-d-bench" / "simulations")
+    )
     return Path(configured).expanduser().resolve()
 
 

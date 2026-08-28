@@ -27,6 +27,7 @@ import {
 import { Badge, Button, EmptyState, Input, Label, LoadingState, SectionLabel, Select, WellLitHeader } from '../ui';
 import { cn } from '../../utils/cn';
 import { AcceleratorObservabilityPanel } from './AcceleratorObservabilityPanel';
+import { DeploymentObservabilityPanel } from './DeploymentObservabilityPanel';
 import { ClusterStackComponentTable } from './ClusterStackComponentTable';
 import { ClusterStackOperationProgress } from './ClusterStackOperationProgress';
 import { ClusterStackSummary } from './ClusterStackSummary';
@@ -225,7 +226,7 @@ export default function ClusterMonitoringStackDashboard({ onNavigateBack, onTogg
 
             <WellLitHeader
                 pageTitle="Observability"
-                badgeLabel="Cluster operator"
+                badgeLabel=""
                 onNavigateBack={onNavigateBack}
                 onToggleMobileNav={onToggleMobileNav}
                 extraActions={(
@@ -585,13 +586,7 @@ export default function ClusterMonitoringStackDashboard({ onNavigateBack, onTogg
                 )}
 
                 {activeServiceTab === 'deployment' && (
-                    <div className="relative overflow-hidden rounded-2xl border border-dashed border-slate-700/80 bg-slate-900/50 p-6 shadow-xl">
-                        <EmptyState
-                            icon={<Boxes className="h-10 w-10" />}
-                            title="Deployment monitoring is planned"
-                            message="Per-namespace llm-d guide instances, monitor resources, scrape targets, and role metrics will be available in a future release."
-                        />
-                    </div>
+                    <DeploymentObservabilityPanel clusterId={clusterId} />
                 )}
             </main>
 

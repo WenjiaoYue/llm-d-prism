@@ -64,6 +64,7 @@ import {
     ToggleGroup,
 } from './ui';
 import { MultiSelectDropdown } from './common';
+import { downloadFile } from '../utils/download';
 
 const FALLBACK_SCENARIOS = [
     { value: 'chat', label: 'Chat' },
@@ -557,6 +558,8 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
     const [actionError, setActionError] = useState('');
     const [datasetDownloadError, setDatasetDownloadError] = useState('');
     const [downloading, setDownloading] = useState(false);
+    const [downloadingArtifact, setDownloadingArtifact] = useState('');
+    const [artifactDownloadError, setArtifactDownloadError] = useState('');
     const [timeline, setTimeline] = useState(null);
     const [timelineLoading, setTimelineLoading] = useState(false);
     const [timelineError, setTimelineError] = useState('');
@@ -1277,6 +1280,25 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
         }
     };
 
+    const downloadArtifact = async (artifact) => {
+        if (!taskId || !artifact?.kind) return;
+        setDownloadingArtifact(artifact.kind);
+        setArtifactDownloadError('');
+        try {
+            await downloadFile(
+                `/api/v1/simulation/tasks/${encodeURIComponent(taskId)}/artifacts/${encodeURIComponent(artifact.kind)}`,
+                {
+                    token: localStorage.getItem('prism_github_access_token'),
+                    fallbackName: artifact.name || artifact.kind,
+                },
+            );
+        } catch (error) {
+            setArtifactDownloadError(error.message);
+        } finally {
+            setDownloadingArtifact('');
+        }
+    };
+
     const validationErrorsForStep = (step) => {
         const next = [];
         if (step === 0) {
@@ -1770,7 +1792,6 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
             {!embedded && <PageHeader
                 title="Simulation"
                 subtitle="Replay production traces against an OpenAI-compatible inference endpoint"
-                badge={<Badge tone="violet">Utility suite</Badge>}
                 onNavigateBack={onNavigateBack}
                 onToggleMobileNav={onToggleMobileNav}
                 actions={
@@ -2480,7 +2501,7 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
                                     />
                                 </div>
                                 <p className="text-xs text-slate-500">
-                                    Data will be saved under <code className="rounded bg-slate-950/70 px-1.5 py-0.5">~/.llm-d-prism/simulations/&#123;task-id&#125;/</code>
+                                    Data will be saved under <code className="rounded bg-slate-950/70 px-1.5 py-0.5">~/.cache/llm-d-bench/simulations/&#123;task-id&#125;/</code>
                                 </p>
                             </div>
                         </section>}
@@ -3699,16 +3720,24 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
 
                         {detailTab === 'errors' && <Panel title="Artifacts">
                             {artifacts.length ? (
-                                <ul className="grid gap-2 md:grid-cols-2">
-                                    {artifacts.map((artifact, index) => (
-                                        <li key={`${artifact.path || artifact.name}-${index}`} className="rounded-lg border border-slate-800 bg-slate-950/40 p-3">
-                                            <div className="flex items-center gap-2 text-xs font-semibold text-slate-200"><FileJson className="h-3.5 w-3.5 text-cyan-400" />{displayName(artifact.kind || artifact.name || `Artifact ${index + 1}`)}</div>
-                                            <p className="mt-1 break-all font-mono text-[10px] text-slate-500">{artifact.path || artifact.uri || artifact.url || 'Path unavailable'}</p>
-                                            {artifact.media_type && <p className="mt-1 text-[10px] text-slate-600">{artifact.media_type}</p>}
-                                        </li>
-                                    ))}
-                                </ul>
-                            ) : <p className="text-xs text-slate-500">{TERMINAL_STATUSES.has(taskStatus) ? 'No artifact paths were returned.' : 'Artifacts will appear when the backend produces them.'}</p>}
+                                <>
+                                    {artifactDownloadError && <p role="alert" className="mb-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-400">{artifactDownloadError}</p>}
+                                    <ul className="grid gap-2 md:grid-cols-2">
+                                        {artifacts.map((artifact, index) => (
+                                            <li key={`${artifact.kind || artifact.name}-${index}`} className="flex items-center justify-between gap-3 rounded-lg border border-slate-800 bg-slate-950/40 p-3">
+                                                <div className="min-w-0">
+                                                    <div className="flex items-center gap-2 text-xs font-semibold text-slate-200"><FileJson className="h-3.5 w-3.5 shrink-0 text-cyan-400" />{displayName(artifact.kind || artifact.name || `Artifact ${index + 1}`)}</div>
+                                                    {artifact.media_type && <p className="mt-1 text-[10px] text-slate-600">{artifact.media_type}</p>}
+                                                </div>
+                                                <Button variant="secondary" size="sm" onClick={() => downloadArtifact(artifact)} disabled={downloadingArtifact === artifact.kind}>
+                                                    <Download className="h-3.5 w-3.5" />
+                                                    {downloadingArtifact === artifact.kind ? 'Downloading…' : 'Download'}
+                                                </Button>
+                                            </li>
+                                        ))}
+                                    </ul>
+                                </>
+                            ) : <p className="text-xs text-slate-500">{TERMINAL_STATUSES.has(taskStatus) ? 'No artifacts were returned.' : 'Artifacts will appear when the backend produces them.'}</p>}
                             <div className="mt-4 space-y-2 border-t border-slate-800 pt-4">
                                 <details><summary className="cursor-pointer text-xs font-semibold text-slate-400 hover:text-slate-200">Raw backend metrics</summary><div className="mt-3"><JsonBlock value={backendMetrics} /></div></details>
                                 <details><summary className="cursor-pointer text-xs font-semibold text-slate-400 hover:text-slate-200">Raw normalized result</summary><div className="mt-3"><JsonBlock value={result} /></div></details>

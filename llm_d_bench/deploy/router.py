@@ -15,6 +15,7 @@ from llm_d_bench.deploy.contracts import (
     DeploymentRunCreateRequest,
     DeploymentRunStatus,
 )
+from llm_d_bench.deploy import monitoring as deployment_monitoring
 
 router = APIRouter(prefix="/api/v1/deployments", tags=["deployments"])
 _store = deployment_run_manager.store
@@ -133,6 +134,45 @@ async def list_cluster_deployments(cluster_id: str):
             execution = _store.get_execution(case.execution_id) if case.execution_id else None
             deployments.append(_deployment_payload(case, execution))
     return deployments
+
+
+@router.get("/cluster/{cluster_id}/monitoring")
+async def list_cluster_deployment_monitoring(cluster_id: str):
+    """Report per-deployment observability state for a cluster."""
+    try:
+        return await deployment_monitoring.get_cluster_status(cluster_id)
+    except FileNotFoundError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+
+
+@router.post("/runs/{run_id}/cases/{case_id}/monitoring/{action}")
+async def manage_deployment_monitoring(
+    run_id: str,
+    case_id: str,
+    action: str,
+    cluster_id: str = "",
+):
+    """Install/enable/disable/uninstall observability for one deployment."""
+    handlers = {
+        "install": deployment_monitoring.install,
+        "enable": deployment_monitoring.enable,
+        "disable": deployment_monitoring.disable,
+        "uninstall": deployment_monitoring.uninstall,
+    }
+    handler = handlers.get(action)
+    if handler is None:
+        raise HTTPException(
+            status_code=404, detail=f"unknown monitoring action '{action}'"
+        )
+    try:
+        return await handler(cluster_id, run_id, case_id)
+    except deployment_monitoring.DeploymentMonitoringError as error:
+        raise HTTPException(
+            status_code=error.status_code,
+            detail={"code": error.code, "message": error.message},
+        ) from error
+    except FileNotFoundError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
 
 
 @router.get("/runs/{run_id}")
