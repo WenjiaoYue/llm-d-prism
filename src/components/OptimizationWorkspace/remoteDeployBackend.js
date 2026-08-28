@@ -71,6 +71,10 @@ export async function getClusterDeployments(clusterId) {
     return payload;
 }
 
+export async function connectClusterDeployment(runId, caseId) {
+    return post(`/api/v1/deployments/runs/${encodeURIComponent(runId)}/cases/${encodeURIComponent(caseId)}/endpoint`, {});
+}
+
 export async function getClusterDeploymentMonitoring(clusterId) {
     const response = await fetch(`/api/v1/deployments/cluster/${encodeURIComponent(clusterId)}/monitoring`);
     const payload = await response.json().catch(() => ({}));

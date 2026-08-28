@@ -1027,6 +1027,15 @@ async def _execute(run_id: str) -> None:
         environment = {**os.environ, **deployment_runtime_overrides(session_id)} if session_id else dict(os.environ)
         harness_environment = _harness_proxy_environment(run)
         environment.update(harness_environment)
+        # The benchmark CLI only ever reaches loopback endpoints: the Kubernetes
+        # API is accessed through an SSH/port-forward tunnel and the model
+        # service through a kubectl port-forward. The kubernetes Python client
+        # resets Configuration.no_proxy to None, so NO_PROXY is ignored and
+        # loopback traffic gets tunnelled through the corporate proxy (403).
+        # Strip proxy variables from the local process; harness pods still
+        # receive proxy settings via --envvarspod below.
+        for proxy_var in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy"):
+            environment.pop(proxy_var, None)
         cli, benchmark_root = await _prepare_benchmark_runtime()
         output = _results_root / run_id
         output.mkdir(parents=True, exist_ok=True)

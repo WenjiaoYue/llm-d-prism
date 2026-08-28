@@ -51,7 +51,8 @@ class BaseTrace:
 
     @classmethod
     def trace_root(cls) -> Path:
-        return Path(os.environ.get("TRACE_REPLAY_DATA_DIR", "data/traces")).expanduser().resolve()
+        default = str(Path.home() / ".cache" / "llm-d-bench" / "datasets")
+        return Path(os.environ.get("TRACE_REPLAY_DATA_DIR", default)).expanduser().resolve()
 
     @classmethod
     def catalog_entry(cls) -> dict[str, Any]:

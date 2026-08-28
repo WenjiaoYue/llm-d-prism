@@ -21,7 +21,7 @@ TraceFormat: TypeAlias = Literal[
     "burst_gpt_trace",
     "weka_public_dataset",
 ]
-EndpointMode: TypeAlias = Literal["external", "in-cluster"]
+EndpointMode: TypeAlias = Literal["external", "in-cluster", "deployment"]
 LatencyMetric: TypeAlias = Literal["ttft", "tpot"]
 SequenceLengthKind: TypeAlias = Literal["input", "output"]
 SequenceLengthSource: TypeAlias = Literal["observed", "requested"]

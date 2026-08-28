@@ -214,7 +214,11 @@ class AIPerfBackend(CommandBackend):
 
     @staticmethod
     def managed_executable_path() -> Path:
-        return Path(sys.executable).resolve().parent / "aiperf"
+        # Do not resolve symlinks: in a venv ``sys.executable`` is often a
+        # symlink chain to the base interpreter (e.g. .venv/bin/python ->
+        # /usr/bin/python3). pip installs console scripts into
+        # ``<venv>/bin``, so resolving would point at the wrong directory.
+        return Path(sys.executable).parent / "aiperf"
 
     def descriptor(self) -> BackendDescriptor:
         executable = self.executable

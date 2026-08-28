@@ -65,6 +65,7 @@ import {
 } from './ui';
 import { MultiSelectDropdown } from './common';
 import { downloadFile } from '../utils/download';
+import { connectClusterDeployment, getClusterDeployments } from './OptimizationWorkspace/remoteDeployBackend';
 
 const FALLBACK_SCENARIOS = [
     { value: 'chat', label: 'Chat' },
@@ -564,10 +565,12 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
     const [timelineLoading, setTimelineLoading] = useState(false);
     const [timelineError, setTimelineError] = useState('');
     const [timelineSelection, setTimelineSelection] = useState({ startIndex: 0, endIndex: 0 });
-    const [clusterEndpoints, setClusterEndpoints] = useState([]);
-    const [clusterEndpointsLoading, setClusterEndpointsLoading] = useState(false);
-    const [clusterEndpointError, setClusterEndpointError] = useState('');
-    const [connectingEndpoint, setConnectingEndpoint] = useState(false);
+    const [endpointClusters, setEndpointClusters] = useState([]);
+    const [endpointClustersLoading, setEndpointClustersLoading] = useState(false);
+    const [endpointDeployments, setEndpointDeployments] = useState([]);
+    const [endpointDeploymentsLoading, setEndpointDeploymentsLoading] = useState(false);
+    const [endpointDeploymentError, setEndpointDeploymentError] = useState('');
+    const [connectingDeployment, setConnectingDeployment] = useState(false);
     const [endpointModels, setEndpointModels] = useState([]);
     const [modelsLoading, setModelsLoading] = useState(false);
     const [modelDiscoveryError, setModelDiscoveryError] = useState('');
@@ -613,13 +616,13 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
     const taskLogRef = useRef(null);
     const [form, setForm] = useState({
         scenario: 'chat',
-        backend: 'trace-replayer',
+        backend: 'aiperf',
         dataset: '',
         tracePath: '',
         traceFormat: '',
-        endpointMode: 'external',
-        endpointNamespace: '',
-        endpointService: '',
+        endpointMode: 'deployment',
+        endpointClusterId: '',
+        endpointDeployment: '',
         endpointUrl: '',
         modelName: '',
         runName: '',
@@ -654,17 +657,18 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
     }, []);
 
     const chooseEndpointMode = (value) => {
-        setClusterEndpointError('');
-        setClusterEndpoints([]);
+        setEndpointDeploymentError('');
+        setEndpointDeployments([]);
         resetModelDiscovery();
         setForm((current) => ({
             ...current,
             endpointMode: value,
-            endpointNamespace: '',
-            endpointService: '',
+            endpointClusterId: '',
+            endpointDeployment: '',
             endpointUrl: '',
             modelName: '',
         }));
+        if (value === 'deployment') void loadEndpointClusters();
     };
 
     const discoverEndpointModels = useCallback(async (endpointUrl) => {
@@ -722,68 +726,51 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
         }));
     };
 
-    const discoverClusterEndpoints = async () => {
-        setClusterEndpointsLoading(true);
-        setClusterEndpointError('');
+    const loadEndpointClusters = async () => {
+        setEndpointClustersLoading(true);
+        setEndpointDeploymentError('');
         try {
-            const query = new URLSearchParams();
-            if (form.endpointNamespace.trim()) {
-                query.set('namespace', form.endpointNamespace.trim());
+            const payload = await requestJson('/api/cluster/clusters');
+            const clusters = (payload?.items || []).filter((cluster) => cluster.ready);
+            setEndpointClusters(clusters);
+            if (!clusters.length) {
+                setEndpointDeploymentError('No ready clusters are available.');
+                return;
             }
-            const queryString = query.toString();
-            const payload = await requestJson(`/api/v1/cluster/endpoints${queryString ? `?${queryString}` : ''}`);
-            const endpoints = Array.isArray(payload?.endpoints) ? payload.endpoints : [];
-            setClusterEndpoints(endpoints);
-            resetModelDiscovery();
-            setForm((current) => ({
-                ...current,
-                endpointService: '',
-                endpointUrl: '',
-                modelName: '',
-            }));
-            if (!endpoints.length) {
-                setClusterEndpointError(payload?.error || 'No inference gateway endpoints were found.');
-            }
+            const firstCluster = clusters[0];
+            setForm((current) => ({ ...current, endpointClusterId: firstCluster.id }));
+            void loadEndpointDeployments(firstCluster.id);
         } catch (error) {
-            setClusterEndpointError(`Endpoint discovery failed: ${error.message}`);
+            setEndpointClusters([]);
+            setEndpointDeploymentError(`Unable to load clusters: ${error.message}`);
         } finally {
-            setClusterEndpointsLoading(false);
+            setEndpointClustersLoading(false);
         }
     };
 
-    const connectClusterEndpoint = async (endpointKey) => {
-        const endpoint = clusterEndpoints.find((candidate) => (
-            `${candidate.namespace}/${candidate.service}:${candidate.port}` === endpointKey
-        ));
-        setClusterEndpointError('');
-        if (!endpoint) {
+    const connectDeployment = async (deployment) => {
+        setEndpointDeploymentError('');
+        if (!deployment) {
             resetModelDiscovery();
             setForm((current) => ({
                 ...current,
-                endpointService: '',
+                endpointDeployment: '',
                 endpointUrl: '',
                 modelName: '',
             }));
             return;
         }
+        const deploymentKey = `${deployment.run_id}/${deployment.case_id}`;
         resetModelDiscovery();
-        setConnectingEndpoint(true);
+        setConnectingDeployment(true);
         try {
-            const query = new URLSearchParams({
-                namespace: endpoint.namespace,
-                service: endpoint.service,
-                remote_port: String(endpoint.port),
-            });
-            const payload = await requestJson(`/api/v1/cluster/port-forward?${query}`, {
-                method: 'POST',
-            });
+            const payload = await connectClusterDeployment(deployment.run_id, deployment.case_id);
             if (!payload?.success || !payload?.endpoint) {
-                throw new Error(payload?.error || 'Port-forward could not be established.');
+                throw new Error(payload?.error || 'A port-forward to the deployment could not be established.');
             }
             setForm((current) => ({
                 ...current,
-                endpointNamespace: endpoint.namespace,
-                endpointService: endpoint.service,
+                endpointDeployment: deploymentKey,
                 endpointUrl: payload.endpoint,
                 modelName: '',
             }));
@@ -791,13 +778,53 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
             resetModelDiscovery();
             setForm((current) => ({
                 ...current,
-                endpointService: '',
+                endpointDeployment: '',
                 endpointUrl: '',
                 modelName: '',
             }));
-            setClusterEndpointError(`Unable to connect to the cluster endpoint: ${error.message}`);
+            setEndpointDeploymentError(`Unable to connect to the deployment: ${error.message}`);
         } finally {
-            setConnectingEndpoint(false);
+            setConnectingDeployment(false);
+        }
+    };
+
+    const connectDeploymentEndpoint = (deploymentKey) => {
+        setEndpointDeploymentError('');
+        const deployment = endpointDeployments.find((candidate) => (
+            `${candidate.run_id}/${candidate.case_id}` === deploymentKey
+        ));
+        void connectDeployment(deployment);
+    };
+
+    const loadEndpointDeployments = async (clusterId) => {
+        if (!clusterId) {
+            setEndpointDeployments([]);
+            return;
+        }
+        setEndpointDeploymentsLoading(true);
+        setEndpointDeploymentError('');
+        try {
+            const deployments = (await getClusterDeployments(clusterId)).filter(
+                (deployment) => String(deployment.status).toLowerCase() === 'ready' && deployment.endpoint,
+            );
+            setEndpointDeployments(deployments);
+            resetModelDiscovery();
+            if (!deployments.length) {
+                setForm((current) => ({
+                    ...current,
+                    endpointDeployment: '',
+                    endpointUrl: '',
+                    modelName: '',
+                }));
+                setEndpointDeploymentError('No ready deployments were found for this cluster.');
+                return;
+            }
+            void connectDeployment(deployments[0]);
+        } catch (error) {
+            setEndpointDeployments([]);
+            setEndpointDeploymentError(`Unable to load deployments: ${error.message}`);
+        } finally {
+            setEndpointDeploymentsLoading(false);
         }
     };
 
@@ -895,9 +922,9 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
                 ))
                     ? current.backend
                     : items.some((item) => (
-                        (item.name || item.id || item.value) === 'trace-replayer'
+                        (item.name || item.id || item.value) === 'aiperf'
                     ))
-                        ? 'trace-replayer'
+                        ? 'aiperf'
                         : (items[0]?.name || items[0]?.id || items[0]?.value || ''),
                 scenario: current.scenario || 'chat',
             }));
@@ -922,6 +949,11 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
     useEffect(() => {
         loadCatalogs();
     }, [loadCatalogs]);
+
+    useEffect(() => {
+        void loadEndpointClusters();
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, []);
 
     useEffect(() => {
         const timeout = window.setTimeout(() => {
@@ -1305,8 +1337,8 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
             if (!form.backend) next.push('Choose a simulation backend.');
             if (selectedBackend?.available === false) next.push('The selected backend is unavailable.');
             if (!form.endpointUrl.trim()) {
-                next.push(form.endpointMode === 'in-cluster'
-                    ? 'Discover and select an in-cluster gateway endpoint.'
+                next.push(form.endpointMode === 'deployment'
+                    ? 'Select a cluster deployment and establish its endpoint.'
                     : 'Endpoint URL is required.');
             }
             else {
@@ -1402,8 +1434,8 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
             runName: `${model} · ${scenario} · ${dataset} · ${taskNameSuffix}`,
             description: [
                 `Replay the ${dataset} trace for the ${scenario} scenario against ${model} at ${endpoint}.`,
-                form.endpointMode === 'in-cluster'
-                    ? `The endpoint is ${form.endpointService} in namespace ${form.endpointNamespace}.`
+                form.endpointMode === 'deployment'
+                    ? `The endpoint is the selected cluster deployment ${form.endpointDeployment}.`
                     : 'The endpoint is external.',
                 supportsTraceRange
                     ? `Replay source seconds ${Math.round(Number(form.traceStartSeconds))}–${Math.round(Number(form.traceEndSeconds))} with ${displayName(form.backend)} for ${form.durationSeconds}s at ${form.scaleFactor}x scale.`
@@ -1452,8 +1484,8 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
             scenario: form.scenario,
             backend: form.backend,
             endpoint_mode: form.endpointMode,
-            endpoint_namespace: form.endpointMode === 'in-cluster' ? form.endpointNamespace : null,
-            endpoint_service: form.endpointMode === 'in-cluster' ? form.endpointService : null,
+            endpoint_namespace: null,
+            endpoint_service: null,
             endpoint_url: form.endpointUrl.trim(),
             model_name: form.modelName.trim(),
             trace_dataset: form.dataset,
@@ -2597,22 +2629,17 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
                                         <p className="mt-0.5 text-[11px] text-slate-500">Configure the model-serving endpoint that receives benchmark requests.</p>
                                     </div>
                                 </div>
-                                <label className="mb-4 flex items-center gap-2 text-sm font-medium text-slate-200">
-                                    <input type="radio" checked readOnly className="accent-emerald-500" />
-                                    Use Existing Endpoint
-                                </label>
                                 <div className="mb-4 flex flex-wrap gap-5 border-b border-cyan-500/15 pb-4">
                                     <label className="flex cursor-pointer items-center gap-2 text-sm text-slate-200">
                                         <input
                                             type="radio"
                                             name="simulation-endpoint-mode"
-                                            value="in-cluster"
-                                            checked={form.endpointMode === 'in-cluster'}
+                                            value="deployment"
+                                            checked={form.endpointMode === 'deployment'}
                                             onChange={(event) => chooseEndpointMode(event.target.value)}
                                             className="accent-emerald-500"
                                         />
-                                        <span>In-Cluster</span>
-                                        <span className="text-xs text-slate-500">(Auto-discover)</span>
+                                        <span>Cluster Deployment</span>
                                     </label>
                                     <label className="flex cursor-pointer items-center gap-2 text-sm text-slate-200">
                                         <input
@@ -2623,48 +2650,58 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
                                             onChange={(event) => chooseEndpointMode(event.target.value)}
                                             className="accent-emerald-500"
                                         />
-                                        External URL
+                                        Endpoint URL
                                     </label>
                                 </div>
 
-                                {form.endpointMode === 'in-cluster' ? (
+                                {form.endpointMode === 'deployment' ? (
                                     <div className="mb-4 rounded-lg border border-emerald-500/20 bg-slate-950/35 p-4">
                                         <div className="grid gap-4 sm:grid-cols-[1fr_1.5fr_auto] sm:items-end">
                                             <div>
-                                                <Label htmlFor="simulation-endpoint-namespace">Namespace</Label>
-                                                <Input
-                                                    id="simulation-endpoint-namespace"
-                                                    placeholder="llm-d-bench"
-                                                    value={form.endpointNamespace}
-                                                    onChange={(event) => {
-                                                        update('endpointNamespace', event.target.value);
-                                                        setClusterEndpoints([]);
-                                                        setClusterEndpointError('');
-                                                    }}
-                                                />
-                                            </div>
-                                            <div>
-                                                <Label htmlFor="simulation-cluster-endpoint">Gateway Endpoint</Label>
+                                                <Label htmlFor="simulation-endpoint-cluster">Cluster</Label>
                                                 <Select
-                                                    id="simulation-cluster-endpoint"
-                                                    value={form.endpointService
-                                                        ? `${form.endpointNamespace}/${form.endpointService}:${clusterEndpoints.find((endpoint) => endpoint.namespace === form.endpointNamespace && endpoint.service === form.endpointService)?.port || ''}`
-                                                        : ''}
-                                                    onChange={(event) => void connectClusterEndpoint(event.target.value)}
-                                                    disabled={clusterEndpointsLoading || connectingEndpoint || clusterEndpoints.length === 0}
+                                                    id="simulation-endpoint-cluster"
+                                                    value={form.endpointClusterId}
+                                                    onChange={(event) => {
+                                                        update('endpointClusterId', event.target.value);
+                                                        void loadEndpointDeployments(event.target.value);
+                                                    }}
+                                                    disabled={endpointClustersLoading || connectingDeployment}
                                                 >
                                                     <option value="">
-                                                        {clusterEndpointsLoading
-                                                            ? 'Discovering endpoints…'
-                                                            : clusterEndpoints.length
-                                                                ? 'Choose a gateway…'
-                                                                : 'Discover endpoints first'}
+                                                        {endpointClustersLoading
+                                                            ? 'Loading clusters…'
+                                                            : endpointClusters.length
+                                                                ? 'Choose a cluster…'
+                                                                : 'No ready clusters'}
                                                     </option>
-                                                    {clusterEndpoints.map((endpoint) => {
-                                                        const key = `${endpoint.namespace}/${endpoint.service}:${endpoint.port}`;
+                                                    {endpointClusters.map((cluster) => (
+                                                        <option key={cluster.id} value={cluster.id}>
+                                                            {cluster.name || cluster.id}
+                                                        </option>
+                                                    ))}
+                                                </Select>
+                                            </div>
+                                            <div>
+                                                <Label htmlFor="simulation-endpoint-deployment">Deployment</Label>
+                                                <Select
+                                                    id="simulation-endpoint-deployment"
+                                                    value={form.endpointDeployment}
+                                                    onChange={(event) => void connectDeploymentEndpoint(event.target.value)}
+                                                    disabled={endpointDeploymentsLoading || connectingDeployment || !form.endpointClusterId || endpointDeployments.length === 0}
+                                                >
+                                                    <option value="">
+                                                        {endpointDeploymentsLoading
+                                                            ? 'Loading deployments…'
+                                                            : endpointDeployments.length
+                                                                ? 'Choose a deployment…'
+                                                                : 'No ready deployments'}
+                                                    </option>
+                                                    {endpointDeployments.map((deployment) => {
+                                                        const key = `${deployment.run_id}/${deployment.case_id}`;
                                                         return (
                                                             <option key={key} value={key}>
-                                                                {endpoint.namespace}/{endpoint.service} (port {endpoint.port})
+                                                                {deployment.name || deployment.model_name || key} · {deployment.namespace}
                                                             </option>
                                                         );
                                                     })}
@@ -2672,20 +2709,23 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
                                             </div>
                                             <Button
                                                 variant="secondary"
-                                                onClick={() => void discoverClusterEndpoints()}
-                                                isLoading={clusterEndpointsLoading}
-                                                disabled={connectingEndpoint}
+                                                onClick={() => {
+                                                    void loadEndpointClusters();
+                                                    if (form.endpointClusterId) void loadEndpointDeployments(form.endpointClusterId);
+                                                }}
+                                                isLoading={endpointClustersLoading}
+                                                disabled={connectingDeployment}
                                             >
-                                                <RefreshCw className="h-3.5 w-3.5" /> Discover
+                                                <RefreshCw className="h-3.5 w-3.5" /> Refresh
                                             </Button>
                                         </div>
-                                        {connectingEndpoint && (
+                                        {connectingDeployment && (
                                             <p className="mt-3 flex items-center gap-2 text-xs text-amber-300">
                                                 <Spinner /> Establishing port-forward…
                                             </p>
                                         )}
-                                        {clusterEndpointError && (
-                                            <p role="alert" className="mt-3 text-xs text-rose-300">{clusterEndpointError}</p>
+                                        {endpointDeploymentError && (
+                                            <p role="alert" className="mt-3 text-xs text-rose-300">{endpointDeploymentError}</p>
                                         )}
                                         {form.endpointUrl && (
                                             <div className="mt-3 rounded-lg border border-emerald-500/20 bg-emerald-500/5 p-3 text-xs">
@@ -3574,8 +3614,6 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
                             <div className="grid gap-4 xl:grid-cols-2">
                                 <ConfigurationGroup title="Endpoint" items={[
                                     ['Endpoint mode', task.endpoint_mode ? displayName(task.endpoint_mode) : 'External'],
-                                    ['Endpoint namespace', task.endpoint_namespace],
-                                    ['Endpoint service', task.endpoint_service],
                                     ['Endpoint', task.endpoint_url],
                                     ['Model', task.model_name],
                                     ['Streaming', task.simulation?.stream === undefined ? null : task.simulation.stream ? 'Enabled' : 'Disabled'],
