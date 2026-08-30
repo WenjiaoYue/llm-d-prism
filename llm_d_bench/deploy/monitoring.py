@@ -22,6 +22,7 @@ Derived state:
 
 from __future__ import annotations
 
+import asyncio
 from typing import Optional
 
 import yaml
@@ -43,7 +44,15 @@ CENTRAL_NAMESPACE = "llm-d-monitoring"
 
 EPP_METRICS_PORT = "http-metrics"
 MODELSERVER_PORT = "modelserver"
-MODELSERVER_SELECTOR = {"llm-d.ai/role": "decode"}
+# How often the central Prometheus scrapes each managed monitor. Kept short
+# (5s) so the Flow Map's request/token rates track live traffic instead of a
+# slow 15s average. Prometheus rate queries need two samples, so the profiling
+# service derives its lookback window (RATE_WINDOW) from this interval.
+SCRAPE_INTERVAL = "5s"
+# vLLM pod roles scraped for deployment monitoring and profiling. Prefill is
+# included so the Flow Map can report its queue depth and request/token rates
+# in disaggregated (prefill/decode) deployments.
+MODELSERVER_ROLES = ("decode", "prefill")
 
 MARKER_NAME = "llm-d-prism-monitoring"
 EPP_MONITOR_NAME = "llm-d-prism-epp-monitor"
@@ -189,7 +198,7 @@ def _epp_service_monitor(namespace: str, epp_service: dict) -> dict:
                 {
                     "port": EPP_METRICS_PORT,
                     "path": "/metrics",
-                    "interval": "15s",
+                    "interval": SCRAPE_INTERVAL,
                 }
             ],
             "jobLabel": epp_service["name"],
@@ -209,12 +218,20 @@ def _modelserver_pod_monitor(namespace: str) -> dict:
             "labels": dict(MANAGED_LABELS),
         },
         "spec": {
-            "selector": {"matchLabels": dict(MODELSERVER_SELECTOR)},
+            "selector": {
+                "matchExpressions": [
+                    {
+                        "key": "llm-d.ai/role",
+                        "operator": "In",
+                        "values": list(MODELSERVER_ROLES),
+                    }
+                ]
+            },
             "podMetricsEndpoints": [
                 {
                     "port": MODELSERVER_PORT,
                     "path": "/metrics",
-                    "interval": "15s",
+                    "interval": SCRAPE_INTERVAL,
                 }
             ],
         },
@@ -235,11 +252,13 @@ def _marker_configmap(namespace: str, state: str) -> dict:
 
 
 async def _managed_monitors(namespace, cluster_id):
-    sms = await list_resources(
-        "servicemonitors", namespace=namespace, selector=MANAGED_SELECTOR, cluster_id=cluster_id
-    )
-    pms = await list_resources(
-        "podmonitors", namespace=namespace, selector=MANAGED_SELECTOR, cluster_id=cluster_id
+    sms, pms = await asyncio.gather(
+        list_resources(
+            "servicemonitors", namespace=namespace, selector=MANAGED_SELECTOR, cluster_id=cluster_id
+        ),
+        list_resources(
+            "podmonitors", namespace=namespace, selector=MANAGED_SELECTOR, cluster_id=cluster_id
+        ),
     )
     sm_names = [str((m.get("metadata") or {}).get("name") or "") for m in sms]
     pm_names = [str((m.get("metadata") or {}).get("name") or "") for m in pms]
@@ -287,9 +306,11 @@ async def _namespace_status(
     if stack_ready is None:
         stack_ready = await _central_stack_ready(cluster_id)
 
-    sm_names, pm_names = await _managed_monitors(namespace, cluster_id)
-    marker = await _marker_state(namespace, cluster_id)
-    epp = await _discover_epp_service(namespace, cluster_id)
+    (sm_names, pm_names), marker, epp = await asyncio.gather(
+        _managed_monitors(namespace, cluster_id),
+        _marker_state(namespace, cluster_id),
+        _discover_epp_service(namespace, cluster_id),
+    )
 
     enabled = bool(sm_names or pm_names)
     if enabled:
@@ -329,12 +350,16 @@ async def get_status(cluster_id, run_id, case_id):
 
 
 async def get_cluster_status(cluster_id):
-    reachable = (await cluster_info(cluster_id)).returncode == 0
-    stack_ready = await _central_stack_ready(cluster_id) if reachable else False
-    items = []
-    for run_id, case_id, namespace in _cluster_deployment_targets(cluster_id):
-        items.append(
-            await _namespace_status(
+    cluster_info_result, central_stack_ready = await asyncio.gather(
+        cluster_info(cluster_id),
+        _central_stack_ready(cluster_id),
+    )
+    reachable = cluster_info_result.returncode == 0
+    stack_ready = central_stack_ready if reachable else False
+
+    items = await asyncio.gather(
+        *(
+            _namespace_status(
                 cluster_id,
                 namespace,
                 run_id,
@@ -342,12 +367,14 @@ async def get_cluster_status(cluster_id):
                 reachable=reachable,
                 stack_ready=stack_ready,
             )
+            for run_id, case_id, namespace in _cluster_deployment_targets(cluster_id)
         )
+    )
     return {
         "cluster_id": cluster_id,
         "cluster_reachable": reachable,
         "stack_ready": stack_ready,
-        "items": items,
+        "items": list(items),
     }
 
 

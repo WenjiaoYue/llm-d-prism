@@ -86,3 +86,9 @@ export function getClusterStackOperation(operationId, { signal } = {}) {
 export function getClusterStackLinks(namespace, { signal, clusterId } = {}) {
     return requestJson(`${BASE_PATH}/links?${clusterQuery(namespace, clusterId)}`, { signal });
 }
+
+export function getDeploymentFlowMap(clusterId, runId, caseId, { signal } = {}) {
+    const query = new URLSearchParams({ run_id: runId, case_id: caseId });
+    if (clusterId) query.set('cluster_id', clusterId);
+    return requestJson(`/api/monitoring/profiling/flow-map?${query.toString()}`, { signal });
+}

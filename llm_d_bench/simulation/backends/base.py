@@ -201,10 +201,20 @@ class Backend(ABC):
             [record.completed for record in records if record.completed is not None],
             arrival_seconds=arrival_seconds,
             successful_completion_seconds=[
-                record.completed for record in records if record.completed is not None and record.successful
+                record.completed for record in records if record.completed is not None and not record.failed_issue
             ],
             failed_completion_seconds=[
-                record.completed for record in records if record.completed is not None and not record.successful
+                record.completed for record in records if record.completed is not None and record.failed_issue
+            ],
+            client_timeout_completion_seconds=[
+                record.completed
+                for record in records
+                if record.completed is not None and record.failed_issue and record.status_code is None
+            ],
+            backend_error_completion_seconds=[
+                record.completed
+                for record in records
+                if record.completed is not None and record.failed_issue and record.status_code is not None
             ],
             origin_seconds=origin,
         )
@@ -298,7 +308,7 @@ class Backend(ABC):
                     record.arrived,
                     record.rate_completion,
                     record.rate_tokens,
-                    not record.successful,
+                    record.failed_issue,
                 )
                 for record in records
                 if record.arrived is not None and record.rate_completion is not None
@@ -388,6 +398,8 @@ class Backend(ABC):
         throughput, errors = self.rate_timelines_from_artifacts(task, tolerate_incomplete=True)
         goodput = self.goodput_timeline_from_artifacts(task, tolerate_incomplete=True)
         duration = throughput[-1]["end_seconds"] if throughput else 0
+        records = self.artifact_records(task, tolerate_incomplete=True)
+        origin = self.artifact_time_origin(records)
         completed = sum(point["completed_requests"] for point in throughput)
         output_tokens = sum(point["output_tokens"] for point in throughput)
         successful = sum(point["successful_requests"] for point in completion)
@@ -408,6 +420,7 @@ class Backend(ABC):
             "throughput_timeline": throughput,
             "goodput_timeline": goodput,
             "error_timeline": errors,
+            "timeline_origin_seconds": origin,
             "status_code_breakdown": self.status_code_breakdown_from_artifacts(task, tolerate_incomplete=True),
             "total_requests": total,
             "successful_requests": successful,

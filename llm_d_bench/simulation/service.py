@@ -270,6 +270,63 @@ async def get_task(task_id: str) -> SimulationTask | None:
     return task
 
 
+async def latest_task_for_deployment(run_id: str, case_id: str) -> SimulationTask | None:
+    """Return the most recently started task bound to a deployment run/case.
+
+    Used by the deployment profiling Flow Map to attribute client-observed
+    failures (timeouts, HTTP error responses) that never surface in vLLM's
+    server-side ``request_success_total`` counter.
+    """
+    if not run_id or not case_id:
+        return None
+    try:
+        entries = [
+            entry
+            for entry in task_root().iterdir()
+            if entry.is_dir() and TASK_ID_PATTERN.fullmatch(entry.name)
+        ]
+    except FileNotFoundError:
+        return None
+    loaded = await asyncio.gather(
+        *(load_task(entry.name) for entry in entries),
+        return_exceptions=True,
+    )
+    matches = [
+        task
+        for task in loaded
+        if isinstance(task, SimulationTask)
+        and task.endpoint_deployment_run_id == run_id
+        and task.endpoint_deployment_case_id == case_id
+    ]
+    if not matches:
+        return None
+
+    def started_timestamp(task: SimulationTask) -> float:
+        started = task.started_at or task.created_at
+        try:
+            return datetime.fromisoformat(started.replace("Z", "+00:00")).timestamp()
+        except (ValueError, AttributeError):
+            return 0.0
+
+    def has_summary(task: SimulationTask) -> bool:
+        if task.result is not None and isinstance(task.result.summary, dict):
+            return True
+        return isinstance(task.live_summary, dict)
+
+    # Prefer the most recent task that is either still running or carries a
+    # usable summary. A running task has no persisted result yet, but the Flow
+    # Map derives a live summary from its in-progress artifacts, so it must be
+    # returned in preference to an older, completed run — otherwise the Flow
+    # Map shows the previous run's frozen (and now-zero) rates while new
+    # traffic is flowing. A cancelled/failed run may be the newest entry but
+    # carry no request data, in which case fall back to the latest that does.
+    matches.sort(key=started_timestamp, reverse=True)
+    for task in matches:
+        if task.status == "running" or has_summary(task):
+            return task
+    return matches[0] if matches else None
+
+
 async def get_response_code_issues(
     task_id: str,
     status_code: int | None,

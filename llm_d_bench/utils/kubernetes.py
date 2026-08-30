@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import random
 import re
@@ -16,6 +17,8 @@ from fastapi import APIRouter, HTTPException, Query
 from llm_d_bench.utils.shell import CommandResult, CommandRunner, ScopedCommandRunner, spawn, which
 
 router = APIRouter(prefix="/api/cluster", tags=["cluster"])
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -41,6 +44,7 @@ class PortForwardError(Exception):
 
 _port_forwards: dict[tuple[str, str, int, str | None, str | None], PortForward] = {}
 _PORT_RANGE = range(18000, 19000)
+_PORT_FORWARD_MAX_RESTARTS = 5
 _RESOURCE_NAME = re.compile(r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")
 
 
@@ -448,10 +452,81 @@ async def start_port_forward(
     }
 
 
+async def _drain_stderr(stream: asyncio.StreamReader) -> None:
+    """Consume a subprocess stderr stream so the pipe never fills and blocks it."""
+    try:
+        while await stream.readline():
+            pass
+    except (asyncio.CancelledError, ValueError):
+        pass
+
+
 async def _watch_port_forward(forward: PortForward) -> None:
-    await forward.process.communicate()
-    if _port_forwards.get(forward.key) is forward:
-        _port_forwards.pop(forward.key, None)
+    """Keep a ``kubectl port-forward`` alive, restarting it on the same local port.
+
+    ``kubectl port-forward`` occasionally drops its tunnel (for example with
+    "lost connection to pod"), which leaves in-flight simulation requests
+    failing with connection errors and every later request refused. This
+    watcher transparently relaunches the tunnel on the *same* local port so the
+    endpoint URL stays stable and subsequent requests recover automatically.
+    """
+    restarts = 0
+    while _port_forwards.get(forward.key) is forward:
+        process = forward.process
+        stderr_task = None
+        if process.stderr is not None:
+            stderr_task = asyncio.create_task(_drain_stderr(process.stderr))
+        await process.wait()
+        if stderr_task is not None:
+            stderr_task.cancel()
+            try:
+                await stderr_task
+            except asyncio.CancelledError:
+                pass
+        if _port_forwards.get(forward.key) is not forward:
+            return
+        if restarts >= _PORT_FORWARD_MAX_RESTARTS:
+            logger.warning(
+                "port-forward %s:%d dropped %d times; giving up",
+                forward.service,
+                forward.local_port,
+                restarts,
+            )
+            _port_forwards.pop(forward.key, None)
+            return
+        restarts += 1
+        delay = min(2.0**restarts, 30.0)
+        logger.warning(
+            "port-forward %s:%d exited (restart %d/%d); relaunching in %.1fs",
+            forward.service,
+            forward.local_port,
+            restarts,
+            _PORT_FORWARD_MAX_RESTARTS,
+            delay,
+        )
+        await asyncio.sleep(delay)
+        if _port_forwards.get(forward.key) is not forward:
+            return
+        try:
+            relaunched = await _launch_port_forward(
+                forward.namespace,
+                forward.service,
+                forward.local_port,
+                forward.remote_port,
+                address=forward.address,
+                env=kubeconfig_environment(forward.cluster_id),
+            )
+        except (FileNotFoundError, OSError):
+            _port_forwards.pop(forward.key, None)
+            return
+        ready, _stderr = await _wait_port_forward(relaunched)
+        if not ready:
+            logger.warning(
+                "port-forward %s:%d relaunch failed immediately",
+                forward.service,
+                forward.local_port,
+            )
+        forward.process = relaunched
 
 
 async def _watch_port_forward_session(forward: PortForward) -> None:

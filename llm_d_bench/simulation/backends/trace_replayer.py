@@ -13,6 +13,7 @@ import shutil
 import tempfile
 import uuid
 from contextlib import suppress
+from datetime import datetime
 from functools import singledispatchmethod
 from pathlib import Path
 from typing import ClassVar
@@ -58,6 +59,42 @@ _REQUEST_ERROR_PATTERN = re.compile(
     r"Request#(?P<request_id>\d+)::\((?P<input_tokens>\d+)\|(?P<output_tokens>\d+)\) "
     r"(?P<kind>stream )?error: (?P<error>.+)"
 )
+
+_LOG_TIMESTAMP_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)"
+)
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def _process_start_epoch(task: SimulationTask) -> float:
+    """Wall-clock epoch (seconds) of the client's request loop (its BASETIME).
+
+    ``requests.jsonl`` records ``s_time``/``e_time`` as milliseconds since a
+    process-relative ``Instant`` (see the Rust ``requester.rs`` BASETIME), not
+    Unix epoch. The first timestamped log line ("Warmup start...") is emitted
+    immediately before the request loop spawns and initializes that instant, so
+    adding it converts process-relative records into epoch seconds. Without it
+    the live flow-map window (anchored to wall-clock) slides past the frozen
+    process-relative timeline and every rate reads 0. Returns ``0.0`` when the
+    log is unavailable, which leaves records process-relative.
+    """
+    path = Path(task.task_dir) / "artifacts" / "trace-replayer" / "stdout.log"
+    try:
+        with path.open(encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                # tracing writes ANSI color codes around the timestamp; strip
+                # them so the leading ISO-8601 timestamp matches cleanly.
+                match = _LOG_TIMESTAMP_RE.match(_ANSI_ESCAPE_RE.sub("", line))
+                if match is None:
+                    continue
+                try:
+                    return datetime.fromisoformat(match.group(1).replace("Z", "+00:00")).timestamp()
+                except ValueError:
+                    return 0.0
+    except OSError:
+        pass
+    return 0.0
 
 
 def _trace_tpot(record: dict) -> float:
@@ -532,11 +569,12 @@ class TraceReplayerBackend(CommandBackend):
         tolerate_incomplete: bool = False,
     ) -> list[ArtifactRecord]:
         path = Path(task.task_dir) / "artifacts" / self.name / "requests.jsonl"
+        epoch = _process_start_epoch(task)
         records: list[ArtifactRecord] = []
 
         def visit(record: dict) -> None:
-            arrived = _number(record.get("s_time"), float("nan")) / 1000
-            completed = _number(record.get("e_time"), float("nan")) / 1000
+            arrived = _number(record.get("s_time"), float("nan")) / 1000 + epoch
+            completed = _number(record.get("e_time"), float("nan")) / 1000 + epoch
             status_code = _response_status_code(record)
             failed = bool(record.get("error") or record.get("timeout")) or not (
                 status_code is not None and 200 <= status_code < 300
@@ -582,6 +620,17 @@ class TraceReplayerBackend(CommandBackend):
         records.extend(_transport_error_records(path.parent / "stdout.log"))
         return records
 
+    def artifact_time_origin(self, records: list[ArtifactRecord]) -> float:
+        earliest = min(
+            (record.arrived for record in records if record.arrived is not None),
+            default=0.0,
+        )
+        # When ``_process_start_epoch`` anchored the records, ``arrived`` is an
+        # epoch timestamp (~1.7e9) and the origin is the client's first arrival.
+        # Otherwise records stay process-relative (seconds since BASETIME) and
+        # there is no epoch origin to subtract, so return 0 to signal that.
+        return earliest if earliest > 1_000_000_000 else 0.0
+
     async def parse(
         self,
         task: SimulationTask,
@@ -606,6 +655,8 @@ class TraceReplayerBackend(CommandBackend):
         completion_seconds: list[float] = []
         successful_completion_seconds: list[float] = []
         failed_completion_seconds: list[float] = []
+        client_timeout_completion_seconds: list[float] = []
+        backend_error_completion_seconds: list[float] = []
         latency_records: list[tuple[float, float]] = []
         ttft_records: list[tuple[float, float]] = []
         tpot_records: list[tuple[float, float]] = []
@@ -639,7 +690,14 @@ class TraceReplayerBackend(CommandBackend):
             if not failed:
                 successful_count += 1
             if math.isfinite(completed):
-                (failed_completion_seconds if failed else successful_completion_seconds).append(completed / 1000)
+                if failed:
+                    failed_completion_seconds.append(completed / 1000)
+                    if _response_status_code(record) is None:
+                        client_timeout_completion_seconds.append(completed / 1000)
+                    else:
+                        backend_error_completion_seconds.append(completed / 1000)
+                else:
+                    successful_completion_seconds.append(completed / 1000)
                 rate_records.append(
                     (
                         arrived / 1000,
@@ -723,6 +781,8 @@ class TraceReplayerBackend(CommandBackend):
                     arrival_seconds=self.arrival_schedule_seconds(task) or arrival_seconds,
                     successful_completion_seconds=successful_completion_seconds,
                     failed_completion_seconds=failed_completion_seconds,
+                    client_timeout_completion_seconds=client_timeout_completion_seconds,
+                    backend_error_completion_seconds=backend_error_completion_seconds,
                 ),
                 "latency_timeline": _latency_timeline(
                     latency_records,

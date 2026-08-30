@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Activity, AlertCircle, BarChart3, Boxes, Check, CheckCircle2, ChevronDown, Copy, Cpu, Gpu, Loader2, MemoryStick, MoreVertical, Pause, Play, Plus, RefreshCw, Rocket, Server, Trash2, Upload, Webcam } from 'lucide-react';
+import { Activity, AlertCircle, BarChart3, Boxes, Check, CheckCircle2, ChevronDown, Copy, Cpu, GitBranch, Gpu, Loader2, MemoryStick, MoreVertical, Pause, Play, Plus, RefreshCw, Rocket, Server, Trash2, Upload, Webcam } from 'lucide-react';
 import { Badge, Button, EmptyState, Input, Label, Modal, SectionLabel, Select, StatCard, StatusChip, Textarea, WellLitHeader } from './ui';
 import { getClusterDeploymentMonitoring, manageDeploymentMonitoring } from './OptimizationWorkspace/remoteDeployBackend';
 import { getClusterStackLinks } from './ClusterMonitoringStack/clusterMonitoringStackBackend';
@@ -691,6 +691,24 @@ export default function OptimizationClusterOverview({ onNavigate, onNavigateBack
                                                                                                         disabled={!!openingLink}
                                                                                                         icon={<Activity size={14} className="shrink-0 text-orange-300" />}
                                                                                                         label="Open Prometheus"
+                                                                                                    />
+                                                                                                    <div className="h-px bg-slate-700/70" />
+                                                                                                    <MonitoringMenuItem
+                                                                                                        onClick={() => {
+                                                                                                            setOpenMonitoringMenu(null);
+                                                                                                            onNavigate?.('cluster-monitoring-stack', {
+                                                                                                                clusterId: selectedId,
+                                                                                                                profileDeployment: {
+                                                                                                                    run_id: deployment.run_id,
+                                                                                                                    case_id: deployment.case_id,
+                                                                                                                    name: deployment.name || deployment.guide || '—',
+                                                                                                                    namespace: deployment.namespace,
+                                                                                                                },
+                                                                                                            });
+                                                                                                        }}
+                                                                                                        disabled={!!openingLink}
+                                                                                                        icon={<GitBranch size={14} className="shrink-0 text-violet-300" />}
+                                                                                                        label="Profiling"
                                                                                                     />
                                                                                                     <div className="h-px bg-slate-700/70" />
                                                                                                     <MonitoringMenuItem

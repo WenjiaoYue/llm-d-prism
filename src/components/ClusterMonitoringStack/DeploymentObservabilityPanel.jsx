@@ -8,7 +8,7 @@
 
 import React, { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Activity, AlertTriangle, BarChart3, Boxes, CheckCircle2, ChevronDown, Loader2, Pause, Play, RefreshCw, Rocket, Trash2 } from 'lucide-react';
+import { Activity, AlertTriangle, BarChart3, Boxes, CheckCircle2, ChevronDown, GitBranch, Loader2, Pause, Play, RefreshCw, Rocket, Trash2 } from 'lucide-react';
 import { Badge, Button, EmptyState, LoadingState, SectionLabel } from '../ui';
 import {
     getClusterDeployments,
@@ -66,7 +66,7 @@ const MONITORING_TONE_CLASSES = {
     neutral: 'border-slate-700 bg-slate-800 text-slate-400 hover:bg-slate-800/60',
 };
 
-export function DeploymentObservabilityPanel({ clusterId }) {
+export function DeploymentObservabilityPanel({ clusterId, onOpenProfiling }) {
     const [deployments, setDeployments] = useState([]);
     const [monitoring, setMonitoring] = useState({ items: [] });
     const [loading, setLoading] = useState(true);
@@ -306,6 +306,13 @@ export function DeploymentObservabilityPanel({ clusterId }) {
                                                                                 disabled={!!openingLink}
                                                                                 icon={<Activity size={14} className="shrink-0 text-orange-300" />}
                                                                                 label="Open Prometheus"
+                                                                            />
+                                                                            <div className="h-px bg-slate-700/70" />
+                                                                            <MonitoringMenuItem
+                                                                                onClick={() => { setOpenMenu(null); onOpenProfiling?.(deployment); }}
+                                                                                disabled={!!openingLink}
+                                                                                icon={<GitBranch size={14} className="shrink-0 text-violet-300" />}
+                                                                                label="Profiling"
                                                                             />
                                                                             <div className="h-px bg-slate-700/70" />
                                                                             <MonitoringMenuItem

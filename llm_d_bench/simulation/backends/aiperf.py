@@ -585,6 +585,8 @@ class AIPerfBackend(CommandBackend):
         completion_seconds: list[float] = []
         successful_completion_seconds: list[float] = []
         failed_completion_seconds: list[float] = []
+        client_timeout_completion_seconds: list[float] = []
+        backend_error_completion_seconds: list[float] = []
         request_start_seconds: list[float] = []
         latency_records: list[tuple[float, float]] = []
         ttft_records: list[tuple[float, float]] = []
@@ -629,6 +631,10 @@ class AIPerfBackend(CommandBackend):
                 timestamp = completed / 1_000_000_000 if math.isfinite(completed) else started / 1_000_000_000
                 if math.isfinite(timestamp):
                     failed_completion_seconds.append(timestamp)
+                    if _response_status_code(record) is None:
+                        client_timeout_completion_seconds.append(timestamp)
+                    else:
+                        backend_error_completion_seconds.append(timestamp)
                     rate_records.append((started / 1_000_000_000, timestamp, 0, True))
                 return
             successful += 1
@@ -741,6 +747,8 @@ class AIPerfBackend(CommandBackend):
                     ),
                     successful_completion_seconds=successful_completion_seconds,
                     failed_completion_seconds=failed_completion_seconds,
+                    client_timeout_completion_seconds=client_timeout_completion_seconds,
+                    backend_error_completion_seconds=backend_error_completion_seconds,
                     origin_seconds=origin_seconds,
                 ),
                 "latency_timeline": _latency_timeline(

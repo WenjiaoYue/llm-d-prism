@@ -28,6 +28,7 @@ import { Badge, Button, EmptyState, Input, Label, LoadingState, SectionLabel, Se
 import { cn } from '../../utils/cn';
 import { AcceleratorObservabilityPanel } from './AcceleratorObservabilityPanel';
 import { DeploymentObservabilityPanel } from './DeploymentObservabilityPanel';
+import { DeploymentProfilingPanel } from './DeploymentProfilingPanel';
 import { ClusterStackComponentTable } from './ClusterStackComponentTable';
 import { ClusterStackOperationProgress } from './ClusterStackOperationProgress';
 import { ClusterStackSummary } from './ClusterStackSummary';
@@ -44,7 +45,7 @@ const SERVICE_TABS = [
     { value: 'deployment', label: 'Deployments', icon: Rocket },
 ];
 
-export default function ClusterMonitoringStackDashboard({ onNavigateBack, onToggleMobileNav, initialClusterId }) {
+export default function ClusterMonitoringStackDashboard({ onNavigateBack, onToggleMobileNav, initialClusterId, initialProfileDeployment }) {
     const [namespaceInput, setNamespaceInput] = useState(DEFAULT_NAMESPACE);
     const [namespace, setNamespace] = useState(DEFAULT_NAMESPACE);
     const [clusters, setClusters] = useState([]);
@@ -53,6 +54,7 @@ export default function ClusterMonitoringStackDashboard({ onNavigateBack, onTogg
     const [installOpen, setInstallOpen] = useState(false);
     const [reinstallMode, setReinstallMode] = useState(false);
     const [activeServiceTab, setActiveServiceTab] = useState('cluster');
+    const [profilingDeployment, setProfilingDeployment] = useState(null);
     const [operation, setOperation] = useState(null);
     const [operationError, setOperationError] = useState(null);
     const [installSuccess, setInstallSuccess] = useState(null);
@@ -65,6 +67,13 @@ export default function ClusterMonitoringStackDashboard({ onNavigateBack, onTogg
     const snapshotOperationId = snapshot?.active_operation_id;
     const operationId = operation?.operation_id
         || (snapshotOperationId !== completedOperationId ? snapshotOperationId : null);
+
+    useEffect(() => {
+        if (initialProfileDeployment) {
+            setActiveServiceTab('deployment');
+            setProfilingDeployment(initialProfileDeployment);
+        }
+    }, [initialProfileDeployment]);
 
     useEffect(() => {
         if (!operationId || !ACTIVE_OPERATION_STATUSES.has(operation?.status || 'running')) return undefined;
@@ -586,7 +595,18 @@ export default function ClusterMonitoringStackDashboard({ onNavigateBack, onTogg
                 )}
 
                 {activeServiceTab === 'deployment' && (
-                    <DeploymentObservabilityPanel clusterId={clusterId} />
+                    profilingDeployment ? (
+                        <DeploymentProfilingPanel
+                            clusterId={clusterId}
+                            deployment={profilingDeployment}
+                            onBack={() => setProfilingDeployment(null)}
+                        />
+                    ) : (
+                        <DeploymentObservabilityPanel
+                            clusterId={clusterId}
+                            onOpenProfiling={setProfilingDeployment}
+                        />
+                    )
                 )}
             </main>
 
