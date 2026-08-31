@@ -466,14 +466,12 @@ async def _role_queries(
     namespace: str,
     role: str,
     instance_names: list[str],
-    decode_pods: list[str] | None = None,
 ) -> dict[str, dict[str, float | None]]:
     """Run a role's PromQL queries concurrently; return per-instance metrics.
 
     Keys are pod names (for prefill/decode) or the single EPP service name.
-    ``decode_pods`` lets the prefill role source its request/token activity
-    from the decode instances, whose counters observe prefill events (vLLM's
-    prefill/decode disaggregation keeps the prefill pod's own counters at 0).
+    Each role is queried against its own pods only, so a node's metrics always
+    reflect that pod's own observed activity.
     """
     if role == "epp":
         matcher = f'{{namespace="{namespace}"}}'
@@ -497,77 +495,41 @@ async def _role_queries(
 
     pod_re = "|".join(instance_names)
     matcher = f'{{namespace="{namespace}", pod=~"{pod_re}"}}'
-    if role == "prefill":
-        # A prefill instance never "completes" a request in vLLM's prefill/decode
-        # disaggregation, so its own request/token counters are all 0. The decode
-        # instances observe prefill events (request_prefill_time_seconds_count and
-        # prompt_tokens_total), so source the prefill stage's throughput from them.
-        proxy_pods = decode_pods or instance_names
-        proxy_re = "|".join(proxy_pods)
-        proxy_matcher = f'{{namespace="{namespace}", pod=~"{proxy_re}"}}'
-        request_promql = (
-            f'sum(irate(vllm:request_prefill_time_seconds_count'
-            f'{proxy_matcher}[{RATE_WINDOW}]))'
-        )
-        promqls = {
-            "request_rate": request_promql,
-            "success_request_rate": request_promql,
-            "failed_request_rate": (
-                f'sum(rate(vllm:request_success_total{{namespace="{namespace}", '
-                f'pod=~"{pod_re}", finished_reason=~"{FAIL_REASONS}"}}[{FAIL_RATE_WINDOW}])) by (pod)'
-            ),
-            "queue_length": f'sum(vllm:num_requests_waiting{matcher}) by (pod)',
-            "input_token_rate": (
-                f'sum(irate(vllm:prompt_tokens_total{proxy_matcher}[{RATE_WINDOW}]))'
-            ),
-            "output_token_rate": (
-                f'sum(irate(vllm:generation_tokens_total{matcher}[{RATE_WINDOW}])) by (pod)'
-            ),
-        }
-        promqls.update(_cache_queries(matcher))
-    else:
-        promqls = {
-            "request_rate": (
-                f'sum(irate(vllm:request_success_total{matcher}[{RATE_WINDOW}])) by (pod)'
-            ),
-            "success_request_rate": (
-                f'sum(irate(vllm:request_success_total{{namespace="{namespace}", '
-                f'pod=~"{pod_re}", finished_reason=~"{SUCCESS_REASONS}"}}[{RATE_WINDOW}])) by (pod)'
-            ),
-            "failed_request_rate": (
-                f'sum(rate(vllm:request_success_total{{namespace="{namespace}", '
-                f'pod=~"{pod_re}", finished_reason=~"{FAIL_REASONS}"}}[{FAIL_RATE_WINDOW}])) by (pod)'
-            ),
-            "queue_length": f'sum(vllm:num_requests_waiting{matcher}) by (pod)',
-            "input_token_rate": (
-                f'sum(irate(vllm:prompt_tokens_total{matcher}[{RATE_WINDOW}])) by (pod)'
-            ),
-            "output_token_rate": (
-                f'sum(irate(vllm:generation_tokens_total{matcher}[{RATE_WINDOW}])) by (pod)'
-            ),
-        }
-        promqls.update(_cache_queries(matcher))
+    promqls = {
+        "request_rate": (
+            f'sum(irate(vllm:request_success_total{matcher}[{RATE_WINDOW}])) by (pod)'
+        ),
+        "success_request_rate": (
+            f'sum(irate(vllm:request_success_total{{namespace="{namespace}", '
+            f'pod=~"{pod_re}", finished_reason=~"{SUCCESS_REASONS}"}}[{RATE_WINDOW}])) by (pod)'
+        ),
+        "failed_request_rate": (
+            f'sum(rate(vllm:request_success_total{{namespace="{namespace}", '
+            f'pod=~"{pod_re}", finished_reason=~"{FAIL_REASONS}"}}[{FAIL_RATE_WINDOW}])) by (pod)'
+        ),
+        "queue_length": f'sum(vllm:num_requests_waiting{matcher}) by (pod)',
+        "input_token_rate": (
+            f'sum(irate(vllm:prompt_tokens_total{matcher}[{RATE_WINDOW}])) by (pod)'
+        ),
+        "output_token_rate": (
+            f'sum(irate(vllm:generation_tokens_total{matcher}[{RATE_WINDOW}])) by (pod)'
+        ),
+    }
+    promqls.update(_cache_queries(matcher))
     keys = list(promqls)
     results = await asyncio.gather(*(_query(client, promqls[key]) for key in keys))
     by_pod: dict[str, dict[str, float | None]] = {}
     for key, result in zip(keys, results):
         for pod, value in _scalar_map(result, "pod").items():
             by_pod.setdefault(pod, {})[key] = value
-    if role == "prefill":
-        # request_rate / success_request_rate / input_token_rate are stage-level
-        # scalars (observed via the decode pods), so attribute them to each
-        # prefill instance rather than a decode pod name.
-        for key in ("request_rate", "success_request_rate", "input_token_rate"):
-            value = _scalar(results[keys.index(key)])
-            for name in instance_names:
-                by_pod.setdefault(name, {})[key] = value
     # Cache hit rates are counter ratios; when a pod has no prefix-cache
     # queries in the window the ratio is 0/0 (NaN -> no sample). Surface 0 so
     # the node still shows the metric instead of silently dropping it — a pod
     # with zero queries genuinely has zero hits.
     for metrics in by_pod.values():
         for field in ("prefix_cache_hit_rate", "external_prefix_cache_hit_rate"):
-            metrics.setdefault(field, 0.0)
+            if metrics.get(field) is None:
+                metrics[field] = 0.0
     return by_pod
 
 
@@ -620,7 +582,6 @@ async def build_flow_map(cluster_id: str | None, run_id: str, case_id: str) -> F
                         namespace,
                         role,
                         instances[role],
-                        decode_pods=instances.get("decode") if role == "prefill" else None,
                     )
                     for role in present_roles
                 )
