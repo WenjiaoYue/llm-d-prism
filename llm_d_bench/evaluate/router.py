@@ -55,6 +55,11 @@ _BENCHMARK_REVISION = os.environ.get(
     "LLM_D_BENCHMARK_REVISION", "87d03da11e057e7eb5acf97f2cc01d79a35c7858"
 )
 _BENCHMARK_PLANNER = "git+https://github.com/llm-d-incubation/llm-d-planner.git@v0.1.0"
+_BENCHMARK_VERSION_OVERRIDES = (
+    "chartVersions.llmDInfra=v1.4.0",
+    "chartVersions.llmDModelservice=v0.4.9",
+    "wva.image.tag=0.5.1",
+)
 
 
 @router.get("/benchmark-defaults")
@@ -1031,6 +1036,40 @@ def _harness_proxy_environment(run: dict) -> dict[str, str]:
     return environment
 
 
+def _install_helm_proxy_wrapper(
+    output: Path, environment: dict[str, str], proxy_environment: dict[str, str]
+) -> None:
+    """Give Helm external-network proxy settings without proxying Kubernetes clients."""
+    helm = shutil.which("helm", path=environment.get("PATH"))
+    proxies = {
+        name: value for name, value in proxy_environment.items()
+        if name in {"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "NO_PROXY", "no_proxy"}
+    }
+    if not helm or not any(name.lower() in {"http_proxy", "https_proxy"} for name in proxies):
+        return
+    wrapper_directory = output / ".bin"
+    wrapper_directory.mkdir(parents=True, exist_ok=True)
+    wrapper = wrapper_directory / "helm"
+    wrapper.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        f"os.environ.update(json.loads({json.dumps(proxies)!r}))\n"
+        f"os.execv({helm!r}, [{helm!r}, *sys.argv[1:]])\n",
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o700)
+    environment["PATH"] = f"{wrapper_directory}{os.pathsep}{environment.get('PATH', '')}"
+
+
+def _harness_proxy_override(proxy_environment: dict[str, str]) -> str | None:
+    items = [
+        {"name": name, "value": proxy_environment[name]}
+        for name in ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY")
+        if name in proxy_environment
+    ]
+    return f"harness.extraEnvVars={json.dumps(items, separators=(',', ':'))}" if items else None
+
+
 def _execution_model(execution) -> str:
     if execution.endpoint and execution.endpoint.model_ref:
         return execution.endpoint.model_ref
@@ -1134,7 +1173,7 @@ async def _prepare_benchmark_storage(
                 "metadata": {"name": volume_name},
                 "spec": {
                     "capacity": {"storage": "20Gi"},
-                    "accessModes": ["ReadWriteMany"],
+                    "accessModes": ["ReadWriteOnce"],
                     "persistentVolumeReclaimPolicy": "Delete",
                     "storageClassName": storage_class,
                     "claimRef": {"namespace": namespace, "name": "workload-pvc"},
@@ -1184,6 +1223,9 @@ async def _cleanup_benchmark_storage(
             "--wait=false",
             "--output=json",
         )
+    except (json.JSONDecodeError, RuntimeError):
+        pass
+    try:
         await _benchmark_kubectl_json(
             environment,
             "delete",
@@ -1214,19 +1256,16 @@ async def _execute(run_id: str) -> None:
         session_id = execution.provenance.get("cluster_session_id")
         environment = {**os.environ, **deployment_runtime_overrides(session_id)} if session_id else dict(os.environ)
         harness_environment = _harness_proxy_environment(run)
-        environment.update(harness_environment)
         # The benchmark CLI only ever reaches loopback endpoints: the Kubernetes
         # API is accessed through an SSH/port-forward tunnel and the model
-        # service through a kubectl port-forward. The kubernetes Python client
-        # resets Configuration.no_proxy to None, so NO_PROXY is ignored and
-        # loopback traffic gets tunnelled through the corporate proxy (403).
-        # Strip proxy variables from the local process; harness pods still
-        # receive proxy settings via --envvarspod below.
+        # service through a kubectl port-forward. Strip proxy variables from the
+        # local process; the Harness Pod receives explicit scenario values below.
         for proxy_var in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy"):
             environment.pop(proxy_var, None)
         cli, benchmark_root = await _prepare_benchmark_runtime(run.get("benchmark_source"))
         output = _results_root / run_id
         output.mkdir(parents=True, exist_ok=True)
+        _install_helm_proxy_wrapper(output, environment, harness_environment)
         benchmark_namespace = execution.namespace or "default"
         storage_class, benchmark_volume = await _prepare_benchmark_storage(
             run_id,
@@ -1245,8 +1284,11 @@ async def _execute(run_id: str) -> None:
         if accelerator_profile:
             command.extend(["--set", f"accelerator.profile={accelerator_profile}"])
         command.extend(["--set", f"storage.workloadPvc.storageClassName={storage_class}"])
-        if harness_environment:
-            command.extend(["--envvarspod", ",".join(harness_environment)])
+        for version_override in _BENCHMARK_VERSION_OVERRIDES:
+            command.extend(["--set", version_override])
+        pod_proxy_override = _harness_proxy_override(harness_environment)
+        if pod_proxy_override:
+            command.extend(["--set", pod_proxy_override])
         if not environment.get("KUBECONFIG"):
             command = [item for item in command if item != "--kubeconfig" and item != ""]
         process = await asyncio.create_subprocess_exec(
