@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +14,7 @@ from llm_d_bench.deploy.providers.guide_adapter import (
     GuideDeploymentArtifact,
     ValidationResult,
 )
+from llm_d_bench.deploy.providers.target_node import configured_target_node, write_pinned_manifest
 from llm_d_bench.utils.artifacts import DEPLOYMENT_MANIFEST_DIR, text_checksum, validate_configuration_manifest_content
 
 
@@ -50,31 +52,52 @@ class ConfigurationManifestAdapter:
 
     async def render(self, definition: GuideDefinition, overrides: dict[str, Any]) -> GuideDeploymentArtifact:
         if not self._is_exact(overrides):
-            return await self._delegate.render(definition, overrides)
-        manifest, source_checksum, deployment, source = validate_configuration_manifest_content(
-            overrides, definition.guide_id
+            artifact = await self._delegate.render(definition, overrides)
+        else:
+            manifest, source_checksum, deployment, source = validate_configuration_manifest_content(
+                overrides, definition.guide_id
+            )
+            namespace = str(overrides.get("_deployment_namespace") or "")
+            self._validate_namespace(namespace)
+            rendered = manifest.replace("__PRISM_NAMESPACE__", namespace)
+            if "__PRISM_NAMESPACE__" in rendered:
+                raise ValueError("deployment manifest contains an unresolved namespace binding")
+            manifest_checksum = text_checksum(rendered)
+            directory = self._output_root / manifest_checksum.removeprefix("sha256:")
+            directory.mkdir(parents=True, exist_ok=True)
+            path = directory / "manifest.yaml"
+            if path.is_file() and path.read_text(encoding="utf-8") != rendered:
+                raise ValueError("checksum-addressed deployment manifest drift detected")
+            if not path.is_file():
+                path.write_text(rendered, encoding="utf-8")
+            artifact = GuideDeploymentArtifact(
+                guide_id=definition.guide_id,
+                artifact_hash=stable_hash({"source": source_checksum, "manifest": manifest_checksum, "namespace": namespace}),
+                manifest_ref=str(path),
+                source_ref=str(source.get("commit")),
+                guide_content_hash=source_checksum,
+                manifest_checksum=manifest_checksum,
+                deployment_contract=deployment,
+            )
+
+        target_node = configured_target_node()
+        if not target_node:
+            return artifact
+        if not artifact.manifest_ref:
+            raise ValueError("target-node enforcement requires a rendered Kubernetes manifest")
+        manifest_ref, manifest_checksum, pinned_workloads = write_pinned_manifest(
+            artifact.manifest_ref, self._output_root, target_node
         )
-        namespace = str(overrides.get("_deployment_namespace") or "")
-        self._validate_namespace(namespace)
-        rendered = manifest.replace("__PRISM_NAMESPACE__", namespace)
-        if "__PRISM_NAMESPACE__" in rendered:
-            raise ValueError("deployment manifest contains an unresolved namespace binding")
-        manifest_checksum = text_checksum(rendered)
-        directory = self._output_root / manifest_checksum.removeprefix("sha256:")
-        directory.mkdir(parents=True, exist_ok=True)
-        path = directory / "manifest.yaml"
-        if path.is_file() and path.read_text(encoding="utf-8") != rendered:
-            raise ValueError("checksum-addressed deployment manifest drift detected")
-        if not path.is_file():
-            path.write_text(rendered, encoding="utf-8")
-        return GuideDeploymentArtifact(
-            guide_id=definition.guide_id,
-            artifact_hash=stable_hash({"source": source_checksum, "manifest": manifest_checksum, "namespace": namespace}),
-            manifest_ref=str(path),
-            source_ref=str(source.get("commit")),
-            guide_content_hash=source_checksum,
+        return replace(
+            artifact,
+            artifact_hash=stable_hash({
+                "provider_artifact": artifact.artifact_hash,
+                "manifest": manifest_checksum,
+                "target_node": target_node,
+                "pinned_workloads": pinned_workloads,
+            }),
+            manifest_ref=manifest_ref,
             manifest_checksum=manifest_checksum,
-            deployment_contract=deployment,
         )
 
     async def deploy(self, artifact: GuideDeploymentArtifact, execution_context: dict[str, Any]) -> dict[str, Any]:

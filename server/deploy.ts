@@ -62,6 +62,7 @@ const SMOKE = {
     defaultNamespace: 'prism-smoke-test',
 };
 const KUBECTL = process.env.KUBECTL_BIN || 'kubectl';
+const TARGET_NODE = String(process.env.PRISM_K8S_TARGET_NODE || '').trim();
 
 function smokeManifest(namespace: string): string {
     // A bare Pod (no controller): if the node evicts it under disk-pressure it is
@@ -80,7 +81,9 @@ metadata:
   labels: { app: llm-d-smoke, llm-d.ai/role: smoke }
 spec:
   restartPolicy: Never
-  priorityClassName: system-node-critical
+${TARGET_NODE ? `  nodeSelector:
+        kubernetes.io/hostname: ${TARGET_NODE}
+` : ''}  priorityClassName: system-node-critical
   tolerations:
     - key: node.kubernetes.io/disk-pressure
       operator: Exists
@@ -179,6 +182,12 @@ deployRouter.post('/api/deploy-poc/start', (req, res) => {
     if (isSmoke) {
         runProc(namespace, 'deploy', KUBECTL, ['apply', '-f', '-'], smokeManifest(namespace), sessionId);
         return res.json({ namespace, config: SMOKE.id, phase: 'deploying' });
+    }
+    if (TARGET_NODE) {
+        return res.status(409).json({
+            error: 'legacy PoC deployment cannot enforce PRISM_K8S_TARGET_NODE; use the Deploy runtime',
+            targetNode: TARGET_NODE,
+        });
     }
     // Pre-create the namespace so the CLI's HF-secret step doesn't warn about a
     // missing namespace (the guide would create it later anyway). Qwen3-0.6B is
