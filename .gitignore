@@ -43,6 +43,7 @@ Thumbs.db
 .venv/
 .secrets.env
 .deploy_config
+.dev-target-node.env
 vendor/
 node_modules
 .venv/
@@ -57,10 +58,16 @@ docs/
 tests/fixtures/
 scripts/*
 !scripts/dev.sh
+!scripts/dev-target-node.sh
 .dev-pids/
 .dev-logs/
 .kube/cache/
 tests/
+!tests/
+tests/*
+!tests/python/
+tests/python/*
+!tests/python/test_target_node.py
 
 # Python
 __pycache__

@@ -48,6 +48,23 @@ async def cluster_is_ready(cluster: registry.Cluster) -> bool:
     return result.returncode == 0 and "ok" in (result.stdout or "").lower()
 
 
+async def list_model_secrets(cluster: registry.Cluster) -> list[dict[str, str]]:
+    """List Secret coordinates containing HF_TOKEN without exposing values."""
+    result = await run_kubectl(["get", "secrets", "-A", "-o", "json"], cluster_id=cluster.id, timeout=30)
+    payload = json_output(result, "model credential discovery")
+    secrets = []
+    for item in payload.get("items", []):
+        metadata = item.get("metadata") or {}
+        if "HF_TOKEN" not in (item.get("data") or {}):
+            continue
+        secrets.append({
+            "namespace": str(metadata.get("namespace") or "default"),
+            "name": str(metadata.get("name") or ""),
+            "createdAt": str(metadata.get("creationTimestamp") or ""),
+        })
+    return sorted((item for item in secrets if item["name"]), key=lambda item: (item["namespace"], item["name"]))
+
+
 def json_output(result: CommandResult, label: str) -> Any:
     if result.returncode != 0:
         raise ClusterOverviewError(f"{label}: {result.stderr or result.stdout or 'command failed'}")
@@ -370,7 +387,7 @@ def _node_summary(node: dict[str, Any], resource_slice_counts: dict[str, int] | 
 
 
 def _active_gpu_allocations(pods: list[dict[str, Any]], resource_claims: list[dict[str, Any]]) -> int:
-    """Count Intel GPUs reserved by active pods and allocated DRA claims."""
+    """Count Intel GPUs reserved by active pods and exclusive DRA claims."""
     pod_allocations = 0
     for pod in pods:
         if str((pod.get("status") or {}).get("phase") or "") in {"Succeeded", "Failed"}:
@@ -388,6 +405,7 @@ def _active_gpu_allocations(pods: list[dict[str, Any]], resource_claims: list[di
             1
             for result in results
             if "gpu.intel.com" in str(result.get("driver") or "").lower()
+            and not result.get("adminAccess", False)
         )
     return pod_allocations + dra_allocations
 

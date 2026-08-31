@@ -29,7 +29,7 @@ const BRANCH_RE = /^[A-Za-z0-9._/-]{1,128}$/;
 const TERMINAL_REASONS = new Set(['CrashLoopBackOff', 'ImagePullBackOff', 'ErrImagePull', 'CreateContainerConfigError', 'RunContainerError']);
 
 const remoteTargetDefaults = () => ({
-    repository: process.env.LLM_D_ROOT || process.env.LLM_D_REPOSITORY || '/root/wenxin/llm-d',
+    repository: process.env.LLM_D_ROOT || process.env.LLM_D_REPOSITORY || '',
     branch: process.env.LLM_D_BRANCH || '',
     httpProxy: process.env.HTTP_PROXY || process.env.LLM_D_HTTP_PROXY || '',
     httpsProxy: process.env.HTTPS_PROXY || process.env.LLM_D_HTTPS_PROXY || '',

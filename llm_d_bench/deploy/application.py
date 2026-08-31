@@ -26,6 +26,19 @@ class DeploymentRunManager:
         self.store = store or JsonDeploymentRunStore()
         self._default_worker: DeploymentRunWorker | None = None
         self._run_workers: dict[str, DeploymentRunWorker] = {}
+        self._run_tasks: dict[str, asyncio.Task[None]] = {}
+
+    def _schedule_run(self, run_id: str, worker: DeploymentRunWorker) -> None:
+        existing = self._run_tasks.get(run_id)
+        if existing is not None and not existing.done():
+            return
+        task = asyncio.create_task(worker.execute_run(run_id))
+        self._run_tasks[run_id] = task
+        task.add_done_callback(
+            lambda completed, scheduled_run_id=run_id: self._run_tasks.pop(scheduled_run_id, None)
+            if self._run_tasks.get(scheduled_run_id) is completed
+            else None
+        )
 
     def worker_for_run(self, run_id: str) -> DeploymentRunWorker:
         cached = self._run_workers.get(run_id)
@@ -65,7 +78,7 @@ class DeploymentRunManager:
         run = DeploymentPlanService(self.store).create_run(request)
         worker = self._worker(run)
         self._run_workers[run.id] = worker
-        asyncio.create_task(worker.execute_run(run.id))
+        self._schedule_run(run.id, worker)
         return run
 
     def rebind_cluster_session(self, run_id: str, session_id: str) -> None:
@@ -98,7 +111,7 @@ class DeploymentRunManager:
         if run.status != DeploymentRunStatus.QUEUED:
             return
         worker = self.worker_for_run(run_id)
-        asyncio.create_task(worker.execute_run(run_id))
+        self._schedule_run(run_id, worker)
 
     def reconcile_interrupted_cancellation(self, run_id: str) -> None:
         """Finish cancellation work that was interrupted before an execution existed."""

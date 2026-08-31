@@ -1,0 +1,87 @@
+"""Tests for deploying published configuration manifests."""
+
+from pathlib import Path
+from unittest.mock import AsyncMock
+
+import pytest
+
+from llm_d_bench.deploy.providers.configuration_manifest import ConfigurationManifestAdapter
+from llm_d_bench.deploy.providers.guide_adapter import GuideDeploymentArtifact
+
+
+class _Runner:
+    def __init__(self) -> None:
+        self.copy_model_secret = AsyncMock()
+        self.commands: list[list[str]] = []
+
+    async def __call__(self, command: list[str]) -> tuple[int, str, str]:
+        self.commands.append(command)
+        return 0, "ok", ""
+
+
+@pytest.mark.asyncio
+async def test_deploy_copies_frontend_selected_existing_secret(tmp_path: Path):
+    manifest = tmp_path / "manifest.yaml"
+    manifest.write_text("env:\n  - secretKeyRef:\n      name: llm-d-hf-token\n", encoding="utf-8")
+    artifact = GuideDeploymentArtifact(
+        guide_id="optimized-baseline",
+        artifact_hash="hash",
+        manifest_ref=str(manifest),
+        deployment_contract={
+            "readinessDeployments": ["decode"],
+            "endpoint": {"protocol": "http", "serviceName": "model", "port": 8000},
+        },
+    )
+    runner = _Runner()
+    adapter = ConfigurationManifestAdapter(AsyncMock(), runner, "llm-d-bench-", 30, tmp_path)
+
+    await adapter.deploy(artifact, {
+        "namespace": "llm-d-bench-run",
+        "deployment_policy": {
+            "model_secret": {
+                "mode": "existing-secret",
+                "sourceNamespace": "model-secrets",
+                "sourceName": "huggingface",
+            }
+        },
+    })
+
+    runner.copy_model_secret.assert_awaited_once_with("llm-d-bench-run", "model-secrets", "huggingface")
+    assert runner.commands[-1][:3] == ["kubectl", "apply", "--namespace"]
+
+
+@pytest.mark.asyncio
+async def test_pd_manifest_uses_delegate_for_router_lifecycle(tmp_path: Path):
+    manifest = tmp_path / "manifest.yaml"
+    manifest.write_text("kind: Deployment\n", encoding="utf-8")
+    artifact = GuideDeploymentArtifact(
+        guide_id="pd-disaggregation",
+        artifact_hash="hash",
+        manifest_ref=str(manifest),
+        deployment_contract={
+            "readinessDeployments": ["decode", "prefill"],
+            "endpoint": {"protocol": "http", "serviceName": "model", "port": 8200},
+        },
+    )
+    runner = _Runner()
+    delegate = AsyncMock()
+    delegate.deploy.return_value = {"namespace": "llm-d-bench-run"}
+    delegate.readiness.return_value = object()
+    delegate.diagnostics.return_value = {"router": "ready"}
+    delegate.stop.return_value = {"stopped": True}
+    delegate.cleanup.return_value = {"cleaned_up": True}
+    adapter = ConfigurationManifestAdapter(delegate, runner, "llm-d-bench-", 30, tmp_path)
+    context = {"namespace": "llm-d-bench-run", "_artifact": artifact}
+
+    assert await adapter.deploy(artifact, context) == {"namespace": "llm-d-bench-run"}
+    await adapter.readiness(context)
+    await adapter.diagnostics(context)
+    await adapter.stop(context, artifact)
+    await adapter.cleanup(context, artifact, force=True)
+
+    delegate.deploy.assert_awaited_once_with(artifact, context)
+    delegate.readiness.assert_awaited_once_with(context)
+    delegate.diagnostics.assert_awaited_once_with(context)
+    delegate.stop.assert_awaited_once_with(context, artifact)
+    delegate.cleanup.assert_awaited_once_with(context, artifact, force=True)
+    assert all(command[:2] != ["kubectl", "apply"] for command in runner.commands)

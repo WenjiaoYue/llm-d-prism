@@ -62,6 +62,22 @@ use when no explicit store path is supplied.
 All requests and responses use JSON. Send `Content-Type: application/json` for
 requests with a body.
 
+### List Deployment Executions
+
+`GET /api/v1/deployments/executions`
+
+This is the shared, side-effect-free discovery API for Evaluate, Simulation,
+and Observability consumers. Optional `status` and `cluster_id` query
+parameters filter the flattened execution list. For example:
+
+`GET /api/v1/deployments/executions?status=ready&cluster_id=cluster-1`
+
+The response is `{ "items": [...] }`. Each item contains the execution, run,
+and case IDs; lifecycle status; model; namespace; internal endpoint; any
+already-persisted forwarded endpoint; cluster identity; guide; and creation
+time. Listing executions never creates a port-forward. Call the case endpoint
+action below when a locally reachable endpoint is required.
+
 ### Create a Run
 
 `POST /api/v1/deployments/runs`

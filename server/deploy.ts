@@ -31,16 +31,14 @@ import { clusterSessionKubeconfig } from './clusterSession.ts';
 
 export const deployRouter = express.Router();
 
-const HOME = process.env.HOME || '/home/sdp';
+const HOME = process.env.HOME || '';
 
 // Adapter configuration (overridable via env).
-const OB_BIN =
-    process.env.OPTIMALBENCH_BIN ||
-    '/home/sdp/wenjiao/8_5/OptimalBench/.venv/bin/llm-d-bench';
+const OB_BIN = process.env.OPTIMALBENCH_BIN || 'llm-d-bench';
 const OB_API = (process.env.OPTIMALBENCH_API || 'http://127.0.0.1:8080').replace(/\/$/, '');
 const KUBECONFIG = process.env.OPTIMALBENCH_KUBECONFIG || `${HOME}/.kube/config`;
-const LLM_D_ROOT = process.env.LLM_D_ROOT || '/root/wenxin/llm-d';
-const CLUSTER_NO_PROXY = '10.165.115.123,localhost,127.0.0.1,.svc,10.0.0.0/8';
+const LLM_D_ROOT = process.env.LLM_D_ROOT || '';
+const CLUSTER_NO_PROXY = process.env.PRISM_CLUSTER_NO_PROXY || 'localhost,127.0.0.1,.svc,.cluster.local';
 
 // The single known-good config this PoC deploys.
 const KNOWN_GOOD = {
@@ -62,6 +60,7 @@ const SMOKE = {
     defaultNamespace: 'prism-smoke-test',
 };
 const KUBECTL = process.env.KUBECTL_BIN || 'kubectl';
+const TARGET_NODE = String(process.env.PRISM_K8S_TARGET_NODE || '').trim();
 
 function smokeManifest(namespace: string): string {
     // A bare Pod (no controller): if the node evicts it under disk-pressure it is
@@ -80,7 +79,9 @@ metadata:
   labels: { app: llm-d-smoke, llm-d.ai/role: smoke }
 spec:
   restartPolicy: Never
-  priorityClassName: system-node-critical
+${TARGET_NODE ? `  nodeSelector:
+        kubernetes.io/hostname: ${TARGET_NODE}
+` : ''}  priorityClassName: system-node-critical
   tolerations:
     - key: node.kubernetes.io/disk-pressure
       operator: Exists
@@ -179,6 +180,12 @@ deployRouter.post('/api/deploy-poc/start', (req, res) => {
     if (isSmoke) {
         runProc(namespace, 'deploy', KUBECTL, ['apply', '-f', '-'], smokeManifest(namespace), sessionId);
         return res.json({ namespace, config: SMOKE.id, phase: 'deploying' });
+    }
+    if (TARGET_NODE) {
+        return res.status(409).json({
+            error: 'legacy PoC deployment cannot enforce PRISM_K8S_TARGET_NODE; use the Deploy runtime',
+            targetNode: TARGET_NODE,
+        });
     }
     // Pre-create the namespace so the CLI's HF-secret step doesn't warn about a
     // missing namespace (the guide would create it later anyway). Qwen3-0.6B is

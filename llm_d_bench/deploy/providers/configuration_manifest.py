@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +14,7 @@ from llm_d_bench.deploy.providers.guide_adapter import (
     GuideDeploymentArtifact,
     ValidationResult,
 )
+from llm_d_bench.deploy.providers.target_node import configured_target_node, write_pinned_manifest
 from llm_d_bench.utils.artifacts import DEPLOYMENT_MANIFEST_DIR, text_checksum, validate_configuration_manifest_content
 
 
@@ -50,31 +52,52 @@ class ConfigurationManifestAdapter:
 
     async def render(self, definition: GuideDefinition, overrides: dict[str, Any]) -> GuideDeploymentArtifact:
         if not self._is_exact(overrides):
-            return await self._delegate.render(definition, overrides)
-        manifest, source_checksum, deployment, source = validate_configuration_manifest_content(
-            overrides, definition.guide_id
+            artifact = await self._delegate.render(definition, overrides)
+        else:
+            manifest, source_checksum, deployment, source = validate_configuration_manifest_content(
+                overrides, definition.guide_id
+            )
+            namespace = str(overrides.get("_deployment_namespace") or "")
+            self._validate_namespace(namespace)
+            rendered = manifest.replace("__PRISM_NAMESPACE__", namespace)
+            if "__PRISM_NAMESPACE__" in rendered:
+                raise ValueError("deployment manifest contains an unresolved namespace binding")
+            manifest_checksum = text_checksum(rendered)
+            directory = self._output_root / manifest_checksum.removeprefix("sha256:")
+            directory.mkdir(parents=True, exist_ok=True)
+            path = directory / "manifest.yaml"
+            if path.is_file() and path.read_text(encoding="utf-8") != rendered:
+                raise ValueError("checksum-addressed deployment manifest drift detected")
+            if not path.is_file():
+                path.write_text(rendered, encoding="utf-8")
+            artifact = GuideDeploymentArtifact(
+                guide_id=definition.guide_id,
+                artifact_hash=stable_hash({"source": source_checksum, "manifest": manifest_checksum, "namespace": namespace}),
+                manifest_ref=str(path),
+                source_ref=str(source.get("commit")),
+                guide_content_hash=source_checksum,
+                manifest_checksum=manifest_checksum,
+                deployment_contract=deployment,
+            )
+
+        target_node = configured_target_node()
+        if not target_node:
+            return artifact
+        if not artifact.manifest_ref:
+            raise ValueError("target-node enforcement requires a rendered Kubernetes manifest")
+        manifest_ref, manifest_checksum, pinned_workloads = write_pinned_manifest(
+            artifact.manifest_ref, self._output_root, target_node
         )
-        namespace = str(overrides.get("_deployment_namespace") or "")
-        self._validate_namespace(namespace)
-        rendered = manifest.replace("__PRISM_NAMESPACE__", namespace)
-        if "__PRISM_NAMESPACE__" in rendered:
-            raise ValueError("deployment manifest contains an unresolved namespace binding")
-        manifest_checksum = text_checksum(rendered)
-        directory = self._output_root / manifest_checksum.removeprefix("sha256:")
-        directory.mkdir(parents=True, exist_ok=True)
-        path = directory / "manifest.yaml"
-        if path.is_file() and path.read_text(encoding="utf-8") != rendered:
-            raise ValueError("checksum-addressed deployment manifest drift detected")
-        if not path.is_file():
-            path.write_text(rendered, encoding="utf-8")
-        return GuideDeploymentArtifact(
-            guide_id=definition.guide_id,
-            artifact_hash=stable_hash({"source": source_checksum, "manifest": manifest_checksum, "namespace": namespace}),
-            manifest_ref=str(path),
-            source_ref=str(source.get("commit")),
-            guide_content_hash=source_checksum,
+        return replace(
+            artifact,
+            artifact_hash=stable_hash({
+                "provider_artifact": artifact.artifact_hash,
+                "manifest": manifest_checksum,
+                "target_node": target_node,
+                "pinned_workloads": pinned_workloads,
+            }),
+            manifest_ref=manifest_ref,
             manifest_checksum=manifest_checksum,
-            deployment_contract=deployment,
         )
 
     async def deploy(self, artifact: GuideDeploymentArtifact, execution_context: dict[str, Any]) -> dict[str, Any]:
@@ -86,11 +109,29 @@ class ConfigurationManifestAdapter:
             raise RuntimeError((stderr or stdout or "namespace creation failed").strip())
         manifest = Path(artifact.manifest_ref or "").read_text(encoding="utf-8")
         if "name: llm-d-hf-token" in manifest:
-            create_secret = getattr(self._runner, "create_model_secret", None)
-            token_file = Path.home() / ".cache" / "huggingface" / "token"
-            if not callable(create_secret) or not token_file.is_file():
-                raise RuntimeError("deployment manifest requires llm-d-hf-token but no host Hugging Face token is available")
-            await create_secret(namespace, token_file)
+            policy = execution_context.get("deployment_policy") or {}
+            model_secret = policy.get("model_secret") or {"mode": "host"}
+            if model_secret.get("mode") == "existing-secret":
+                copy_secret = getattr(self._runner, "copy_model_secret", None)
+                source_namespace = str(model_secret.get("sourceNamespace") or "")
+                source_name = str(model_secret.get("sourceName") or "")
+                if not callable(copy_secret) or not source_namespace or not source_name:
+                    raise RuntimeError("existing model Secret source is not configured")
+                await copy_secret(namespace, source_namespace, source_name)
+            else:
+                create_secret = getattr(self._runner, "create_model_secret", None)
+                token_file = Path.home() / ".cache" / "huggingface" / "token"
+                if not callable(create_secret) or not token_file.is_file():
+                    raise RuntimeError(
+                        "deployment requires a model token; select an existing Kubernetes Secret or configure a host token"
+                    )
+                await create_secret(namespace, token_file)
+        if artifact.guide_id == "pd-disaggregation":
+            # The published manifest contains the P/D model servers and decode
+            # sidecar, but the router is a Helm release. Preserve the exact
+            # manifest while delegating orchestration to the P/D adapter so
+            # requests enter through EPP instead of bypassing prefill on 8200.
+            return await self._delegate.deploy(artifact, execution_context)
         status, stdout, stderr = await self._runner([
             "kubectl", "apply", "--namespace", namespace, "--filename", artifact.manifest_ref or ""
         ])
@@ -101,6 +142,8 @@ class ConfigurationManifestAdapter:
     async def readiness(self, execution: dict[str, Any]) -> ValidationResult:
         artifact = execution.get("_artifact")
         if not isinstance(artifact, GuideDeploymentArtifact) or not artifact.deployment_contract:
+            return await self._delegate.readiness(execution)
+        if artifact.guide_id == "pd-disaggregation":
             return await self._delegate.readiness(execution)
         namespace = self._namespace(execution)
         for name in artifact.deployment_contract["readinessDeployments"]:
@@ -120,6 +163,8 @@ class ConfigurationManifestAdapter:
         artifact = execution.get("_artifact")
         if not isinstance(artifact, GuideDeploymentArtifact) or not artifact.deployment_contract:
             return await self._delegate.diagnostics(execution)
+        if artifact.guide_id == "pd-disaggregation":
+            return await self._delegate.diagnostics(execution)
         namespace = self._namespace(execution)
         async def capture(arguments: list[str]) -> str:
             status, stdout, stderr = await self._runner(arguments)
@@ -137,6 +182,8 @@ class ConfigurationManifestAdapter:
     async def stop(self, execution, artifact):
         if not artifact.deployment_contract:
             return await self._delegate.stop(execution, artifact)
+        if artifact.guide_id == "pd-disaggregation":
+            return await self._delegate.stop(execution, artifact)
         namespace = self._namespace(execution)
         results = [await self._runner(["kubectl", "scale", f"deployment/{name}", "--namespace", namespace, "--replicas=0"])
                    for name in artifact.deployment_contract["readinessDeployments"]]
@@ -147,6 +194,8 @@ class ConfigurationManifestAdapter:
 
     async def cleanup(self, execution, artifact, *, force: bool = False):
         if not artifact.deployment_contract:
+            return await self._delegate.cleanup(execution, artifact, force=force)
+        if artifact.guide_id == "pd-disaggregation":
             return await self._delegate.cleanup(execution, artifact, force=force)
         namespace = self._namespace(execution)
         status, stdout, stderr = await self._runner([

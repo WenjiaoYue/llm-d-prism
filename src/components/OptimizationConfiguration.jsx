@@ -11,7 +11,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, ChevronRight, FileCode, Loader2, Send, WandSparkles } from 'lucide-react';
 import { loadGuideCatalog, planGuideDeployment } from './OptimizationWorkspace/guidePlanningBackend';
 import { checkAicSupport, searchAicCandidates } from './OptimizationWorkspace/candidateBackend';
-import { loadClusterOverview, loadClusters, selectCluster } from './OptimizationWorkspace/clusterBackend';
+import { loadClusterOverview, loadClusters, loadModelSecrets, selectCluster } from './OptimizationWorkspace/clusterBackend';
 import { loadConfigurationCapabilities, renderConfiguration, saveConfiguration } from './OptimizationWorkspace/configurationBackend';
 
 const PREFILL_KEY = 'prism_evaluate_prefill_workloads';
@@ -103,6 +103,12 @@ export default function OptimizationConfiguration({ onNavigate }) {
     const [imageMode, setImageMode] = useState('use-upstream-image');
     const [image, setImage] = useState('ghcr.io/llm-d/llm-d-xpu:v0.8.0');
     const [buildSourceUrl, setBuildSourceUrl] = useState('');
+    const [modelSecretMode, setModelSecretMode] = useState('existing-secret');
+    const [modelSecrets, setModelSecrets] = useState([]);
+    const [modelSecretRef, setModelSecretRef] = useState('');
+    const [hostModelTokenAvailable, setHostModelTokenAvailable] = useState(false);
+    const [modelSecretsLoading, setModelSecretsLoading] = useState(false);
+    const [modelSecretsError, setModelSecretsError] = useState('');
     const [planning, setPlanning] = useState(false);
     const [planResult, setPlanResult] = useState(null);
     const [planError, setPlanError] = useState('');
@@ -157,6 +163,8 @@ export default function OptimizationConfiguration({ onNavigate }) {
         if (!selectedClusterId) {
             setConnectedCluster(null);
             setClusterHardware(null);
+            setModelSecrets([]);
+            setModelSecretRef('');
             persistClusterSession(null);
             return undefined;
         }
@@ -165,23 +173,35 @@ export default function OptimizationConfiguration({ onNavigate }) {
         setClusterHardware(null);
         setClusterSessionLoading(true);
         setClusterHardwareLoading(true);
+        setModelSecretsLoading(true);
         setClusterError('');
-        Promise.all([resolveClusterSession(selectedClusterId), loadClusterOverview(selectedClusterId)])
-            .then(([cluster, overview]) => {
+        setModelSecretsError('');
+        Promise.all([resolveClusterSession(selectedClusterId), loadClusterOverview(selectedClusterId), loadModelSecrets(selectedClusterId)])
+            .then(([cluster, overview, credentials]) => {
                 if (!active) return;
                 persistClusterSession(cluster);
                 setConnectedCluster(cluster);
                 setClusterHardware(overview?.kubernetes?.hardware || null);
+                const secrets = Array.isArray(credentials?.items) ? credentials.items : [];
+                setModelSecrets(secrets);
+                setHostModelTokenAvailable(Boolean(credentials?.hostManagedAvailable));
+                setModelSecretRef((current) => {
+                    if (secrets.some((item) => `${item.namespace}/${item.name}` === current)) return current;
+                    return secrets[0] ? `${secrets[0].namespace}/${secrets[0].name}` : '';
+                });
+                setModelSecretMode((current) => secrets.length ? 'existing-secret' : current);
             })
             .catch((error) => {
                 if (!active) return;
                 persistClusterSession(null);
                 setClusterError(error.message || 'Could not activate the selected cluster');
+                setModelSecretsError(error.message || 'Could not discover model credentials');
             })
             .finally(() => {
                 if (!active) return;
                 setClusterSessionLoading(false);
                 setClusterHardwareLoading(false);
+                setModelSecretsLoading(false);
             });
         return () => { active = false; };
     }, [selectedClusterId]);
@@ -313,6 +333,11 @@ export default function OptimizationConfiguration({ onNavigate }) {
             if (!planResult?.plannedDeployment?.content || planResult.source?.guide !== workload.guide) {
                 throw new Error('Generate and validate the official Guide YAML before publishing');
             }
+            if (modelSecretMode === 'existing-secret' && !modelSecretRef) {
+                throw new Error('No usable Kubernetes model credential is selected');
+            }
+            const [modelSecretNamespace, ...modelSecretNameParts] = modelSecretRef.split('/');
+            const modelSecretName = modelSecretNameParts.join('/');
             const isPd = workload.guide === 'pd-disaggregation';
             const targetCluster = await requireSelectedCluster();
             const candidateConfig = {
@@ -342,6 +367,13 @@ export default function OptimizationConfiguration({ onNavigate }) {
                     connection: targetCluster.transport,
                 },
                 deployment: planResult.deployment,
+                modelSecret: {
+                    mode: modelSecretMode,
+                    ...(modelSecretMode === 'existing-secret' ? {
+                        sourceNamespace: modelSecretNamespace,
+                        sourceName: modelSecretName,
+                    } : {}),
+                },
             });
             const saved = await saveConfiguration(
                 rendered.deployable_configuration,
@@ -545,6 +577,24 @@ export default function OptimizationConfiguration({ onNavigate }) {
                     <span className={labelClass}>Build source URL</span>
                     <input className={inputClass} value={buildSourceUrl} onChange={(event) => setBuildSourceUrl(event.target.value)} />
                 </div>}
+                <div>
+                    <span className={labelClass}>Model credential source</span>
+                    <select className={inputClass} value={modelSecretMode} onChange={(event) => setModelSecretMode(event.target.value)}>
+                        <option value="existing-secret" disabled={!modelSecrets.length}>Use a credential already in this cluster</option>
+                        <option value="host" disabled={!hostModelTokenAvailable}>Use the Prism host credential</option>
+                    </select>
+                    <p className="mt-1 text-[10px] text-slate-500">Used only to let model servers download restricted Hugging Face models.</p>
+                </div>
+                {modelSecretMode === 'existing-secret' && <div className="sm:col-span-2">
+                    <span className={labelClass}>Available cluster credential</span>
+                    <select className={inputClass} value={modelSecretRef} disabled={modelSecretsLoading || !modelSecrets.length} onChange={(event) => setModelSecretRef(event.target.value)}>
+                        {modelSecrets.map((item) => <option key={`${item.namespace}/${item.name}`} value={`${item.namespace}/${item.name}`}>{item.namespace} / {item.name}</option>)}
+                    </select>
+                    <p className="mt-1 text-[10px] text-slate-500">Prism discovered these credentials automatically. Secret values remain inside Kubernetes.</p>
+                </div>}
+                {modelSecretsLoading && <p className="self-end text-[10px] text-slate-500">Discovering credentials…</p>}
+                {modelSecretsError && <p className="self-end text-[10px] text-red-300">{modelSecretsError}</p>}
+                {!modelSecretsLoading && !modelSecrets.length && !hostModelTokenAvailable && <p className="sm:col-span-2 text-[10px] text-amber-300">No model credential was found. Ask a cluster administrator to create a Secret containing an HF_TOKEN key.</p>}
             </div>
 
             <div className="space-y-4">
@@ -593,7 +643,7 @@ export default function OptimizationConfiguration({ onNavigate }) {
                             </div>
                             {guideSourceMode === 'local' && <div className="md:col-span-2">
                                 <span className={labelClass}>Local YAML or Kustomize path</span>
-                                <input className={inputClass} value={localGuidePath} placeholder="/root/wenxin/llm-d/guides/.../kustomization.yaml"
+                                <input className={inputClass} value={localGuidePath} placeholder="/path/to/llm-d/guides/.../kustomization.yaml"
                                     onChange={(event) => { setLocalGuidePath(event.target.value); setPlanResult(null); }} />
                                 <p className="mt-1 text-[10px] text-slate-500">The server only accepts paths under configured allowlisted roots.</p>
                             </div>}
@@ -660,9 +710,9 @@ export default function OptimizationConfiguration({ onNavigate }) {
                                 className="mt-0.5 accent-cyan-400"
                             />
                             <span>
-                                <span className="block text-xs font-semibold text-slate-200">Keep deployment namespace after evaluation</span>
+                                <span className="block text-xs font-semibold text-slate-200">Keep deployment after successful evaluation</span>
                                 <span className="mt-1 block text-[10px] leading-4 text-slate-500">
-                                    Keep the generated Kubernetes namespace and Model API available for Benchmark, Simulation, and Monitoring. The deployment continues using cluster resources until it is cleaned manually.
+                                    On success, keep the namespace and Model API for Simulation and Monitoring. Failed or cancelled evaluations always release Pods, XPU claims, and the namespace.
                                 </span>
                             </span>
                         </label>

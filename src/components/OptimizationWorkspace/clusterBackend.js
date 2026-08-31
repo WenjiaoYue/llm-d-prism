@@ -23,3 +23,8 @@ export function loadClusterOverview(clusterId) {
     const query = new URLSearchParams({ clusterId });
     return clusterRequest(`/api/cluster/overview?${query.toString()}`);
 }
+
+export function loadModelSecrets(clusterId) {
+    const query = new URLSearchParams({ clusterId });
+    return clusterRequest(`/api/cluster/model-secrets?${query.toString()}`);
+}
