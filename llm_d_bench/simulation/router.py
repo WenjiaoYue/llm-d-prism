@@ -20,6 +20,7 @@ from .models import (
     SimulationTask,
     SimulationTaskCreateRequest,
     SimulationTaskListPage,
+    SimulationTaskRerunRequest,
     SimulationTaskStatus,
     TraceDatasetDownloadRequest,
     TraceFormat,
@@ -34,12 +35,14 @@ from .service import (
     resume_queued_tasks,
     shutdown_service,
     stop_task,
+    task_root,
 )
 from .traces import (
     BaseTrace,
     get_trace_timeline,
     trace_registry,
 )
+from llm_d_bench.utils.downloads import ensure_within_root, file_download_response
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/simulation", tags=["simulation"])
@@ -187,6 +190,26 @@ async def simulation_task(task_id: str) -> dict[str, Any]:
     return _task_json(task)
 
 
+@router.get("/tasks/{task_id}/artifacts/{kind}")
+async def download_simulation_artifact(task_id: str, kind: str):
+    """Stream a task artifact as an attachment without exposing its filesystem path."""
+    task = await get_task(task_id)
+    if task is None:
+        raise HTTPException(status_code=404, detail="Simulation task not found")
+    if task.result is None:
+        raise HTTPException(status_code=404, detail="Task has no artifacts yet")
+    match = next((artifact for artifact in task.result.artifacts if artifact.kind == kind), None)
+    if match is None:
+        raise HTTPException(status_code=404, detail="Artifact not found")
+    try:
+        safe_path = ensure_within_root(match.path, task_root())
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    if not safe_path.is_file():
+        raise HTTPException(status_code=404, detail="Artifact file is missing")
+    return file_download_response(safe_path, media_type=match.media_type)
+
+
 @router.get("/tasks/{task_id}/response-code-issues")
 async def simulation_response_code_issues(
     task_id: str,
@@ -229,9 +252,12 @@ async def stop_simulation_task(task_id: str) -> dict[str, str]:
 
 
 @router.post("/tasks/{task_id}/rerun", status_code=status.HTTP_202_ACCEPTED)
-async def rerun_simulation_task(task_id: str) -> dict[str, Any]:
+async def rerun_simulation_task(
+    task_id: str,
+    request: SimulationTaskRerunRequest | None = None,
+) -> dict[str, Any]:
     try:
-        task = await rerun_task(task_id)
+        task = await rerun_task(task_id, override=request)
         return {"task_id": task.id, "status": "queued", "task": _task_json(task)}
     except SimulationConfigurationError as error:
         code = 404 if str(error) == "Simulation task not found" else 400

@@ -15,6 +15,12 @@ from llm_d_bench.deploy.contracts import (
     DeploymentRunCreateRequest,
     DeploymentRunStatus,
 )
+from llm_d_bench.deploy.endpoint import (
+    DeploymentEndpointResolutionError,
+    resolve_deployment_endpoint,
+)
+from llm_d_bench.deploy import monitoring as deployment_monitoring
+from llm_d_bench.utils.kubernetes import PortForwardError
 
 router = APIRouter(prefix="/api/v1/deployments", tags=["deployments"])
 _store = deployment_run_manager.store
@@ -135,6 +141,69 @@ async def list_cluster_deployments(cluster_id: str):
     return deployments
 
 
+@router.get("/cluster/{cluster_id}/monitoring")
+async def list_cluster_deployment_monitoring(cluster_id: str):
+    """Report per-deployment observability state for a cluster."""
+    try:
+        return await deployment_monitoring.get_cluster_status(cluster_id)
+    except FileNotFoundError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+
+
+@router.post("/runs/{run_id}/cases/{case_id}/monitoring/{action}")
+async def manage_deployment_monitoring(
+    run_id: str,
+    case_id: str,
+    action: str,
+    cluster_id: str = "",
+):
+    """Install/enable/disable/uninstall observability for one deployment."""
+    handlers = {
+        "install": deployment_monitoring.install,
+        "enable": deployment_monitoring.enable,
+        "disable": deployment_monitoring.disable,
+        "uninstall": deployment_monitoring.uninstall,
+    }
+    handler = handlers.get(action)
+    if handler is None:
+        raise HTTPException(
+            status_code=404, detail=f"unknown monitoring action '{action}'"
+        )
+    try:
+        return await handler(cluster_id, run_id, case_id)
+    except deployment_monitoring.DeploymentMonitoringError as error:
+        raise HTTPException(
+            status_code=error.status_code,
+            detail={"code": error.code, "message": error.message},
+        ) from error
+    except FileNotFoundError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+
+
+@router.post("/runs/{run_id}/cases/{case_id}/endpoint")
+async def connect_deployment_endpoint(run_id: str, case_id: str):
+    """Port-forward a deployment's in-cluster endpoint and return a reachable URL."""
+    try:
+        resolved = await resolve_deployment_endpoint(run_id, case_id)
+    except DeploymentEndpointResolutionError as error:
+        status_code = 422 if "missing namespace" in str(error) else 404
+        raise HTTPException(status_code=status_code, detail=str(error)) from error
+    except FileNotFoundError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except PortForwardError as error:
+        raise HTTPException(status_code=502, detail=str(error)) from error
+
+    return {
+        "success": True,
+        "id": resolved.forward_id,
+        "local_port": resolved.local_port,
+        "endpoint": resolved.endpoint,
+        "namespace": resolved.namespace,
+        "service": resolved.service,
+        "remote_port": resolved.remote_port,
+    }
+
+
 @router.get("/runs/{run_id}")
 async def get_run(run_id: str):
     run = _store.get_run(run_id)
@@ -253,6 +322,7 @@ def _deployment_payload(case, execution):
         "status": case.status.value if case else None,
         "namespace": execution.namespace if execution else None,
         "endpoint": execution.endpoint.url if execution and execution.endpoint else None,
+        "forwarded_endpoint": execution.forwarded_endpoint if execution else None,
         "guide": provider_ref or None,
         "backend": backend,
         "model_name": model.get("name") if isinstance(model, dict) else None,

@@ -85,7 +85,14 @@ function App() {
 
   const [navigationParams, setNavigationParams] = useState(() => {
     const params = new URLSearchParams(window.location.search);
-  return { intent: params.get('intent') || null, evaluationId: params.get('evaluationId') || null, clusterId: params.get('clusterId') || null };
+    let profileDeployment = null;
+    try {
+      const raw = params.get('profileDeployment');
+      profileDeployment = raw ? JSON.parse(raw) : null;
+    } catch {
+      profileDeployment = null;
+    }
+    return { intent: params.get('intent') || null, evaluationId: params.get('evaluationId') || null, clusterId: params.get('clusterId') || null, profileDeployment };
   });
 
   const [isMobileNavOpen, setIsMobileNavOpen] = useState(false);
@@ -182,6 +189,13 @@ function App() {
       params.delete('clusterId');
       resolvedParams.clusterId = null;
     }
+    if (view === 'cluster-monitoring-stack' && extraParams?.profileDeployment) {
+      params.set('profileDeployment', JSON.stringify(extraParams.profileDeployment));
+      resolvedParams.profileDeployment = extraParams.profileDeployment;
+    } else {
+      params.delete('profileDeployment');
+      resolvedParams.profileDeployment = null;
+    }
     setNavigationParams(resolvedParams);
 
     window.history.pushState({}, '', `${window.location.pathname}?${params.toString()}`);
@@ -271,7 +285,7 @@ function App() {
             {currentView === 'prefix-cache-offloading' && <PrefixCacheOffloadingDashboard onNavigateBack={() => handleNavigate('home')} onNavigate={handleNavigate} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} />}
             {currentView === 'pd-disaggregation' && <PdDisaggregationDashboard onNavigateBack={() => handleNavigate('home')} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} />}
             {currentView === 'regressions-analysis' && <RegressionsAnalysisDashboard onNavigateBack={() => handleNavigate('home')} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} />}
-            {currentView === 'cluster-monitoring-stack' && <ClusterMonitoringStackDashboard onNavigateBack={() => handleNavigate('home')} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} initialClusterId={navigationParams.clusterId} />}
+            {currentView === 'cluster-monitoring-stack' && <ClusterMonitoringStackDashboard onNavigateBack={() => handleNavigate('home')} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} initialClusterId={navigationParams.clusterId} initialProfileDeployment={navigationParams.profileDeployment} />}
             {currentView === 'optimization-cluster' && <OptimizationClusterOverview onNavigate={handleNavigate} onNavigateBack={() => handleNavigate('home')} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} />}
             {currentView === 'optimization-evaluate' && <EvaluationDashboard onNavigate={handleNavigate} />}
             {currentView === 'optimization-evaluation-details' && <OptimizationEvaluationDetails onNavigate={handleNavigate} />}

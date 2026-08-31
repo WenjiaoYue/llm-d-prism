@@ -64,6 +64,8 @@ import {
     ToggleGroup,
 } from './ui';
 import { MultiSelectDropdown } from './common';
+import { downloadFile } from '../utils/download';
+import { connectClusterDeployment, getClusterDeployments } from './OptimizationWorkspace/remoteDeployBackend';
 
 const FALLBACK_SCENARIOS = [
     { value: 'chat', label: 'Chat' },
@@ -144,6 +146,11 @@ function formatNumber(value, suffix = '') {
         ? new Intl.NumberFormat(undefined, { maximumFractionDigits: 1, notation: 'compact' }).format(value)
         : new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 }).format(value);
     return `${formatted}${suffix}`;
+}
+
+function formatMilliseconds(value) {
+    if (value === null || value === undefined) return '—';
+    return `${new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 }).format(value)} ms`;
 }
 
 function formatCount(value) {
@@ -297,7 +304,7 @@ function MetricBars({ series, emptyMessage = 'No distribution data is available 
                     <div className="h-2 overflow-hidden rounded-full bg-slate-800">
                         <div className={`h-full rounded-full ${row.tone}`} style={{ width: maximum > 0 ? `${Math.max(2, row.value / maximum * 100)}%` : '2%' }} />
                     </div>
-                    <span className="min-w-16 text-right font-mono text-slate-300">{formatNumber(row.value, ' ms')}</span>
+                    <span className="min-w-16 text-right font-mono text-slate-300">{formatMilliseconds(row.value)}</span>
                 </div>
             ))}
         </div>
@@ -313,7 +320,7 @@ function StatisticsPanel({ title, values }) {
                     {rows.map(([label, value]) => (
                         <div key={label} className="flex items-center justify-between py-2 text-xs">
                             <dt className="text-slate-500">{label}</dt>
-                            <dd className="font-mono font-semibold text-slate-200">{formatNumber(value, ' ms')}</dd>
+                            <dd className="font-mono font-semibold text-slate-200">{formatMilliseconds(value)}</dd>
                         </div>
                     ))}
                 </dl>
@@ -395,7 +402,7 @@ function LatencyMetricTimeline({ title, metric, data, color }) {
                                 <YAxis yAxisId="metric" orientation="right" width={56} tick={{ fill: '#64748b', fontSize: 10 }} stroke="#334155" label={{ value: 'ms', angle: 90, position: 'insideRight', fill: '#64748b', fontSize: 10 }} />
                                 <Tooltip
                                     labelFormatter={(value) => `Elapsed ${formatNumber(value)}s`}
-                                    formatter={(value, name) => [formatNumber(value, name === 'Request arrival rate' ? ' req/s' : ' ms'), name]}
+                                    formatter={(value, name) => [name === 'Request arrival rate' ? formatNumber(value, ' req/s') : formatMilliseconds(value), name]}
                                     contentStyle={{ background: '#020617', border: '1px solid #334155', borderRadius: 8, fontSize: 11 }}
                                 />
                                 <Area yAxisId="pressure" type="monotone" dataKey="request_arrival_rps" name="Request arrival rate" stroke="#60a5fa" strokeWidth={2} fill="#60a5fa" fillOpacity={0.14} dot={false} isAnimationActive={false} />
@@ -491,7 +498,7 @@ function LatencyHeatmap({ title, metric, data }) {
                                 strokeWidth="0.5"
                             >
                                 <title>
-                                    {`Time ${formatNumber(cell.start_seconds)}–${formatNumber(cell.end_seconds)}s\n${sequenceLabel} ${formatNumber(cell.sequence_length_start)}–${formatNumber(cell.sequence_length_end)} tokens\nAverage ${metric} ${formatNumber(cell.average_metric_ms)} ms\n${formatCount(cell.request_count)} requests`}
+                                    {`Time ${formatNumber(cell.start_seconds)}–${formatNumber(cell.end_seconds)}s\n${sequenceLabel} ${formatNumber(cell.sequence_length_start)}–${formatNumber(cell.sequence_length_end)} tokens\nAverage ${metric} ${formatMilliseconds(cell.average_metric_ms)}\n${formatCount(cell.request_count)} requests`}
                                 </title>
                             </rect>
                         );
@@ -501,12 +508,12 @@ function LatencyHeatmap({ title, metric, data }) {
                 </svg>
             </div>
             <div className="mt-2 flex items-center justify-end gap-2 text-[10px] text-slate-500">
-                <span>{formatNumber(minimumMetric)} ms</span>
+                <span>{formatMilliseconds(minimumMetric)}</span>
                 <span
                     className="h-2.5 w-28 rounded-sm"
                     style={{ background: `linear-gradient(90deg, ${HEATMAP_COLORS.join(', ')})` }}
                 />
-                <span>{formatNumber(maximumMetric)} ms</span>
+                <span>{formatMilliseconds(maximumMetric)}</span>
             </div>
         </Panel>
     );
@@ -557,14 +564,18 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
     const [actionError, setActionError] = useState('');
     const [datasetDownloadError, setDatasetDownloadError] = useState('');
     const [downloading, setDownloading] = useState(false);
+    const [downloadingArtifact, setDownloadingArtifact] = useState('');
+    const [artifactDownloadError, setArtifactDownloadError] = useState('');
     const [timeline, setTimeline] = useState(null);
     const [timelineLoading, setTimelineLoading] = useState(false);
     const [timelineError, setTimelineError] = useState('');
     const [timelineSelection, setTimelineSelection] = useState({ startIndex: 0, endIndex: 0 });
-    const [clusterEndpoints, setClusterEndpoints] = useState([]);
-    const [clusterEndpointsLoading, setClusterEndpointsLoading] = useState(false);
-    const [clusterEndpointError, setClusterEndpointError] = useState('');
-    const [connectingEndpoint, setConnectingEndpoint] = useState(false);
+    const [endpointClusters, setEndpointClusters] = useState([]);
+    const [endpointClustersLoading, setEndpointClustersLoading] = useState(false);
+    const [endpointDeployments, setEndpointDeployments] = useState([]);
+    const [endpointDeploymentsLoading, setEndpointDeploymentsLoading] = useState(false);
+    const [endpointDeploymentError, setEndpointDeploymentError] = useState('');
+    const [connectingDeployment, setConnectingDeployment] = useState(false);
     const [endpointModels, setEndpointModels] = useState([]);
     const [modelsLoading, setModelsLoading] = useState(false);
     const [modelDiscoveryError, setModelDiscoveryError] = useState('');
@@ -610,13 +621,13 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
     const taskLogRef = useRef(null);
     const [form, setForm] = useState({
         scenario: 'chat',
-        backend: 'trace-replayer',
+        backend: 'aiperf',
         dataset: '',
         tracePath: '',
         traceFormat: '',
-        endpointMode: 'external',
-        endpointNamespace: '',
-        endpointService: '',
+        endpointMode: 'deployment',
+        endpointClusterId: '',
+        endpointDeployment: '',
         endpointUrl: '',
         modelName: '',
         runName: '',
@@ -651,17 +662,18 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
     }, []);
 
     const chooseEndpointMode = (value) => {
-        setClusterEndpointError('');
-        setClusterEndpoints([]);
+        setEndpointDeploymentError('');
+        setEndpointDeployments([]);
         resetModelDiscovery();
         setForm((current) => ({
             ...current,
             endpointMode: value,
-            endpointNamespace: '',
-            endpointService: '',
+            endpointClusterId: '',
+            endpointDeployment: '',
             endpointUrl: '',
             modelName: '',
         }));
+        if (value === 'deployment') void loadEndpointClusters();
     };
 
     const discoverEndpointModels = useCallback(async (endpointUrl) => {
@@ -719,68 +731,51 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
         }));
     };
 
-    const discoverClusterEndpoints = async () => {
-        setClusterEndpointsLoading(true);
-        setClusterEndpointError('');
+    const loadEndpointClusters = async () => {
+        setEndpointClustersLoading(true);
+        setEndpointDeploymentError('');
         try {
-            const query = new URLSearchParams();
-            if (form.endpointNamespace.trim()) {
-                query.set('namespace', form.endpointNamespace.trim());
+            const payload = await requestJson('/api/cluster/clusters');
+            const clusters = (payload?.items || []).filter((cluster) => cluster.ready);
+            setEndpointClusters(clusters);
+            if (!clusters.length) {
+                setEndpointDeploymentError('No ready clusters are available.');
+                return;
             }
-            const queryString = query.toString();
-            const payload = await requestJson(`/api/v1/cluster/endpoints${queryString ? `?${queryString}` : ''}`);
-            const endpoints = Array.isArray(payload?.endpoints) ? payload.endpoints : [];
-            setClusterEndpoints(endpoints);
-            resetModelDiscovery();
-            setForm((current) => ({
-                ...current,
-                endpointService: '',
-                endpointUrl: '',
-                modelName: '',
-            }));
-            if (!endpoints.length) {
-                setClusterEndpointError(payload?.error || 'No inference gateway endpoints were found.');
-            }
+            const firstCluster = clusters[0];
+            setForm((current) => ({ ...current, endpointClusterId: firstCluster.id }));
+            void loadEndpointDeployments(firstCluster.id);
         } catch (error) {
-            setClusterEndpointError(`Endpoint discovery failed: ${error.message}`);
+            setEndpointClusters([]);
+            setEndpointDeploymentError(`Unable to load clusters: ${error.message}`);
         } finally {
-            setClusterEndpointsLoading(false);
+            setEndpointClustersLoading(false);
         }
     };
 
-    const connectClusterEndpoint = async (endpointKey) => {
-        const endpoint = clusterEndpoints.find((candidate) => (
-            `${candidate.namespace}/${candidate.service}:${candidate.port}` === endpointKey
-        ));
-        setClusterEndpointError('');
-        if (!endpoint) {
+    const connectDeployment = async (deployment) => {
+        setEndpointDeploymentError('');
+        if (!deployment) {
             resetModelDiscovery();
             setForm((current) => ({
                 ...current,
-                endpointService: '',
+                endpointDeployment: '',
                 endpointUrl: '',
                 modelName: '',
             }));
             return;
         }
+        const deploymentKey = `${deployment.run_id}/${deployment.case_id}`;
         resetModelDiscovery();
-        setConnectingEndpoint(true);
+        setConnectingDeployment(true);
         try {
-            const query = new URLSearchParams({
-                namespace: endpoint.namespace,
-                service: endpoint.service,
-                remote_port: String(endpoint.port),
-            });
-            const payload = await requestJson(`/api/v1/cluster/port-forward?${query}`, {
-                method: 'POST',
-            });
+            const payload = await connectClusterDeployment(deployment.run_id, deployment.case_id);
             if (!payload?.success || !payload?.endpoint) {
-                throw new Error(payload?.error || 'Port-forward could not be established.');
+                throw new Error(payload?.error || 'A port-forward to the deployment could not be established.');
             }
             setForm((current) => ({
                 ...current,
-                endpointNamespace: endpoint.namespace,
-                endpointService: endpoint.service,
+                endpointDeployment: deploymentKey,
                 endpointUrl: payload.endpoint,
                 modelName: '',
             }));
@@ -788,13 +783,53 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
             resetModelDiscovery();
             setForm((current) => ({
                 ...current,
-                endpointService: '',
+                endpointDeployment: '',
                 endpointUrl: '',
                 modelName: '',
             }));
-            setClusterEndpointError(`Unable to connect to the cluster endpoint: ${error.message}`);
+            setEndpointDeploymentError(`Unable to connect to the deployment: ${error.message}`);
         } finally {
-            setConnectingEndpoint(false);
+            setConnectingDeployment(false);
+        }
+    };
+
+    const connectDeploymentEndpoint = (deploymentKey) => {
+        setEndpointDeploymentError('');
+        const deployment = endpointDeployments.find((candidate) => (
+            `${candidate.run_id}/${candidate.case_id}` === deploymentKey
+        ));
+        void connectDeployment(deployment);
+    };
+
+    const loadEndpointDeployments = async (clusterId) => {
+        if (!clusterId) {
+            setEndpointDeployments([]);
+            return;
+        }
+        setEndpointDeploymentsLoading(true);
+        setEndpointDeploymentError('');
+        try {
+            const deployments = (await getClusterDeployments(clusterId)).filter(
+                (deployment) => String(deployment.status).toLowerCase() === 'ready' && deployment.endpoint,
+            );
+            setEndpointDeployments(deployments);
+            resetModelDiscovery();
+            if (!deployments.length) {
+                setForm((current) => ({
+                    ...current,
+                    endpointDeployment: '',
+                    endpointUrl: '',
+                    modelName: '',
+                }));
+                setEndpointDeploymentError('No ready deployments were found for this cluster.');
+                return;
+            }
+            void connectDeployment(deployments[0]);
+        } catch (error) {
+            setEndpointDeployments([]);
+            setEndpointDeploymentError(`Unable to load deployments: ${error.message}`);
+        } finally {
+            setEndpointDeploymentsLoading(false);
         }
     };
 
@@ -892,9 +927,9 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
                 ))
                     ? current.backend
                     : items.some((item) => (
-                        (item.name || item.id || item.value) === 'trace-replayer'
+                        (item.name || item.id || item.value) === 'aiperf'
                     ))
-                        ? 'trace-replayer'
+                        ? 'aiperf'
                         : (items[0]?.name || items[0]?.id || items[0]?.value || ''),
                 scenario: current.scenario || 'chat',
             }));
@@ -919,6 +954,11 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
     useEffect(() => {
         loadCatalogs();
     }, [loadCatalogs]);
+
+    useEffect(() => {
+        void loadEndpointClusters();
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, []);
 
     useEffect(() => {
         const timeout = window.setTimeout(() => {
@@ -1277,14 +1317,33 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
         }
     };
 
+    const downloadArtifact = async (artifact) => {
+        if (!taskId || !artifact?.kind) return;
+        setDownloadingArtifact(artifact.kind);
+        setArtifactDownloadError('');
+        try {
+            await downloadFile(
+                `/api/v1/simulation/tasks/${encodeURIComponent(taskId)}/artifacts/${encodeURIComponent(artifact.kind)}`,
+                {
+                    token: localStorage.getItem('prism_github_access_token'),
+                    fallbackName: artifact.name || artifact.kind,
+                },
+            );
+        } catch (error) {
+            setArtifactDownloadError(error.message);
+        } finally {
+            setDownloadingArtifact('');
+        }
+    };
+
     const validationErrorsForStep = (step) => {
         const next = [];
         if (step === 0) {
             if (!form.backend) next.push('Choose a simulation backend.');
             if (selectedBackend?.available === false) next.push('The selected backend is unavailable.');
             if (!form.endpointUrl.trim()) {
-                next.push(form.endpointMode === 'in-cluster'
-                    ? 'Discover and select an in-cluster gateway endpoint.'
+                next.push(form.endpointMode === 'deployment'
+                    ? 'Select a cluster deployment and establish its endpoint.'
                     : 'Endpoint URL is required.');
             }
             else {
@@ -1380,8 +1439,8 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
             runName: `${model} · ${scenario} · ${dataset} · ${taskNameSuffix}`,
             description: [
                 `Replay the ${dataset} trace for the ${scenario} scenario against ${model} at ${endpoint}.`,
-                form.endpointMode === 'in-cluster'
-                    ? `The endpoint is ${form.endpointService} in namespace ${form.endpointNamespace}.`
+                form.endpointMode === 'deployment'
+                    ? `The endpoint is the selected cluster deployment ${form.endpointDeployment}.`
                     : 'The endpoint is external.',
                 supportsTraceRange
                     ? `Replay source seconds ${Math.round(Number(form.traceStartSeconds))}–${Math.round(Number(form.traceEndSeconds))} with ${displayName(form.backend)} for ${form.durationSeconds}s at ${form.scaleFactor}x scale.`
@@ -1423,6 +1482,13 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
         if (form.ttftSlo !== '') backendOptions.ttft_slo = Number(form.ttftSlo) / 1000;
         if (form.tpotSlo !== '') backendOptions.tpot_slo = Number(form.tpotSlo) / 1000;
         if (form.errorRateSlo !== '') backendOptions.error_rate_slo = Number(form.errorRateSlo);
+        const [endpointDeploymentRunId = '', endpointDeploymentCaseId = ''] = (
+            form.endpointMode === 'deployment' ? (form.endpointDeployment || '') : ''
+        ).split('/');
+        const endpointCluster = endpointClusters.find((cluster) => cluster.id === form.endpointClusterId);
+        const endpointDeployment = endpointDeployments.find((deployment) => (
+            `${deployment.run_id}/${deployment.case_id}` === form.endpointDeployment
+        ));
         const body = {
             name: form.runName.trim() || `${scenarioDisplayName(form.scenario)} simulation`,
             description: form.description.trim()
@@ -1430,8 +1496,13 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
             scenario: form.scenario,
             backend: form.backend,
             endpoint_mode: form.endpointMode,
-            endpoint_namespace: form.endpointMode === 'in-cluster' ? form.endpointNamespace : null,
-            endpoint_service: form.endpointMode === 'in-cluster' ? form.endpointService : null,
+            endpoint_namespace: null,
+            endpoint_service: null,
+            endpoint_deployment_run_id: form.endpointMode === 'deployment' ? (endpointDeploymentRunId || null) : null,
+            endpoint_deployment_case_id: form.endpointMode === 'deployment' ? (endpointDeploymentCaseId || null) : null,
+            endpoint_cluster_id: form.endpointMode === 'deployment' ? (form.endpointClusterId || null) : null,
+            endpoint_cluster_name: form.endpointMode === 'deployment' ? (endpointCluster?.name || null) : null,
+            endpoint_deployment_name: form.endpointMode === 'deployment' ? (endpointDeployment?.name || null) : null,
             endpoint_url: form.endpointUrl.trim(),
             model_name: form.modelName.trim(),
             trace_dataset: form.dataset,
@@ -1549,8 +1620,34 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
         setRerunningTaskId(id);
         setActionError('');
         try {
+            // Legacy deployment tasks created before deployment identity was persisted
+            // have no run_id/case_id, so a rerun would replay their stale endpoint URL.
+            // Fall back to the currently selected ready deployment so the backend can
+            // re-resolve the latest port-forward URL.
+            let rerunBody = null;
+            if (String(item?.endpoint_mode || '').toLowerCase() === 'deployment'
+                && !item?.endpoint_deployment_run_id
+                && !item?.endpoint_deployment_case_id
+                && form.endpointDeployment) {
+                const [runId = '', caseId = ''] = String(form.endpointDeployment || '').split('/');
+                if (runId && caseId) {
+                    const cluster = endpointClusters.find((candidate) => candidate.id === form.endpointClusterId);
+                    const deployment = endpointDeployments.find((candidate) => (
+                        `${candidate.run_id}/${candidate.case_id}` === form.endpointDeployment
+                    ));
+                    rerunBody = {
+                        endpoint_deployment_run_id: runId,
+                        endpoint_deployment_case_id: caseId,
+                        endpoint_cluster_id: form.endpointClusterId || null,
+                        endpoint_cluster_name: cluster?.name || null,
+                        endpoint_deployment_name: deployment?.name || null,
+                    };
+                }
+            }
             const payload = await requestJson(`/api/v1/simulation/tasks/${encodeURIComponent(id)}/rerun`, {
                 method: 'POST',
+                headers: rerunBody ? { 'Content-Type': 'application/json' } : undefined,
+                body: rerunBody ? JSON.stringify(rerunBody) : undefined,
             });
             const rerun = unwrapTask(payload);
             const rerunId = rerun?.id || payload?.task_id;
@@ -1770,7 +1867,6 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
             {!embedded && <PageHeader
                 title="Simulation"
                 subtitle="Replay production traces against an OpenAI-compatible inference endpoint"
-                badge={<Badge tone="violet">Utility suite</Badge>}
                 onNavigateBack={onNavigateBack}
                 onToggleMobileNav={onToggleMobileNav}
                 actions={
@@ -2107,13 +2203,13 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
                                                 <div>
                                                     <div className="text-slate-600">TTFT</div>
                                                     <div className={`font-semibold ${metrics.ttft === null || metrics.ttftSloMs === null ? 'text-slate-300' : metrics.ttft > metrics.ttftSloMs ? 'text-rose-300' : 'text-emerald-300'}`}>
-                                                        {formatNumber(metrics.ttft, ' ms')}
+                                                        {formatMilliseconds(metrics.ttft)}
                                                     </div>
                                                 </div>
                                                 <div>
                                                     <div className="text-slate-600">TPOT</div>
                                                     <div className={`font-semibold ${metrics.tpot === null || metrics.tpotSloMs === null ? 'text-slate-300' : metrics.tpot > metrics.tpotSloMs ? 'text-rose-300' : 'text-emerald-300'}`}>
-                                                        {formatNumber(metrics.tpot, ' ms')}
+                                                        {formatMilliseconds(metrics.tpot)}
                                                     </div>
                                                 </div>
                                                 <div>
@@ -2480,7 +2576,7 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
                                     />
                                 </div>
                                 <p className="text-xs text-slate-500">
-                                    Data will be saved under <code className="rounded bg-slate-950/70 px-1.5 py-0.5">~/.llm-d-prism/simulations/&#123;task-id&#125;/</code>
+                                    Data will be saved under <code className="rounded bg-slate-950/70 px-1.5 py-0.5">~/.cache/llm-d-bench/simulations/&#123;task-id&#125;/</code>
                                 </p>
                             </div>
                         </section>}
@@ -2576,22 +2672,17 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
                                         <p className="mt-0.5 text-[11px] text-slate-500">Configure the model-serving endpoint that receives benchmark requests.</p>
                                     </div>
                                 </div>
-                                <label className="mb-4 flex items-center gap-2 text-sm font-medium text-slate-200">
-                                    <input type="radio" checked readOnly className="accent-emerald-500" />
-                                    Use Existing Endpoint
-                                </label>
                                 <div className="mb-4 flex flex-wrap gap-5 border-b border-cyan-500/15 pb-4">
                                     <label className="flex cursor-pointer items-center gap-2 text-sm text-slate-200">
                                         <input
                                             type="radio"
                                             name="simulation-endpoint-mode"
-                                            value="in-cluster"
-                                            checked={form.endpointMode === 'in-cluster'}
+                                            value="deployment"
+                                            checked={form.endpointMode === 'deployment'}
                                             onChange={(event) => chooseEndpointMode(event.target.value)}
                                             className="accent-emerald-500"
                                         />
-                                        <span>In-Cluster</span>
-                                        <span className="text-xs text-slate-500">(Auto-discover)</span>
+                                        <span>Cluster Deployment</span>
                                     </label>
                                     <label className="flex cursor-pointer items-center gap-2 text-sm text-slate-200">
                                         <input
@@ -2602,48 +2693,58 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
                                             onChange={(event) => chooseEndpointMode(event.target.value)}
                                             className="accent-emerald-500"
                                         />
-                                        External URL
+                                        Endpoint URL
                                     </label>
                                 </div>
 
-                                {form.endpointMode === 'in-cluster' ? (
+                                {form.endpointMode === 'deployment' ? (
                                     <div className="mb-4 rounded-lg border border-emerald-500/20 bg-slate-950/35 p-4">
                                         <div className="grid gap-4 sm:grid-cols-[1fr_1.5fr_auto] sm:items-end">
                                             <div>
-                                                <Label htmlFor="simulation-endpoint-namespace">Namespace</Label>
-                                                <Input
-                                                    id="simulation-endpoint-namespace"
-                                                    placeholder="llm-d-bench"
-                                                    value={form.endpointNamespace}
-                                                    onChange={(event) => {
-                                                        update('endpointNamespace', event.target.value);
-                                                        setClusterEndpoints([]);
-                                                        setClusterEndpointError('');
-                                                    }}
-                                                />
-                                            </div>
-                                            <div>
-                                                <Label htmlFor="simulation-cluster-endpoint">Gateway Endpoint</Label>
+                                                <Label htmlFor="simulation-endpoint-cluster">Cluster</Label>
                                                 <Select
-                                                    id="simulation-cluster-endpoint"
-                                                    value={form.endpointService
-                                                        ? `${form.endpointNamespace}/${form.endpointService}:${clusterEndpoints.find((endpoint) => endpoint.namespace === form.endpointNamespace && endpoint.service === form.endpointService)?.port || ''}`
-                                                        : ''}
-                                                    onChange={(event) => void connectClusterEndpoint(event.target.value)}
-                                                    disabled={clusterEndpointsLoading || connectingEndpoint || clusterEndpoints.length === 0}
+                                                    id="simulation-endpoint-cluster"
+                                                    value={form.endpointClusterId}
+                                                    onChange={(event) => {
+                                                        update('endpointClusterId', event.target.value);
+                                                        void loadEndpointDeployments(event.target.value);
+                                                    }}
+                                                    disabled={endpointClustersLoading || connectingDeployment}
                                                 >
                                                     <option value="">
-                                                        {clusterEndpointsLoading
-                                                            ? 'Discovering endpoints…'
-                                                            : clusterEndpoints.length
-                                                                ? 'Choose a gateway…'
-                                                                : 'Discover endpoints first'}
+                                                        {endpointClustersLoading
+                                                            ? 'Loading clusters…'
+                                                            : endpointClusters.length
+                                                                ? 'Choose a cluster…'
+                                                                : 'No ready clusters'}
                                                     </option>
-                                                    {clusterEndpoints.map((endpoint) => {
-                                                        const key = `${endpoint.namespace}/${endpoint.service}:${endpoint.port}`;
+                                                    {endpointClusters.map((cluster) => (
+                                                        <option key={cluster.id} value={cluster.id}>
+                                                            {cluster.name || cluster.id}
+                                                        </option>
+                                                    ))}
+                                                </Select>
+                                            </div>
+                                            <div>
+                                                <Label htmlFor="simulation-endpoint-deployment">Deployment</Label>
+                                                <Select
+                                                    id="simulation-endpoint-deployment"
+                                                    value={form.endpointDeployment}
+                                                    onChange={(event) => void connectDeploymentEndpoint(event.target.value)}
+                                                    disabled={endpointDeploymentsLoading || connectingDeployment || !form.endpointClusterId || endpointDeployments.length === 0}
+                                                >
+                                                    <option value="">
+                                                        {endpointDeploymentsLoading
+                                                            ? 'Loading deployments…'
+                                                            : endpointDeployments.length
+                                                                ? 'Choose a deployment…'
+                                                                : 'No ready deployments'}
+                                                    </option>
+                                                    {endpointDeployments.map((deployment) => {
+                                                        const key = `${deployment.run_id}/${deployment.case_id}`;
                                                         return (
                                                             <option key={key} value={key}>
-                                                                {endpoint.namespace}/{endpoint.service} (port {endpoint.port})
+                                                                {deployment.name || deployment.model_name || key} · {deployment.namespace}
                                                             </option>
                                                         );
                                                     })}
@@ -2651,20 +2752,23 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
                                             </div>
                                             <Button
                                                 variant="secondary"
-                                                onClick={() => void discoverClusterEndpoints()}
-                                                isLoading={clusterEndpointsLoading}
-                                                disabled={connectingEndpoint}
+                                                onClick={() => {
+                                                    void loadEndpointClusters();
+                                                    if (form.endpointClusterId) void loadEndpointDeployments(form.endpointClusterId);
+                                                }}
+                                                isLoading={endpointClustersLoading}
+                                                disabled={connectingDeployment}
                                             >
-                                                <RefreshCw className="h-3.5 w-3.5" /> Discover
+                                                <RefreshCw className="h-3.5 w-3.5" /> Refresh
                                             </Button>
                                         </div>
-                                        {connectingEndpoint && (
+                                        {connectingDeployment && (
                                             <p className="mt-3 flex items-center gap-2 text-xs text-amber-300">
                                                 <Spinner /> Establishing port-forward…
                                             </p>
                                         )}
-                                        {clusterEndpointError && (
-                                            <p role="alert" className="mt-3 text-xs text-rose-300">{clusterEndpointError}</p>
+                                        {endpointDeploymentError && (
+                                            <p role="alert" className="mt-3 text-xs text-rose-300">{endpointDeploymentError}</p>
                                         )}
                                         {form.endpointUrl && (
                                             <div className="mt-3 rounded-lg border border-emerald-500/20 bg-emerald-500/5 p-3 text-xs">
@@ -3186,8 +3290,8 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
                         </section>}
 
                         {detailTab === 'summary' && <section className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4" aria-label="Key performance metrics">
-                            <DetailCard label="Average TTFT" value={formatNumber(ttftMean, ' ms')} accent={ttftAccent} />
-                            <DetailCard label="Average TPOT" value={formatNumber(tpotMean, ' ms')} accent={tpotAccent} />
+                            <DetailCard label="Average TTFT" value={formatMilliseconds(ttftMean)} accent={ttftAccent} />
+                            <DetailCard label="Average TPOT" value={formatMilliseconds(tpotMean)} accent={tpotAccent} />
                             <DetailCard label="Request Throughput" value={formatNumber(requestRate, ' req/s')} />
                             <DetailCard label="Output Token Throughput" value={formatNumber(tokenRate, ' tok/s')} />
                         </section>}
@@ -3376,11 +3480,11 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
                         {detailTab === 'latency' && <section className="grid gap-3 md:grid-cols-2" aria-label="Latency highlights">
                             <div className="rounded-xl border border-violet-400/20 bg-gradient-to-br from-violet-500/80 to-violet-700/80 p-5 text-white shadow-lg">
                                 <div className="flex items-center justify-between text-xs text-violet-100"><span>Avg TTFT</span><Clock3 className="h-5 w-5" /></div>
-                                <div className="mt-2 text-3xl font-bold">{formatNumber(ttftMean)}</div><div className="text-xs text-violet-100/80">milliseconds</div>
+                                <div className="mt-2 text-3xl font-bold">{formatMilliseconds(ttftMean)}</div>
                             </div>
                             <div className="rounded-xl border border-emerald-400/20 bg-gradient-to-br from-emerald-500/80 to-emerald-700/80 p-5 text-white shadow-lg">
                                 <div className="flex items-center justify-between text-xs text-emerald-100"><span>Avg TPOT</span><Activity className="h-5 w-5" /></div>
-                                <div className="mt-2 text-3xl font-bold">{formatNumber(tpotMean)}</div><div className="text-xs text-emerald-100/80">milliseconds</div>
+                                <div className="mt-2 text-3xl font-bold">{formatMilliseconds(tpotMean)}</div>
                             </div>
                         </section>}
 
@@ -3421,7 +3525,7 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
                                                 />
                                                 <Tooltip
                                                     labelFormatter={(value) => `Elapsed ${formatNumber(value)}s`}
-                                                    formatter={(value, name) => [formatNumber(value, name.includes('latency') ? ' ms' : ' req/s'), name]}
+                                                    formatter={(value, name) => [name.includes('latency') ? formatMilliseconds(value) : formatNumber(value, ' req/s'), name]}
                                                     contentStyle={{ background: '#020617', border: '1px solid #334155', borderRadius: 8, fontSize: 11 }}
                                                 />
                                                 <Area
@@ -3553,8 +3657,10 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
                             <div className="grid gap-4 xl:grid-cols-2">
                                 <ConfigurationGroup title="Endpoint" items={[
                                     ['Endpoint mode', task.endpoint_mode ? displayName(task.endpoint_mode) : 'External'],
-                                    ['Endpoint namespace', task.endpoint_namespace],
-                                    ['Endpoint service', task.endpoint_service],
+                                    ...(String(task.endpoint_mode).toLowerCase() === 'deployment' ? [
+                                        ['Cluster', task.endpoint_cluster_name],
+                                        ['Deployment', task.endpoint_deployment_name],
+                                    ] : []),
                                     ['Endpoint', task.endpoint_url],
                                     ['Model', task.model_name],
                                     ['Streaming', task.simulation?.stream === undefined ? null : task.simulation.stream ? 'Enabled' : 'Disabled'],
@@ -3699,16 +3805,24 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
 
                         {detailTab === 'errors' && <Panel title="Artifacts">
                             {artifacts.length ? (
-                                <ul className="grid gap-2 md:grid-cols-2">
-                                    {artifacts.map((artifact, index) => (
-                                        <li key={`${artifact.path || artifact.name}-${index}`} className="rounded-lg border border-slate-800 bg-slate-950/40 p-3">
-                                            <div className="flex items-center gap-2 text-xs font-semibold text-slate-200"><FileJson className="h-3.5 w-3.5 text-cyan-400" />{displayName(artifact.kind || artifact.name || `Artifact ${index + 1}`)}</div>
-                                            <p className="mt-1 break-all font-mono text-[10px] text-slate-500">{artifact.path || artifact.uri || artifact.url || 'Path unavailable'}</p>
-                                            {artifact.media_type && <p className="mt-1 text-[10px] text-slate-600">{artifact.media_type}</p>}
-                                        </li>
-                                    ))}
-                                </ul>
-                            ) : <p className="text-xs text-slate-500">{TERMINAL_STATUSES.has(taskStatus) ? 'No artifact paths were returned.' : 'Artifacts will appear when the backend produces them.'}</p>}
+                                <>
+                                    {artifactDownloadError && <p role="alert" className="mb-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-400">{artifactDownloadError}</p>}
+                                    <ul className="grid gap-2 md:grid-cols-2">
+                                        {artifacts.map((artifact, index) => (
+                                            <li key={`${artifact.kind || artifact.name}-${index}`} className="flex items-center justify-between gap-3 rounded-lg border border-slate-800 bg-slate-950/40 p-3">
+                                                <div className="min-w-0">
+                                                    <div className="flex items-center gap-2 text-xs font-semibold text-slate-200"><FileJson className="h-3.5 w-3.5 shrink-0 text-cyan-400" />{displayName(artifact.kind || artifact.name || `Artifact ${index + 1}`)}</div>
+                                                    {artifact.media_type && <p className="mt-1 text-[10px] text-slate-600">{artifact.media_type}</p>}
+                                                </div>
+                                                <Button variant="secondary" size="sm" onClick={() => downloadArtifact(artifact)} disabled={downloadingArtifact === artifact.kind}>
+                                                    <Download className="h-3.5 w-3.5" />
+                                                    {downloadingArtifact === artifact.kind ? 'Downloading…' : 'Download'}
+                                                </Button>
+                                            </li>
+                                        ))}
+                                    </ul>
+                                </>
+                            ) : <p className="text-xs text-slate-500">{TERMINAL_STATUSES.has(taskStatus) ? 'No artifacts were returned.' : 'Artifacts will appear when the backend produces them.'}</p>}
                             <div className="mt-4 space-y-2 border-t border-slate-800 pt-4">
                                 <details><summary className="cursor-pointer text-xs font-semibold text-slate-400 hover:text-slate-200">Raw backend metrics</summary><div className="mt-3"><JsonBlock value={backendMetrics} /></div></details>
                                 <details><summary className="cursor-pointer text-xs font-semibold text-slate-400 hover:text-slate-200">Raw normalized result</summary><div className="mt-3"><JsonBlock value={result} /></div></details>
@@ -3756,7 +3870,7 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
                                                     {issue.started_at_seconds == null ? '—' : `${formatNumber(issue.started_at_seconds)}s`}
                                                 </td>
                                                 <td className="px-3 py-3 font-mono text-slate-400">
-                                                    {issue.latency_ms == null ? '—' : `${formatNumber(issue.latency_ms)} ms`}
+                                                    {issue.latency_ms == null ? '—' : `${formatMilliseconds(issue.latency_ms)}`}
                                                 </td>
                                                 <td className="px-3 py-3 font-mono text-slate-400">
                                                     {issue.input_tokens == null ? '—' : formatCount(issue.input_tokens)}

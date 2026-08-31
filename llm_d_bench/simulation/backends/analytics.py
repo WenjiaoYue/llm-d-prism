@@ -64,6 +64,8 @@ def completion_timeline(
     arrival_seconds: list[float] | None = None,
     successful_completion_seconds: list[float] | None = None,
     failed_completion_seconds: list[float] | None = None,
+    client_timeout_completion_seconds: list[float] | None = None,
+    backend_error_completion_seconds: list[float] | None = None,
     origin_seconds: float = 0,
     maximum_bins: int = 120,
 ) -> list[dict]:
@@ -82,6 +84,8 @@ def completion_timeline(
     completed_counts = [0] * bin_count
     successful_counts = [0] * bin_count
     failed_counts = [0] * bin_count
+    client_timeout_counts = [0] * bin_count
+    backend_error_counts = [0] * bin_count
     arrival_counts = [0] * bin_count
     for value in completions:
         completed_counts[min(bin_count - 1, int(value / width))] += 1
@@ -91,6 +95,8 @@ def completion_timeline(
             successful_counts,
         ),
         (failed_completion_seconds or [], failed_counts),
+        (client_timeout_completion_seconds or [], client_timeout_counts),
+        (backend_error_completion_seconds or [], backend_error_counts),
     ):
         for raw_value in raw_values:
             value = raw_value - origin_seconds
@@ -112,6 +118,8 @@ def completion_timeline(
                 "completed_requests": completed_count,
                 "successful_requests": successful_counts[index],
                 "failed_requests": failed_counts[index],
+                "client_timeout_requests": client_timeout_counts[index],
+                "backend_error_requests": backend_error_counts[index],
                 "cumulative_arrived": cumulative_arrived,
                 "cumulative_completed": cumulative_completed,
             }

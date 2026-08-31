@@ -1,7 +1,12 @@
 import { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { AlertCircle, Boxes, Check, CheckCircle2, Copy, Cpu, Gpu, MemoryStick, MoreVertical, Plus, RefreshCw, Server, Trash2, Upload, Webcam } from 'lucide-react';
+import { Activity, AlertCircle, BarChart3, Boxes, Check, CheckCircle2, ChevronDown, Copy, Cpu, GitBranch, Gpu, Loader2, MemoryStick, MoreVertical, Pause, Play, Plus, RefreshCw, Rocket, Server, Trash2, Upload, Webcam } from 'lucide-react';
 import { Badge, Button, EmptyState, Input, Label, Modal, SectionLabel, Select, StatCard, StatusChip, Textarea, WellLitHeader } from './ui';
+import { getClusterDeploymentMonitoring, manageDeploymentMonitoring } from './OptimizationWorkspace/remoteDeployBackend';
+import { getClusterStackLinks } from './ClusterMonitoringStack/clusterMonitoringStackBackend';
+
+const CENTRAL_NAMESPACE = 'llm-d-monitoring';
+const GRAFANA_PERFORMANCE_DASHBOARD = '/d/llm-d-performance/llm-d-performance-dashboard';
 
 async function request(path, options = {}) {
     const response = await fetch(path, {
@@ -59,6 +64,46 @@ function statusTone(status) {
     }
 }
 
+function monitoringChip(status) {
+    switch (status) {
+        case 'enabled':
+            return { status: 'ready', label: 'Enabled' };
+        case 'disabled':
+            return { status: 'inactive', label: 'Disabled' };
+        case 'absent':
+            return { status: 'absent', label: 'Not installed' };
+        case 'unreachable':
+            return { status: 'unreachable', label: 'Unreachable' };
+        default:
+            return { status: 'neutral', label: status || 'Unknown' };
+    }
+}
+
+function MonitoringMenuItem({ onClick, disabled, icon, label, danger = false }) {
+    return (
+        <button
+            type="button"
+            role="menuitem"
+            onClick={onClick}
+            disabled={disabled}
+            className={`flex w-full items-center gap-2 px-3 py-2 text-left text-xs transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
+                danger ? 'text-rose-400 hover:bg-rose-500/10' : 'text-slate-200 hover:bg-slate-800'
+            }`}
+        >
+            {icon}
+            {label}
+        </button>
+    );
+}
+
+const MONITORING_TONE_CLASSES = {
+    ready: 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20',
+    inactive: 'border-slate-700 bg-slate-800 text-slate-400 hover:bg-slate-800/60',
+    absent: 'border-amber-500/40 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20',
+    unreachable: 'border-red-500/40 bg-red-500/10 text-red-300 hover:bg-red-500/20',
+    neutral: 'border-slate-700 bg-slate-800 text-slate-400 hover:bg-slate-800/60',
+};
+
 function deploymentChip(status) {
     switch (status) {
         case 'ready':
@@ -100,6 +145,12 @@ export default function OptimizationClusterOverview({ onNavigate, onNavigateBack
     const [deleteError, setDeleteError] = useState('');
     const [deployments, setDeployments] = useState([]);
     const [copiedEndpoint, setCopiedEndpoint] = useState('');
+    const [deploymentMonitoring, setDeploymentMonitoring] = useState({ items: [] });
+    const [monitoringAction, setMonitoringAction] = useState('');
+    const [monitoringError, setMonitoringError] = useState('');
+    const [openingLink, setOpeningLink] = useState(null);
+    const [linksError, setLinksError] = useState('');
+    const [openMonitoringMenu, setOpenMonitoringMenu] = useState(null);
 
     const loadClusters = async (preferredId) => {
         try {
@@ -155,6 +206,22 @@ export default function OptimizationClusterOverview({ onNavigate, onNavigateBack
         };
         poll();
         const interval = window.setInterval(poll, 5000);
+        return () => { cancelled = true; window.clearInterval(interval); };
+    }, [selectedId]);
+
+    useEffect(() => {
+        if (!selectedId) { setDeploymentMonitoring({ items: [] }); return undefined; }
+        let cancelled = false;
+        const poll = async () => {
+            try {
+                const payload = await getClusterDeploymentMonitoring(selectedId);
+                if (!cancelled) { setDeploymentMonitoring(payload || { items: [] }); setMonitoringError(''); }
+            } catch (nextError) {
+                if (!cancelled) { setDeploymentMonitoring({ items: [] }); setMonitoringError(nextError.message); }
+            }
+        };
+        poll();
+        const interval = window.setInterval(poll, 15000);
         return () => { cancelled = true; window.clearInterval(interval); };
     }, [selectedId]);
 
@@ -225,11 +292,55 @@ export default function OptimizationClusterOverview({ onNavigate, onNavigateBack
     const nodes = kubernetes.nodes || [];
     const hardware = kubernetes.hardware || {};
     const availableDeployments = deployments.filter((deployment) => deployment.status === 'ready');
-    const deploymentGroups = availableDeployments.reduce((acc, deployment) => {
-        const namespace = deployment.namespace || 'Pending';
-        (acc[namespace] || (acc[namespace] = [])).push(deployment);
+    const monitoringByDeployment = (deploymentMonitoring.items || []).reduce((acc, item) => {
+        acc[`${item.run_id}-${item.case_id}`] = item;
         return acc;
     }, {});
+    const monitoringStackReady = deploymentMonitoring.stack_ready !== false && deploymentMonitoring.cluster_reachable !== false;
+
+    const runMonitoringAction = async (deployment, action) => {
+        const key = `${deployment.run_id}:${deployment.case_id}:${action}`;
+        setMonitoringAction(key);
+        setMonitoringError('');
+        try {
+            await manageDeploymentMonitoring(selectedId, deployment.run_id, deployment.case_id, action);
+            const payload = await getClusterDeploymentMonitoring(selectedId);
+            setDeploymentMonitoring(payload || { items: [] });
+        } catch (nextError) {
+            setMonitoringError(nextError.message);
+        } finally {
+            setMonitoringAction((current) => (current === key ? '' : current));
+        }
+    };
+
+    const openStackLink = async (kind, deployment) => {
+        setOpeningLink(kind);
+        setLinksError('');
+        try {
+            const payload = await getClusterStackLinks(CENTRAL_NAMESPACE, { clusterId: selectedId });
+            const link = (payload?.links || []).find((entry) => entry.kind === kind);
+            if (!link?.available || !link.local_port) {
+                setLinksError(link?.message || `${kind} dashboard is not available`);
+                return;
+            }
+            const host = window.location.hostname;
+            let target = `http://${host}:${link.local_port}`;
+            if (kind === 'grafana') {
+                const path = link.dashboard_path || GRAFANA_PERFORMANCE_DASHBOARD;
+                const params = new URLSearchParams();
+                if (deployment?.namespace) params.set('var-namespace', deployment.namespace);
+                const query = params.toString();
+                target = `http://${host}:${link.local_port}${path}${query ? `?${query}` : ''}`;
+            } else if (link.dashboard_path) {
+                target = `http://${host}:${link.local_port}${link.dashboard_path}`;
+            }
+            window.open(target, '_blank', 'noopener,noreferrer');
+        } catch (nextError) {
+            setLinksError(nextError.message || `Unable to open ${kind} dashboard`);
+        } finally {
+            setOpeningLink(null);
+        }
+    };
     const copyEndpoint = async (value) => {
         try {
             await navigator.clipboard.writeText(value);
@@ -269,7 +380,7 @@ export default function OptimizationClusterOverview({ onNavigate, onNavigateBack
 
             <WellLitHeader
                 pageTitle="Cluster overview"
-                badgeLabel="Optimization"
+                badgeLabel=""
                 onNavigateBack={onNavigateBack}
                 onToggleMobileNav={onToggleMobileNav}
                 extraActions={
@@ -468,7 +579,12 @@ export default function OptimizationClusterOverview({ onNavigate, onNavigateBack
 
                     <section className="relative overflow-hidden border border-slate-800/80 rounded-2xl bg-gradient-to-br from-slate-900/90 via-slate-900/50 to-slate-950/90 shadow-2xl backdrop-blur-xl">
                         <div className="relative p-6">
-                            <SectionLabel>Available deployments</SectionLabel>
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                                <SectionLabel>Available deployments</SectionLabel>
+                                {availableDeployments.length > 0 && (
+                                    <Badge tone="success" size="sm">{availableDeployments.length} deployment{availableDeployments.length === 1 ? '' : 's'}</Badge>
+                                )}
+                            </div>
                             {!availableDeployments.length ? (
                                 <EmptyState
                                     className="bg-slate-900/40 border border-slate-800/80 rounded-2xl backdrop-blur-sm mt-4"
@@ -482,28 +598,45 @@ export default function OptimizationClusterOverview({ onNavigate, onNavigateBack
                                 />
                             ) : (
                                 <div className="mt-2 space-y-4">
-                                    {Object.entries(deploymentGroups).map(([namespace, items]) => (
-                                        <article key={namespace}>
-                                            <div className="flex flex-wrap items-center justify-between gap-2">
-                                                <h3 className="font-mono text-sm text-slate-200">{namespace}</h3>
-                                                <Badge tone="success" size="sm">{items.length} deployment{items.length === 1 ? '' : 's'}</Badge>
-                                            </div>
-                                            <div className="mt-2 overflow-x-auto rounded-xl border border-slate-800/60">
-                                                <table className="w-full min-w-[40rem] text-left text-sm">
-                                                    <thead className="bg-slate-950/60 text-slate-400">
-                                                        <tr>
-                                                            <th className="px-5 py-3 text-[10px] font-semibold uppercase tracking-wider">Deployment</th>
-                                                            <th className="px-5 py-3 text-[10px] font-semibold uppercase tracking-wider">Status</th>
-                                                            <th className="px-5 py-3 text-[10px] font-semibold uppercase tracking-wider">Replicas</th>
-                                                            <th className="px-5 py-3 text-[10px] font-semibold uppercase tracking-wider">Endpoint</th>
-                                                        </tr>
-                                                    </thead>
-                                                    <tbody className="divide-y divide-slate-800/70">
-                                                        {items.map((deployment) => {
+                                    {!monitoringStackReady && (
+                                        <p role="status" className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-sm text-amber-300">
+                                            The cluster monitoring stack is not installed, so deployment metrics cannot be scraped yet.
+                                            Install it from the cluster Observability panel before enabling deployment monitoring.
+                                        </p>
+                                    )}
+                                    {monitoringError && (
+                                        <p role="alert" className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-sm text-rose-400">
+                                            {monitoringError}
+                                        </p>
+                                    )}
+                                    {linksError && (
+                                        <p role="alert" className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-sm text-rose-400">
+                                            {linksError}
+                                        </p>
+                                    )}
+                                    <div className="overflow-x-auto rounded-xl border border-slate-800/60">
+                                        <table className="w-full min-w-[58rem] text-left text-sm">
+                                            <thead className="bg-slate-950/60 text-slate-400">
+                                                <tr>
+                                                    <th className="px-5 py-3 text-[10px] font-semibold uppercase tracking-wider">Deployment</th>
+                                                    <th className="px-5 py-3 text-[10px] font-semibold uppercase tracking-wider">Namespace</th>
+                                                    <th className="px-5 py-3 text-[10px] font-semibold uppercase tracking-wider">Status</th>
+                                                    <th className="px-5 py-3 text-[10px] font-semibold uppercase tracking-wider">Replicas</th>
+                                                    <th className="px-5 py-3 text-[10px] font-semibold uppercase tracking-wider">Endpoint</th>
+                                                    <th className="px-5 py-3 text-[10px] font-semibold uppercase tracking-wider">Monitoring</th>
+                                                </tr>
+                                            </thead>
+                                            <tbody className="divide-y divide-slate-800/70">
+                                                        {availableDeployments.map((deployment) => {
                                                             const chip = deploymentChip(deployment.status);
+                                                            const mon = monitoringByDeployment[`${deployment.run_id}-${deployment.case_id}`] || {};
+                                                            const monChip = monitoringChip(mon.status);
+                                                            const actionKey = `${deployment.run_id}:${deployment.case_id}:`;
+                                                            const installingEnabled = monitoringStackReady && mon.status !== 'enabled';
                                                             return (
                                                                 <tr key={`${deployment.run_id}-${deployment.case_id}`} className="transition-colors hover:bg-slate-800/40">
                                                                     <td className="px-5 py-3 font-mono text-xs text-slate-200">{deployment.name || deployment.guide || '—'}</td>
+                                                                    <td className="px-5 py-3 font-mono text-xs text-slate-400">{deployment.namespace || '—'}</td>
                                                                     <td className="px-5 py-3"><StatusChip status={chip.status} label={chip.label} /></td>
                                                                     <td className="px-5 py-3 text-slate-400">{deployment.replicas ?? '—'}</td>
                                                                     <td className="px-5 py-3">
@@ -524,14 +657,114 @@ export default function OptimizationClusterOverview({ onNavigate, onNavigateBack
                                                                             <span className="text-slate-500">—</span>
                                                                         )}
                                                                     </td>
+                                                                    <td className="px-5 py-3">
+                                                                        <div className="relative inline-block">
+                                                                                <button
+                                                                                    type="button"
+                                                                                    onClick={(event) => {
+                                                                                        const rect = event.currentTarget.getBoundingClientRect();
+                                                                                        setOpenMonitoringMenu((current) => (current?.key === actionKey ? null : { key: actionKey, top: rect.bottom, right: window.innerWidth - rect.right }));
+                                                                                    }}
+                                                                                    disabled={!!monitoringAction || !!openingLink}
+                                                                                    className={`inline-flex w-40 items-center gap-1.5 rounded border px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${MONITORING_TONE_CLASSES[monChip.status] || MONITORING_TONE_CLASSES.neutral}`}
+                                                                                    aria-haspopup="menu"
+                                                                                    aria-expanded={openMonitoringMenu?.key === actionKey}
+                                                                                >
+                                                                                    <span className="w-1.5 h-1.5 rounded-full bg-current shrink-0" aria-hidden="true" />
+                                                                                    <span className="flex-1 whitespace-nowrap text-left">{monChip.label}</span>
+                                                                                    {monitoringAction.startsWith(actionKey) || openingLink ? <Loader2 size={12} className="animate-spin opacity-70" /> : <ChevronDown size={12} className="opacity-70" />}
+                                                                                </button>
+                                                                                {openMonitoringMenu?.key === actionKey && createPortal(
+                                                                                    <>
+                                                                                        <div className="fixed inset-0 z-[290]" onClick={() => setOpenMonitoringMenu(null)} />
+                                                                                        <div className="fixed z-[300] w-44 overflow-hidden rounded-lg border border-slate-700/70 bg-slate-900 shadow-xl" style={{ top: openMonitoringMenu.top + 6, right: openMonitoringMenu.right }} role="menu">
+                                                                                            {mon.status === 'enabled' && (
+                                                                                                <>
+                                                                                                    <MonitoringMenuItem
+                                                                                                        onClick={() => { setOpenMonitoringMenu(null); openStackLink('grafana', deployment); }}
+                                                                                                        disabled={!!openingLink}
+                                                                                                        icon={<BarChart3 size={14} className="shrink-0 text-blue-300" />}
+                                                                                                        label="Open Grafana"
+                                                                                                    />
+                                                                                                    <MonitoringMenuItem
+                                                                                                        onClick={() => { setOpenMonitoringMenu(null); openStackLink('prometheus', deployment); }}
+                                                                                                        disabled={!!openingLink}
+                                                                                                        icon={<Activity size={14} className="shrink-0 text-orange-300" />}
+                                                                                                        label="Open Prometheus"
+                                                                                                    />
+                                                                                                    <div className="h-px bg-slate-700/70" />
+                                                                                                    <MonitoringMenuItem
+                                                                                                        onClick={() => {
+                                                                                                            setOpenMonitoringMenu(null);
+                                                                                                            onNavigate?.('cluster-monitoring-stack', {
+                                                                                                                clusterId: selectedId,
+                                                                                                                profileDeployment: {
+                                                                                                                    run_id: deployment.run_id,
+                                                                                                                    case_id: deployment.case_id,
+                                                                                                                    name: deployment.name || deployment.guide || '—',
+                                                                                                                    namespace: deployment.namespace,
+                                                                                                                },
+                                                                                                            });
+                                                                                                        }}
+                                                                                                        disabled={!!openingLink}
+                                                                                                        icon={<GitBranch size={14} className="shrink-0 text-violet-300" />}
+                                                                                                        label="Profiling"
+                                                                                                    />
+                                                                                                    <div className="h-px bg-slate-700/70" />
+                                                                                                    <MonitoringMenuItem
+                                                                                                        onClick={() => { setOpenMonitoringMenu(null); runMonitoringAction(deployment, 'disable'); }}
+                                                                                                        disabled={!!monitoringAction}
+                                                                                                        icon={<Pause size={14} className="shrink-0 text-slate-300" />}
+                                                                                                        label="Disable"
+                                                                                                    />
+                                                                                                    <div className="h-px bg-slate-700/70" />
+                                                                                                    <MonitoringMenuItem
+                                                                                                        onClick={() => { setOpenMonitoringMenu(null); runMonitoringAction(deployment, 'uninstall'); }}
+                                                                                                        disabled={!!monitoringAction}
+                                                                                                        icon={<Trash2 size={14} className="shrink-0 text-rose-400" />}
+                                                                                                        label="Uninstall"
+                                                                                                        danger
+                                                                                                    />
+                                                                                                </>
+                                                                                            )}
+                                                                                            {mon.status === 'disabled' && (
+                                                                                                <>
+                                                                                                    <MonitoringMenuItem
+                                                                                                        onClick={() => { setOpenMonitoringMenu(null); runMonitoringAction(deployment, 'enable'); }}
+                                                                                                        disabled={!installingEnabled || !!monitoringAction}
+                                                                                                        icon={<Play size={14} className="shrink-0 text-emerald-400" />}
+                                                                                                        label="Enable"
+                                                                                                    />
+                                                                                                    <div className="h-px bg-slate-700/70" />
+                                                                                                    <MonitoringMenuItem
+                                                                                                        onClick={() => { setOpenMonitoringMenu(null); runMonitoringAction(deployment, 'uninstall'); }}
+                                                                                                        disabled={!!monitoringAction}
+                                                                                                        icon={<Trash2 size={14} className="shrink-0 text-rose-400" />}
+                                                                                                        label="Uninstall"
+                                                                                                        danger
+                                                                                                    />
+                                                                                                </>
+                                                                                            )}
+                                                                                            {mon.status !== 'enabled' && mon.status !== 'disabled' && (
+                                                                                                <MonitoringMenuItem
+                                                                                                    onClick={() => { setOpenMonitoringMenu(null); runMonitoringAction(deployment, 'install'); }}
+                                                                                                    disabled={!installingEnabled || !!monitoringAction}
+                                                                                                    icon={<Rocket size={14} className="shrink-0 text-cyan-400" />}
+                                                                                                    label="Install"
+                                                                                                />
+                                                                                            )}
+                                                                                        </div>
+                                                                                    </>,
+                                                                                    document.body
+                                                                                )}
+                                                                            </div>
+                                                                    </td>
                                                                 </tr>
                                                             );
                                                         })}
                                                     </tbody>
                                                 </table>
                                             </div>
-                                        </article>
-                                    ))}
                                 </div>
                             )}
                         </div>

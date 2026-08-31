@@ -27,6 +27,8 @@ import {
 import { Badge, Button, EmptyState, Input, Label, LoadingState, SectionLabel, Select, WellLitHeader } from '../ui';
 import { cn } from '../../utils/cn';
 import { AcceleratorObservabilityPanel } from './AcceleratorObservabilityPanel';
+import { DeploymentObservabilityPanel } from './DeploymentObservabilityPanel';
+import { DeploymentProfilingPanel } from './DeploymentProfilingPanel';
 import { ClusterStackComponentTable } from './ClusterStackComponentTable';
 import { ClusterStackOperationProgress } from './ClusterStackOperationProgress';
 import { ClusterStackSummary } from './ClusterStackSummary';
@@ -43,7 +45,7 @@ const SERVICE_TABS = [
     { value: 'deployment', label: 'Deployments', icon: Rocket },
 ];
 
-export default function ClusterMonitoringStackDashboard({ onNavigateBack, onToggleMobileNav, initialClusterId }) {
+export default function ClusterMonitoringStackDashboard({ onNavigateBack, onToggleMobileNav, initialClusterId, initialProfileDeployment }) {
     const [namespaceInput, setNamespaceInput] = useState(DEFAULT_NAMESPACE);
     const [namespace, setNamespace] = useState(DEFAULT_NAMESPACE);
     const [clusters, setClusters] = useState([]);
@@ -52,6 +54,7 @@ export default function ClusterMonitoringStackDashboard({ onNavigateBack, onTogg
     const [installOpen, setInstallOpen] = useState(false);
     const [reinstallMode, setReinstallMode] = useState(false);
     const [activeServiceTab, setActiveServiceTab] = useState('cluster');
+    const [profilingDeployment, setProfilingDeployment] = useState(null);
     const [operation, setOperation] = useState(null);
     const [operationError, setOperationError] = useState(null);
     const [installSuccess, setInstallSuccess] = useState(null);
@@ -64,6 +67,13 @@ export default function ClusterMonitoringStackDashboard({ onNavigateBack, onTogg
     const snapshotOperationId = snapshot?.active_operation_id;
     const operationId = operation?.operation_id
         || (snapshotOperationId !== completedOperationId ? snapshotOperationId : null);
+
+    useEffect(() => {
+        if (initialProfileDeployment) {
+            setActiveServiceTab('deployment');
+            setProfilingDeployment(initialProfileDeployment);
+        }
+    }, [initialProfileDeployment]);
 
     useEffect(() => {
         if (!operationId || !ACTIVE_OPERATION_STATUSES.has(operation?.status || 'running')) return undefined;
@@ -225,7 +235,7 @@ export default function ClusterMonitoringStackDashboard({ onNavigateBack, onTogg
 
             <WellLitHeader
                 pageTitle="Observability"
-                badgeLabel="Cluster operator"
+                badgeLabel=""
                 onNavigateBack={onNavigateBack}
                 onToggleMobileNav={onToggleMobileNav}
                 extraActions={(
@@ -585,13 +595,18 @@ export default function ClusterMonitoringStackDashboard({ onNavigateBack, onTogg
                 )}
 
                 {activeServiceTab === 'deployment' && (
-                    <div className="relative overflow-hidden rounded-2xl border border-dashed border-slate-700/80 bg-slate-900/50 p-6 shadow-xl">
-                        <EmptyState
-                            icon={<Boxes className="h-10 w-10" />}
-                            title="Deployment monitoring is planned"
-                            message="Per-namespace llm-d guide instances, monitor resources, scrape targets, and role metrics will be available in a future release."
+                    profilingDeployment ? (
+                        <DeploymentProfilingPanel
+                            clusterId={clusterId}
+                            deployment={profilingDeployment}
+                            onBack={() => setProfilingDeployment(null)}
                         />
-                    </div>
+                    ) : (
+                        <DeploymentObservabilityPanel
+                            clusterId={clusterId}
+                            onOpenProfiling={setProfilingDeployment}
+                        />
+                    )
                 )}
             </main>
 

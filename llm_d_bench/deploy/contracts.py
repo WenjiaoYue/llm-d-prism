@@ -251,6 +251,7 @@ class DeploymentExecution(BaseModel):
     status: DeploymentStatus
     artifact: DeploymentArtifact
     endpoint: DeploymentEndpoint | None = None
+    forwarded_endpoint: str | None = None
     namespace: str | None = None
     configuration_artifacts: list[ConfigurationArtifact] = Field(min_length=1)
     resource_snapshot: VersionedPayload | None = None

@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, ClassVar
 from urllib.parse import urlparse
 
-from ..errors import SimulationConfigurationError
+from ..errors import SimulationConfigurationError, SimulationError
 from ..models import (
     ArtifactRecord,
     BackendAvailability,
@@ -79,6 +79,7 @@ class Backend(ABC):
     trace_formats: ClassVar[list[str]]
     capabilities: ClassVar[dict[str, Any]]
     scenarios: ClassVar[list[ScenarioDescriptor]] = SCENARIOS
+    tolerate_timeout: ClassVar[bool] = False
 
     async def validate(self, task: SimulationTask) -> None:
         options = task.simulation.backend_options
@@ -155,6 +156,30 @@ class Backend(ABC):
             count *= int(task.simulation.backend_options.get("num_profile_runs", 1))
         return count
 
+    def arrival_schedule_seconds(self, task: SimulationTask) -> list[float]:
+        """Simulation-relative arrival times for every request the trace schedules
+        within the replay window, independent of whether each request completed.
+
+        Returns an empty list when the trace is unavailable so callers can fall
+        back to per-request records.
+        """
+        trace = task.prompt.trace
+        try:
+            resolved = trace_registry.resolve(trace.path, trace.format)
+            end_seconds = (
+                trace.end_seconds
+                if trace.end_seconds is not None
+                else trace.start_seconds + task.simulation.duration_seconds * trace.synthesis_speedup_ratio
+            )
+            return resolved.arrival_schedule(
+                start_seconds=trace.start_seconds,
+                end_seconds=end_seconds,
+                speedup_ratio=trace.synthesis_speedup_ratio,
+                include_end=self.name == "trace-replayer",
+            )
+        except (OSError, ValueError, TypeError, SimulationError):
+            return []
+
     def completed_request_count(self, task: SimulationTask) -> int:
         return len(self.artifact_records(task, tolerate_incomplete=True))
 
@@ -166,14 +191,30 @@ class Backend(ABC):
     ) -> list[dict[str, Any]]:
         records = self.artifact_records(task, tolerate_incomplete=tolerate_incomplete)
         origin = self.artifact_time_origin(records)
+        schedule = self.arrival_schedule_seconds(task)
+        arrival_seconds = (
+            [origin + value for value in schedule]
+            if schedule
+            else [record.arrived for record in records if record.arrived is not None]
+        )
         return completion_timeline(
             [record.completed for record in records if record.completed is not None],
-            arrival_seconds=[record.arrived for record in records if record.arrived is not None],
+            arrival_seconds=arrival_seconds,
             successful_completion_seconds=[
-                record.completed for record in records if record.completed is not None and record.successful
+                record.completed for record in records if record.completed is not None and not record.failed_issue
             ],
             failed_completion_seconds=[
-                record.completed for record in records if record.completed is not None and not record.successful
+                record.completed for record in records if record.completed is not None and record.failed_issue
+            ],
+            client_timeout_completion_seconds=[
+                record.completed
+                for record in records
+                if record.completed is not None and record.failed_issue and record.status_code is None
+            ],
+            backend_error_completion_seconds=[
+                record.completed
+                for record in records
+                if record.completed is not None and record.failed_issue and record.status_code is not None
             ],
             origin_seconds=origin,
         )
@@ -267,7 +308,7 @@ class Backend(ABC):
                     record.arrived,
                     record.rate_completion,
                     record.rate_tokens,
-                    not record.successful,
+                    record.failed_issue,
                 )
                 for record in records
                 if record.arrived is not None and record.rate_completion is not None
@@ -357,6 +398,8 @@ class Backend(ABC):
         throughput, errors = self.rate_timelines_from_artifacts(task, tolerate_incomplete=True)
         goodput = self.goodput_timeline_from_artifacts(task, tolerate_incomplete=True)
         duration = throughput[-1]["end_seconds"] if throughput else 0
+        records = self.artifact_records(task, tolerate_incomplete=True)
+        origin = self.artifact_time_origin(records)
         completed = sum(point["completed_requests"] for point in throughput)
         output_tokens = sum(point["output_tokens"] for point in throughput)
         successful = sum(point["successful_requests"] for point in completion)
@@ -377,6 +420,7 @@ class Backend(ABC):
             "throughput_timeline": throughput,
             "goodput_timeline": goodput,
             "error_timeline": errors,
+            "timeline_origin_seconds": origin,
             "status_code_breakdown": self.status_code_breakdown_from_artifacts(task, tolerate_incomplete=True),
             "total_requests": total,
             "successful_requests": successful,
@@ -442,6 +486,7 @@ class CommandBackend(Backend):
             command.timeout_seconds,
             context,
             progress_request_counts=lambda: (self.completed_request_count(task), expected_requests),
+            tolerate_timeout=self.tolerate_timeout,
         )
         context.progress(99, "Processing simulation results")
         parsed = await self.parse(task, result, self.backend_version(availability.version))
