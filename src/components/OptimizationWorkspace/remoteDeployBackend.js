@@ -63,6 +63,18 @@ export async function getLocalDeploymentRun(runId) {
     return payload;
 }
 
+export async function getDeploymentExecutions({ status, clusterId } = {}) {
+    const query = new URLSearchParams();
+    if (status) query.set('status', status);
+    if (clusterId) query.set('cluster_id', clusterId);
+    const suffix = query.size ? `?${query.toString()}` : '';
+    const response = await fetch(`/api/v1/deployments/executions${suffix}`);
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(extractError(payload, response));
+    if (!Array.isArray(payload.items)) throw new Error('Deployment execution list response is invalid');
+    return payload.items;
+}
+
 export async function getClusterDeployments(clusterId) {
     const response = await fetch(`/api/v1/deployments/cluster/${encodeURIComponent(clusterId)}`);
     const payload = await response.json().catch(() => []);

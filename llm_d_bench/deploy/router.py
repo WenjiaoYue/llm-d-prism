@@ -14,6 +14,7 @@ from llm_d_bench.deploy.contracts import (
     DeploymentCaseStatus,
     DeploymentRunCreateRequest,
     DeploymentRunStatus,
+    DeploymentStatus,
 )
 from llm_d_bench.deploy.endpoint import (
     DeploymentEndpointResolutionError,
@@ -126,6 +127,43 @@ async def list_deployments(query: str = ""):
 @router.get("/runs")
 async def list_runs(query: str = ""):
     return _list_runs(query)
+
+
+@router.get("/executions")
+async def list_executions(
+    status: DeploymentStatus | None = None,
+    cluster_id: str = "",
+):
+    """List deployment executions without creating endpoint port-forwards."""
+    items: list[dict] = []
+    for run in reversed(_store.list_runs()):
+        if cluster_id and str(run.provenance.get("cluster_server_id") or "") != cluster_id:
+            continue
+        for case in run.cases:
+            if not case.execution_id:
+                continue
+            execution = _store.get_execution(case.execution_id)
+            if execution is None or (status is not None and execution.status != status):
+                continue
+            deployment = _deployment_payload(case, execution)
+            created_at = getattr(execution, "created_at", None) or getattr(run, "created_at", None)
+            items.append({
+                "execution_id": execution.execution_id,
+                "run_id": run.id,
+                "case_id": case.id,
+                "status": execution.status.value,
+                "model": deployment.get("model_name"),
+                "namespace": execution.namespace,
+                "endpoint": execution.endpoint.url if execution.endpoint else None,
+                "forwarded_endpoint": execution.forwarded_endpoint,
+                "guide": case.provider_ref,
+                "cluster_id": execution.provenance.get("cluster_server_id"),
+                "cluster_session_id": execution.provenance.get("cluster_session_id"),
+                "preserve_deployment": bool(execution.provenance.get("preserve_deployment")),
+                "created_at": created_at.isoformat() if hasattr(created_at, "isoformat") else created_at,
+            })
+    items.sort(key=lambda item: str(item.get("created_at") or ""), reverse=True)
+    return {"items": items}
 
 
 @router.get("/cluster/{cluster_id}")

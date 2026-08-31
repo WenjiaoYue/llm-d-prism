@@ -14,6 +14,7 @@ import {
     X,
 } from "lucide-react";
 import { loadConfigurationArtifacts } from "./OptimizationWorkspace/configurationBackend";
+import { getDeploymentExecutions } from "./OptimizationWorkspace/remoteDeployBackend";
 
 const terminalStatuses = new Set(["succeeded", "failed", "cancelled"]);
 const ARTIFACT_KEY = "prism_evaluate_configuration_artifact";
@@ -457,13 +458,12 @@ export default function OptimizationEvaluateWorkspaceV2({ onNavigate }) {
 
     const loadReadyDeployments = async () => {
         try {
-            const payload = await api("/api/v1/evaluate/deployments");
-            const items = payload.items || [];
+            const items = await getDeploymentExecutions({ status: "ready" });
             setReadyDeployments(items);
             setBenchTargetId((current) =>
-                items.some((item) => item.deployment_execution_id === current)
+                items.some((item) => item.execution_id === current)
                     ? current
-                    : items[0]?.deployment_execution_id || "",
+                    : items[0]?.execution_id || "",
             );
         } catch {
             // Non-fatal: the existing-deployment picker just stays empty.
@@ -709,7 +709,7 @@ export default function OptimizationEvaluateWorkspaceV2({ onNavigate }) {
                             <span className="text-[11px] font-medium uppercase tracking-wide text-slate-400">Deployment</span>
                             <select className={inputClass} value={benchTargetId} onChange={(event) => setBenchTargetId(event.target.value)}>
                                 {readyDeployments.map((item) => (
-                                    <option key={item.deployment_execution_id} value={item.deployment_execution_id}>
+                                    <option key={item.execution_id} value={item.execution_id}>
                                         {item.model} · {item.namespace || "default"} · {item.endpoint}
                                     </option>
                                 ))}

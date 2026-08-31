@@ -14,7 +14,6 @@ import sys
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import urlparse
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, HTTPException
@@ -26,7 +25,6 @@ from llm_d_bench.deploy.application import deployment_run_manager
 from llm_d_bench.deploy.contracts import DeployableConfiguration, DeploymentRunCreateRequest, DeploymentStatus, RuntimeBinding
 from llm_d_bench.evaluate.models import EvaluationCreateRequest
 from llm_d_bench.utils.artifacts import configuration_checksum
-from llm_d_bench.utils.kubernetes import PortForwardError, ensure_port_forward
 
 router = APIRouter(prefix="/api/v1/evaluate", tags=["evaluate"])
 _store = deployment_run_manager.store
@@ -1306,6 +1304,24 @@ async def delete_workflow_run(workflow_id: str) -> None:
         raise HTTPException(status_code=404, detail="evaluate workflow run not found")
     if workflow.get("status") not in {"succeeded", "failed", "cancelled"}:
         raise HTTPException(status_code=409, detail="active evaluation must be cancelled before deletion")
+    deployment_run_ids = {
+        deployment_run_id
+        for deployment_run_id in [
+            workflow.get("deployment_run_id"),
+            *(case.get("deployment_run_id") for case in workflow.get("cases", [])),
+        ]
+        if deployment_run_id
+    }
+    for deployment_run_id in deployment_run_ids:
+        if _store.get_run(deployment_run_id) is None:
+            continue
+        try:
+            await deployment_run_manager.worker_for_run(deployment_run_id).delete_run(deployment_run_id)
+        except ValueError as error:
+            raise HTTPException(
+                status_code=409,
+                detail=f"deployment {deployment_run_id} could not be deleted: {error}",
+            ) from error
     for case in workflow.get("cases", []):
         evaluation_id = case.get("evaluation_run_id")
         if evaluation_id:
@@ -1350,81 +1366,6 @@ async def reconcile_evaluate_runs() -> None:
             _save(workflow)
             continue
         _workflow_tasks[workflow["id"]] = asyncio.create_task(_execute_workflow(workflow["id"]))
-
-
-@router.get("/deployments")
-async def list_ready_deployments() -> dict:
-    """Ready deployments and their local OpenAI-compatible Model APIs."""
-    candidates = []
-    for run in _store.list_runs():
-        for case in run.cases:
-            if not case.execution_id:
-                continue
-            execution = _store.get_execution(case.execution_id)
-            if execution is None or execution.status != DeploymentStatus.READY or execution.endpoint is None:
-                continue
-            created_at = getattr(run, "created_at", None)
-            candidates.append((execution, {
-                "deployment_execution_id": case.execution_id,
-                "deployment_run_id": run.id,
-                "model": _execution_model(execution),
-                "namespace": execution.namespace,
-                "endpoint": execution.endpoint.url,
-                "internal_endpoint": execution.endpoint.url,
-                "local_endpoint": None,
-                "public_endpoint": None,
-                "model_api_url": None,
-                "models_api_url": None,
-                "guide": case.provider_ref,
-                "deployment_status": execution.status.value,
-                "preserve_deployment": bool(execution.provenance.get("preserve_deployment")),
-                "cluster_session_id": execution.provenance.get("cluster_session_id"),
-                "created_at": created_at.isoformat() if hasattr(created_at, "isoformat") else created_at,
-            }))
-
-    async def add_model_api(execution, item: dict) -> dict:
-        try:
-            parsed = urlparse(execution.endpoint.url)
-            service = (parsed.hostname or "").split(".", 1)[0]
-            remote_port = parsed.port
-            session_id = execution.provenance.get("cluster_session_id")
-            if not execution.namespace or not service or not remote_port or not session_id:
-                item["port_forward"] = {
-                    "status": "unavailable",
-                    "error": "deployment endpoint is missing namespace, service, port, or cluster session",
-                }
-                return item
-            environment = deployment_runtime_overrides(session_id)
-            public_host = os.environ.get("PRISM_MODEL_API_PUBLIC_HOST", "").strip()
-            forward = await ensure_port_forward(
-                execution.namespace,
-                service,
-                remote_port,
-                address="0.0.0.0" if public_host else None,
-                env=environment,
-                cluster_id=execution.provenance.get("cluster_server_id"),
-                session_id=session_id,
-            )
-            local_endpoint = f"http://127.0.0.1:{forward.local_port}"
-            model_endpoint = f"http://{public_host}:{forward.local_port}" if public_host else local_endpoint
-            item.update(
-                local_endpoint=local_endpoint,
-                public_endpoint=model_endpoint if public_host else None,
-                model_api_url=f"{model_endpoint}/v1/chat/completions",
-                models_api_url=f"{model_endpoint}/v1/models",
-                port_forward={
-                    "status": "ready",
-                    "id": forward.id,
-                    "local_port": forward.local_port,
-                },
-            )
-        except (FileNotFoundError, OSError, PortForwardError, ValueError) as error:
-            item["port_forward"] = {"status": "error", "error": str(error)}
-        return item
-
-    items = await asyncio.gather(*(add_model_api(execution, item) for execution, item in candidates))
-    items.sort(key=lambda item: str(item.get("created_at") or ""), reverse=True)
-    return {"items": items}
 
 
 @router.get("/runs")
