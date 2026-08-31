@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import UTC, datetime
+from pathlib import Path
 
 from fastapi import APIRouter, File, Form, Query, Response, UploadFile
 
@@ -98,6 +99,17 @@ async def overview(
         fetched_at=datetime.now(UTC).isoformat(),
         kubernetes=KubernetesSummary.model_validate(kubernetes),
     )
+
+
+@router.get("/model-secrets")
+async def model_secrets(
+    cluster_id: str = Query(..., alias="clusterId", min_length=1, max_length=128),
+) -> dict[str, object]:
+    cluster = registry.require_cluster(cluster_id)
+    return {
+        "hostManagedAvailable": (Path.home() / ".cache" / "huggingface" / "token").is_file(),
+        "items": await service.list_model_secrets(cluster),
+    }
 
 
 @legacy_router.get("/sessions/{session_id}")

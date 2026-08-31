@@ -31,16 +31,14 @@ import { clusterSessionKubeconfig } from './clusterSession.ts';
 
 export const deployRouter = express.Router();
 
-const HOME = process.env.HOME || '/home/sdp';
+const HOME = process.env.HOME || '';
 
 // Adapter configuration (overridable via env).
-const OB_BIN =
-    process.env.OPTIMALBENCH_BIN ||
-    '/home/sdp/wenjiao/8_5/OptimalBench/.venv/bin/llm-d-bench';
+const OB_BIN = process.env.OPTIMALBENCH_BIN || 'llm-d-bench';
 const OB_API = (process.env.OPTIMALBENCH_API || 'http://127.0.0.1:8080').replace(/\/$/, '');
 const KUBECONFIG = process.env.OPTIMALBENCH_KUBECONFIG || `${HOME}/.kube/config`;
-const LLM_D_ROOT = process.env.LLM_D_ROOT || '/root/wenxin/llm-d';
-const CLUSTER_NO_PROXY = '10.165.115.123,localhost,127.0.0.1,.svc,10.0.0.0/8';
+const LLM_D_ROOT = process.env.LLM_D_ROOT || '';
+const CLUSTER_NO_PROXY = process.env.PRISM_CLUSTER_NO_PROXY || 'localhost,127.0.0.1,.svc,.cluster.local';
 
 // The single known-good config this PoC deploys.
 const KNOWN_GOOD = {

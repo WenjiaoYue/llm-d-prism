@@ -123,6 +123,20 @@ class DeploymentContract(BaseModel):
     endpoint: DeploymentEndpointContract
 
 
+class ModelSecretConfiguration(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    mode: Literal["host", "existing-secret"] = "host"
+    source_namespace: str | None = Field(default=None, alias="sourceNamespace")
+    source_name: str | None = Field(default=None, alias="sourceName")
+
+    @model_validator(mode="after")
+    def existing_secret_has_source(self) -> ModelSecretConfiguration:
+        if self.mode == "existing-secret" and (not self.source_namespace or not self.source_name):
+            raise ValueError("existing-secret mode requires sourceNamespace and sourceName")
+        return self
+
+
 class RenderOptions(BaseModel):
     format: Literal["manifest"]
     guide_ref: str = Field(min_length=1)
@@ -131,6 +145,7 @@ class RenderOptions(BaseModel):
     rendered_manifest: str = Field(min_length=1)
     cluster_ref: ClusterReference
     deployment: DeploymentContract
+    model_secret: ModelSecretConfiguration = Field(default_factory=ModelSecretConfiguration, alias="modelSecret")
 
     @model_validator(mode="after")
     def source_matches_provider(self) -> RenderOptions:

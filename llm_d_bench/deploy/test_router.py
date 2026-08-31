@@ -1,5 +1,6 @@
 """Tests for the public deployment query API."""
 
+import asyncio
 import importlib
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -9,6 +10,32 @@ import pytest
 from llm_d_bench.deploy.contracts import DeploymentCaseStatus, DeploymentStatus
 
 router = importlib.import_module("llm_d_bench.deploy.router")
+
+
+@pytest.mark.asyncio
+async def test_deployment_run_scheduling_is_idempotent():
+    from llm_d_bench.deploy.application import DeploymentRunManager
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+    calls = 0
+
+    class Worker:
+        async def execute_run(self, run_id):
+            nonlocal calls
+            assert run_id == "run-1"
+            calls += 1
+            started.set()
+            await release.wait()
+
+    manager = DeploymentRunManager(store=SimpleNamespace())
+    worker = Worker()
+    manager._schedule_run("run-1", worker)
+    manager._schedule_run("run-1", worker)
+    await started.wait()
+    assert calls == 1
+    release.set()
+    await manager._run_tasks["run-1"]
 
 
 def _execution(execution_id: str, status: DeploymentStatus):

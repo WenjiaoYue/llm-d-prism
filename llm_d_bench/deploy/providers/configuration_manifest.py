@@ -109,11 +109,29 @@ class ConfigurationManifestAdapter:
             raise RuntimeError((stderr or stdout or "namespace creation failed").strip())
         manifest = Path(artifact.manifest_ref or "").read_text(encoding="utf-8")
         if "name: llm-d-hf-token" in manifest:
-            create_secret = getattr(self._runner, "create_model_secret", None)
-            token_file = Path.home() / ".cache" / "huggingface" / "token"
-            if not callable(create_secret) or not token_file.is_file():
-                raise RuntimeError("deployment manifest requires llm-d-hf-token but no host Hugging Face token is available")
-            await create_secret(namespace, token_file)
+            policy = execution_context.get("deployment_policy") or {}
+            model_secret = policy.get("model_secret") or {"mode": "host"}
+            if model_secret.get("mode") == "existing-secret":
+                copy_secret = getattr(self._runner, "copy_model_secret", None)
+                source_namespace = str(model_secret.get("sourceNamespace") or "")
+                source_name = str(model_secret.get("sourceName") or "")
+                if not callable(copy_secret) or not source_namespace or not source_name:
+                    raise RuntimeError("existing model Secret source is not configured")
+                await copy_secret(namespace, source_namespace, source_name)
+            else:
+                create_secret = getattr(self._runner, "create_model_secret", None)
+                token_file = Path.home() / ".cache" / "huggingface" / "token"
+                if not callable(create_secret) or not token_file.is_file():
+                    raise RuntimeError(
+                        "deployment requires a model token; select an existing Kubernetes Secret or configure a host token"
+                    )
+                await create_secret(namespace, token_file)
+        if artifact.guide_id == "pd-disaggregation":
+            # The published manifest contains the P/D model servers and decode
+            # sidecar, but the router is a Helm release. Preserve the exact
+            # manifest while delegating orchestration to the P/D adapter so
+            # requests enter through EPP instead of bypassing prefill on 8200.
+            return await self._delegate.deploy(artifact, execution_context)
         status, stdout, stderr = await self._runner([
             "kubectl", "apply", "--namespace", namespace, "--filename", artifact.manifest_ref or ""
         ])
@@ -124,6 +142,8 @@ class ConfigurationManifestAdapter:
     async def readiness(self, execution: dict[str, Any]) -> ValidationResult:
         artifact = execution.get("_artifact")
         if not isinstance(artifact, GuideDeploymentArtifact) or not artifact.deployment_contract:
+            return await self._delegate.readiness(execution)
+        if artifact.guide_id == "pd-disaggregation":
             return await self._delegate.readiness(execution)
         namespace = self._namespace(execution)
         for name in artifact.deployment_contract["readinessDeployments"]:
@@ -143,6 +163,8 @@ class ConfigurationManifestAdapter:
         artifact = execution.get("_artifact")
         if not isinstance(artifact, GuideDeploymentArtifact) or not artifact.deployment_contract:
             return await self._delegate.diagnostics(execution)
+        if artifact.guide_id == "pd-disaggregation":
+            return await self._delegate.diagnostics(execution)
         namespace = self._namespace(execution)
         async def capture(arguments: list[str]) -> str:
             status, stdout, stderr = await self._runner(arguments)
@@ -160,6 +182,8 @@ class ConfigurationManifestAdapter:
     async def stop(self, execution, artifact):
         if not artifact.deployment_contract:
             return await self._delegate.stop(execution, artifact)
+        if artifact.guide_id == "pd-disaggregation":
+            return await self._delegate.stop(execution, artifact)
         namespace = self._namespace(execution)
         results = [await self._runner(["kubectl", "scale", f"deployment/{name}", "--namespace", namespace, "--replicas=0"])
                    for name in artifact.deployment_contract["readinessDeployments"]]
@@ -170,6 +194,8 @@ class ConfigurationManifestAdapter:
 
     async def cleanup(self, execution, artifact, *, force: bool = False):
         if not artifact.deployment_contract:
+            return await self._delegate.cleanup(execution, artifact, force=force)
+        if artifact.guide_id == "pd-disaggregation":
             return await self._delegate.cleanup(execution, artifact, force=force)
         namespace = self._namespace(execution)
         status, stdout, stderr = await self._runner([

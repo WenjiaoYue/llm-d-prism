@@ -16,6 +16,17 @@ class BenchmarkSpec(BaseModel):
     workload: str = Field(default="sanity_random.yaml", pattern=r"^[A-Za-z0-9._-]+$")
     parallelism: int = Field(default=1, ge=1, le=32)
     wait_timeout_seconds: int = Field(default=7200, ge=1, le=14400)
+    accelerator_profile: str | None = Field(
+        default=None, max_length=253, pattern=r"^[a-z0-9]([-.a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-.a-z0-9]*[a-z0-9])?)+$"
+    )
+    storage_class_name: str | None = Field(
+        default=None, max_length=253, pattern=r"^[a-z0-9]([-.a-z0-9]*[a-z0-9])?$"
+    )
+
+
+class BenchmarkSource(BaseModel):
+    repository: str = Field(min_length=1, max_length=500, pattern=r"^https://[^\s@]+$")
+    revision: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
 
 
 class BenchmarkPlan(BaseModel):
@@ -30,6 +41,7 @@ class EvaluationCreateRequest(BaseModel):
     name: str = Field(default="Evaluation", min_length=1, max_length=200)
     cluster_session_id: str = Field(min_length=36, max_length=36)
     runtime: RuntimeSpec = Field(default_factory=RuntimeSpec)
+    benchmark_source: BenchmarkSource | None = None
     benchmark_plans: list[BenchmarkPlan] = Field(min_length=1, max_length=50)
 
     @model_validator(mode="after")

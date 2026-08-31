@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import re
+import shutil
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -76,17 +77,10 @@ def _run_git(cwd: Path, *arguments: str) -> None:
 
 
 DEFAULT_RUNTIME_ENVIRONMENT = {
-    "LLM_D_ROOT": "/root/wenxin/llm-d",
-    "LLM_D_BENCH_KUBECTL_PATH": "/usr/local/bin/kubectl",
-    "LLM_D_BENCH_HELM_PATH": "/usr/local/bin/helm",
-    "LLM_D_BENCH_DOCKER_PATH": "/usr/bin/docker",
     "LLM_D_BENCH_NAMESPACE_PREFIX": "llmd-",
     "LLM_D_BENCH_READINESS_TIMEOUT_SECONDS": "900",
     "LLM_D_BENCH_KUBECTL_TIMEOUT_SECONDS": "300",
     "LLM_D_BENCH_RETAIN_NAMESPACE_ON_FAILURE": "true",
-    "HTTP_PROXY": "http://proxy.ims.intel.com:911",
-    "HTTPS_PROXY": "http://proxy.ims.intel.com:911",
-    "NO_PROXY": "intel.com,.intel.com,localhost,127.0.0.1",
 }
 
 
@@ -138,16 +132,19 @@ class RuntimeEnvironment:
 
     @classmethod
     def from_environment(cls, environ: Mapping[str, str] | None = None) -> RuntimeEnvironment | None:
-        values = {**DEFAULT_RUNTIME_ENVIRONMENT, **(os.environ if environ is None else environ)}
+        values = {**DEFAULT_RUNTIME_ENVIRONMENT, **os.environ, **(environ or {})}
         if values.get("LLM_D_BENCH_DEPLOY_RUNTIME_ENABLED", "true").lower() in {"0", "false", "no"}:
             return None
 
-        manifest_root = Path(values["LLM_D_ROOT"]).resolve()
-        kubectl_path = Path(values["LLM_D_BENCH_KUBECTL_PATH"]).resolve()
-        if not kubectl_path.is_absolute() or not kubectl_path.is_file() or not os.access(kubectl_path, os.X_OK):
-            raise RuntimeConfigurationError("LLM_D_BENCH_KUBECTL_PATH must be an executable absolute path")
-        helm_path = _optional_executable_file(values, "LLM_D_BENCH_HELM_PATH")
-        docker_path = _optional_executable_file(values, "LLM_D_BENCH_DOCKER_PATH")
+        manifest_root_value = values.get("LLM_D_ROOT", "").strip()
+        if not manifest_root_value:
+            raise RuntimeConfigurationError("LLM_D_ROOT must point to an llm-d checkout containing guides/")
+        manifest_root = Path(manifest_root_value).resolve()
+        if not (manifest_root / "guides").is_dir():
+            raise RuntimeConfigurationError("LLM_D_ROOT must point to an llm-d checkout containing guides/")
+        kubectl_path = _required_executable_file(values, "LLM_D_BENCH_KUBECTL_PATH", "kubectl")
+        helm_path = _optional_executable_file(values, "LLM_D_BENCH_HELM_PATH", "helm")
+        docker_path = _optional_executable_file(values, "LLM_D_BENCH_DOCKER_PATH", "docker")
 
         namespace_prefix = values["LLM_D_BENCH_NAMESPACE_PREFIX"]
         if not namespace_prefix.endswith("-") or not namespace_prefix.replace("-", "").isalnum():
@@ -244,6 +241,50 @@ class RestrictedKubectlRunner:
         )
         if apply.returncode != 0:
             raise RuntimeError("host Hugging Face token could not be applied as a Kubernetes Secret")
+
+    async def copy_model_secret(self, namespace: str, source_namespace: str, source_name: str) -> None:
+        if not self.allows_namespace(namespace) or not all(
+            re.fullmatch(r"[a-z0-9]([-a-z0-9.]*[a-z0-9])?", value)
+            for value in (source_namespace, source_name)
+        ):
+            raise RuntimeConfigurationError("model secret source is outside the configured allowlist")
+        read = await spawn(
+            [str(self._kubectl_path), "get", "secret", source_name, "--namespace", source_namespace, "--output=json"],
+            env=self._environment,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await read.communicate()
+        if read.returncode != 0:
+            self._record_evidence(["kubectl", "get", "secret"], read.returncode, _redact_output(stderr))
+            raise RuntimeError(f"model Secret {source_namespace}/{source_name} is not accessible")
+        try:
+            token = json.loads(stdout).get("data", {}).get("HF_TOKEN")
+        except (AttributeError, json.JSONDecodeError) as error:
+            raise RuntimeError("model Secret response is invalid") from error
+        if not isinstance(token, str) or not token:
+            raise RuntimeError(f"model Secret {source_namespace}/{source_name} does not contain HF_TOKEN")
+        secret = json.dumps({
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "metadata": {"name": "llm-d-hf-token", "namespace": namespace},
+            "type": "Opaque",
+            "data": {"HF_TOKEN": token},
+        }).encode()
+        apply = await spawn(
+            [str(self._kubectl_path), "apply", "--namespace", namespace, "--filename=-"],
+            env=self._environment,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        apply_stdout, apply_stderr = await apply.communicate(secret)
+        self._record_evidence(
+            ["kubectl", "apply", "secret"], apply.returncode,
+            f"{_redact_output(apply_stdout)}\n{_redact_output(apply_stderr)}",
+        )
+        if apply.returncode != 0:
+            raise RuntimeError("existing model Secret could not be copied to the deployment namespace")
 
     def _validate(self, command: list[str]) -> None:
         has_kubeconfig = any("=" in item and item.startswith("--kubeconfig") for item in command)
@@ -430,6 +471,10 @@ class RegisteredGuideCommandRunner:
         )
         if apply.returncode != 0:
             raise RuntimeError("host Hugging Face token could not be applied as a Kubernetes Secret")
+
+    async def copy_model_secret(self, namespace: str, source_namespace: str, source_name: str) -> None:
+        await self._kubectl.copy_model_secret(namespace, source_namespace, source_name)
+        self._evidence.extend(self._take_kubectl_evidence())
 
     async def endpoint_smoke_test(self, namespace: str, endpoint_url: str) -> str | None:
         expected_endpoint = f"http://{self._guide.endpoint_service_name}.{namespace}.svc:{self._guide.endpoint_service_port}"
@@ -763,13 +808,25 @@ def _enabled(values: Mapping[str, str], name: str) -> bool:
     return values.get(name, "").lower() in {"1", "true", "yes"}
 
 
-def _optional_executable_file(values: Mapping[str, str], name: str) -> Path | None:
-    value = values.get(name)
+def _optional_executable_file(values: Mapping[str, str], name: str, command: str) -> Path | None:
+    value = values.get(name, "").strip()
+    if not value:
+        value = shutil.which(command, path=values.get("PATH")) or ""
     if not value:
         return None
-    path = Path(value).resolve()
-    if not path.is_absolute() or not path.is_file() or not os.access(path, os.X_OK):
+    configured_path = Path(value)
+    if not configured_path.is_absolute():
         raise RuntimeConfigurationError(f"{name} must be an executable absolute path")
+    path = configured_path.resolve()
+    if not path.is_file() or not os.access(path, os.X_OK):
+        raise RuntimeConfigurationError(f"{name} must be an executable absolute path")
+    return path
+
+
+def _required_executable_file(values: Mapping[str, str], name: str, command: str) -> Path:
+    path = _optional_executable_file(values, name, command)
+    if path is None:
+        raise RuntimeConfigurationError(f"{name} must be configured or {command} must be available on PATH")
     return path
 
 

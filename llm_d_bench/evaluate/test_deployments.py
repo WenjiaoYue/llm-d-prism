@@ -8,6 +8,62 @@ import pytest
 router = importlib.import_module("llm_d_bench.evaluate.router")
 
 
+@pytest.mark.parametrize("preserve_deployment", [False, True])
+def test_failed_benchmark_always_cleans_owned_deployment(preserve_deployment):
+    assert router._should_cleanup_deployment(
+        owns_deployment=True,
+        benchmark_succeeded=False,
+        case={"preserve_deployment": preserve_deployment},
+    )
+
+
+def test_successful_benchmark_keeps_deployment_only_when_requested():
+    assert router._should_cleanup_deployment(
+        owns_deployment=True, benchmark_succeeded=True, case={"preserve_deployment": False}
+    )
+    assert not router._should_cleanup_deployment(
+        owns_deployment=True, benchmark_succeeded=True, case={"preserve_deployment": True}
+    )
+
+
+def test_evaluation_does_not_clean_external_deployment():
+    assert not router._should_cleanup_deployment(
+        owns_deployment=False, benchmark_succeeded=False, case={"preserve_deployment": False}
+    )
+
+
+@pytest.mark.asyncio
+async def test_delete_terminal_endpoint_benchmark_removes_record_and_results(monkeypatch, tmp_path):
+    run_id = "00000000-0000-4000-8000-000000000001"
+    run = {"kind": "benchmark", "id": run_id, "status": "failed"}
+    records = tmp_path / "records"
+    results = tmp_path / "results"
+    records.mkdir()
+    output = results / run_id
+    output.mkdir(parents=True)
+    (records / f"{run_id}.json").write_text("{}", encoding="utf-8")
+    (output / "report.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(router, "_benchmark_directory", records)
+    monkeypatch.setattr(router, "_results_root", results)
+    monkeypatch.setattr(router, "_get", lambda kind, record_id: run if (kind, record_id) == ("benchmark", run_id) else None)
+
+    await router.delete_benchmark_run(run_id)
+
+    assert not (records / f"{run_id}.json").exists()
+    assert not output.exists()
+
+
+@pytest.mark.asyncio
+async def test_delete_active_endpoint_benchmark_is_rejected(monkeypatch):
+    run_id = "00000000-0000-4000-8000-000000000002"
+    monkeypatch.setattr(router, "_get", lambda _kind, _record_id: {"id": run_id, "status": "running"})
+
+    with pytest.raises(router.HTTPException, match="must be cancelled") as raised:
+        await router.delete_benchmark_run(run_id)
+
+    assert raised.value.status_code == 409
+
+
 @pytest.mark.asyncio
 async def test_delete_workflow_deletes_owned_deployments_and_records(monkeypatch, tmp_path):
     workflow = {

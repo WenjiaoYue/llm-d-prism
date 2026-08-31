@@ -204,13 +204,11 @@ function TaskCard({ task, onOpen, onAction }) {
                 </div>
                 <div className="flex items-center gap-2" onClick={(event) => event.stopPropagation()}>
                     {isWorkflow && <button type="button" onClick={onOpen} className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950/50 px-2.5 text-[10px] text-slate-300 hover:border-cyan-500/40 hover:text-cyan-200">Details <ChevronRight className="h-3.5 w-3.5" /></button>}
-                    {isWorkflow && (
-                <div className="flex gap-1">
-                    {["failed", "cancelled"].includes(task.status) && <button title="Retry" onClick={() => onAction(task, "retry")} className="rounded-lg border border-slate-700 p-1.5 text-slate-400 hover:text-emerald-300"><RotateCcw className="h-3.5 w-3.5" /></button>}
+                    <div className="flex gap-1">
+                    {isWorkflow && ["failed", "cancelled"].includes(task.status) && <button title="Retry" onClick={() => onAction(task, "retry")} className="rounded-lg border border-slate-700 p-1.5 text-slate-400 hover:text-emerald-300"><RotateCcw className="h-3.5 w-3.5" /></button>}
                     {!terminalStatuses.has(task.status) && <button title="Cancel" onClick={() => onAction(task, "cancel")} className="rounded-lg border border-slate-700 p-1.5 text-slate-400 hover:text-amber-300"><Square className="h-3.5 w-3.5" /></button>}
                     {terminalStatuses.has(task.status) && <button title="Delete" onClick={() => onAction(task, "delete")} className="rounded-lg border border-slate-700 p-1.5 text-slate-400 hover:text-rose-300"><Trash2 className="h-3.5 w-3.5" /></button>}
                 </div>
-            )}
                 </div>
             </div>
         </article>
@@ -334,9 +332,15 @@ export default function EvaluationDashboard({ onNavigate }) {
         return () => window.clearInterval(timer);
     }, [runs, benchmarkRuns]);
 
-    const tasks = useMemo(() => [...runs, ...benchmarkRuns]
-        .map((task) => ({ ...task, readyDeployments }))
-        .sort((a, b) => new Date(b.created_at || 0) - new Date(a.created_at || 0)), [runs, benchmarkRuns, readyDeployments]);
+    const tasks = useMemo(() => {
+        const workflowBenchmarkIds = new Set(
+            runs.flatMap((run) => (run.cases || []).map((item) => item.evaluation_run_id).filter(Boolean)),
+        );
+        const standaloneBenchmarks = benchmarkRuns.filter((run) => !workflowBenchmarkIds.has(run.id));
+        return [...runs, ...standaloneBenchmarks]
+            .map((task) => ({ ...task, readyDeployments }))
+            .sort((a, b) => new Date(b.created_at || 0) - new Date(a.created_at || 0));
+    }, [runs, benchmarkRuns, readyDeployments]);
     const summary = useMemo(() => ({
         total: tasks.length,
         active: tasks.filter((task) => activeStatuses.has(task.status)).length,
@@ -507,7 +511,9 @@ export default function EvaluationDashboard({ onNavigate }) {
 
     const action = async (run, actionName) => {
         try {
-            await api(`/api/v1/evaluate/workflow-runs/${run.id}${actionName === "delete" ? "" : `/${actionName}`}`, { method: actionName === "delete" ? "DELETE" : "POST" });
+            if (actionName === "delete" && !window.confirm(`Delete ${run.kind === "workflow" ? "evaluation" : "endpoint benchmark"} ${run.id}? This cannot be undone.`)) return;
+            const collection = run.kind === "workflow" ? "workflow-runs" : "runs";
+            await api(`/api/v1/evaluate/${collection}/${run.id}${actionName === "delete" ? "" : `/${actionName}`}`, { method: actionName === "delete" ? "DELETE" : "POST" });
             await loadAll({ quiet: true });
         } catch (nextError) {
             setError(nextError.message);

@@ -218,7 +218,10 @@ class GuideAdapterDeploymentService:
             overrides["_deployment_namespace"] = namespace
             provider_artifact = await adapter.render(definition, overrides)
             artifact = self._deployment_artifact(request, artifact_input, provider_artifact)
-            provider_execution = await adapter.deploy(provider_artifact, {"namespace": namespace})
+            provider_execution = await adapter.deploy(provider_artifact, {
+                "namespace": namespace,
+                "deployment_policy": request.deployment_policy.value,
+            })
             provider_execution["_artifact"] = provider_artifact
             deployment_snapshot = await adapter.diagnostics(provider_execution)
             self._log_archive.append_snapshot(execution_id, "deployed", deployment_snapshot)

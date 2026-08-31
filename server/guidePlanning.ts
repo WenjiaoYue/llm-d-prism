@@ -21,7 +21,6 @@ export const guidePlanningRouter = express.Router();
 const GITHUB_REPOSITORY = process.env.LLM_D_GUIDES_REPOSITORY || 'llm-d/llm-d';
 const GITHUB_REF = process.env.LLM_D_GUIDES_REF || 'main';
 const GITHUB_API = 'https://api.github.com';
-const RAW_GITHUB = 'https://raw.githubusercontent.com';
 const CATALOG_TTL_MS = 5 * 60_000;
 const FALLBACK_PATHS = [
     'guides/optimized-baseline/modelserver/gpu/vllm/base/kustomization.yaml',
@@ -50,21 +49,25 @@ function githubHeaders(): Record<string, string> {
     return headers;
 }
 
-function curlText(url: string): string {
-    const args = ['-fsSL', '--max-time', '30', '-H', 'Accept: application/vnd.github+json', '-H', 'User-Agent: llm-d-prism'];
+function curlText(url: string, accept = 'application/vnd.github+json'): string {
+    const args = ['-fsSL', '--max-time', '30', '-H', `Accept: ${accept}`, '-H', 'User-Agent: llm-d-prism'];
     if (process.env.GITHUB_TOKEN) args.push('-H', `Authorization: Bearer ${process.env.GITHUB_TOKEN}`);
     args.push(url);
     return execFileSync('curl', args, { encoding: 'utf8', timeout: 35_000, stdio: ['ignore', 'pipe', 'ignore'] });
 }
 
-async function fetchText(url: string): Promise<string> {
+async function fetchText(url: string, accept = 'application/vnd.github+json'): Promise<string> {
     try {
-        const response = await fetch(url, { headers: githubHeaders() });
+        const response = await fetch(url, { headers: { ...githubHeaders(), Accept: accept } });
         if (!response.ok) throw Object.assign(new Error(`Official llm-d guide request failed (${response.status})`), { status: response.status });
         return response.text();
     } catch (error) {
-        try { return curlText(url); } catch { throw error; }
+        try { return curlText(url, accept); } catch { throw error; }
     }
+}
+
+function githubContentUrl(repository: string, manifestPath: string, ref: string): string {
+    return `${GITHUB_API}/repos/${repository}/contents/${manifestPath.split('/').map(encodeURIComponent).join('/')}?ref=${encodeURIComponent(ref)}`;
 }
 
 async function loadGuidePaths(): Promise<{ paths: string[]; commit: string }> {
@@ -86,7 +89,9 @@ async function loadGuidePaths(): Promise<{ paths: string[]; commit: string }> {
         return { paths: paths.length ? paths : FALLBACK_PATHS, commit };
     } catch (error) {
         console.warn('[Guide Planning] Using fallback catalog:', error instanceof Error ? error.message : error);
-        const commit = commandOutput('git', ['-C', process.env.LLM_D_ROOT || '/root/wenxin/llm-d', 'rev-parse', 'HEAD']);
+        const llmDRoot = process.env.LLM_D_ROOT;
+        if (!llmDRoot) throw error;
+        const commit = commandOutput('git', ['-C', llmDRoot, 'rev-parse', 'HEAD']);
         if (!/^[0-9a-f]{40}$/.test(commit)) throw error;
         return { paths: FALLBACK_PATHS, commit };
     }
@@ -202,7 +207,12 @@ function clusterProfile(version: JsonRecord, nodes: JsonRecord, deviceClasses: J
         devices: item.spec?.devices || [],
     }));
     const draDevices = slices.flatMap((slice: JsonRecord) =>
-        (slice.devices || []).map((device: JsonRecord) => ({
+        (slice.devices || [])
+        .filter((device: JsonRecord) => (
+            /gpu|xpu/i.test(String(slice.driver || ''))
+            || String(device.attributes?.type?.string || '').toLowerCase() === 'gpu'
+        ))
+        .map((device: JsonRecord) => ({
             name: device.name,
             driver: slice.driver,
             model: device.attributes?.model?.string || device.attributes?.family?.string || null,
@@ -548,7 +558,10 @@ async function loadManifests(guide: string, accelerator: string, modelServer: st
     const selected = matching.filter((item) => variant === '.' ? !item.slice(prefix.length).includes('/') : item.startsWith(`${prefix}${variant}/`));
     const files = await Promise.all(selected.map(async (manifestPath) => ({
         path: manifestPath,
-        content: await fetchText(`${RAW_GITHUB}/${GITHUB_REPOSITORY}/${GITHUB_REF}/${manifestPath}`),
+        content: await fetchText(
+            githubContentUrl(GITHUB_REPOSITORY, manifestPath, cache.commit),
+            'application/vnd.github.raw+json',
+        ),
     })));
     const guidePath = variant === '.' ? prefix.slice(0, -1) : `${prefix}${variant}`;
     const remoteKustomizeUrl = `https://github.com/${GITHUB_REPOSITORY}//${guidePath}?ref=${encodeURIComponent(GITHUB_REF)}`;
@@ -583,14 +596,18 @@ async function loadRemoteManifest(source: JsonRecord): Promise<ManifestSet> {
     const repository = normalizedRepository(String(source.repository || ''));
     const requestedRef = String(source.ref || source.branch || 'main').trim();
     const manifestPath = normalizedRepositoryPath(String(source.path || ''));
-    if (!requestedRef || /[\s\x00-\x1f]/.test(requestedRef)) {
+    const hasInvalidRefCharacter = Array.from(requestedRef)
+        .some((character) => /\s/.test(character) || character.charCodeAt(0) <= 0x1f);
+    if (!requestedRef || hasInvalidRefCharacter) {
         throw Object.assign(new Error('Remote branch/ref is invalid'), { status: 400 });
     }
     const refPayload = JSON.parse(await fetchText(`${GITHUB_API}/repos/${repository}/commits/${encodeURIComponent(requestedRef)}`)) as JsonRecord;
     const commit = String(refPayload.sha || '');
     if (!/^[0-9a-f]{40}$/.test(commit)) throw Object.assign(new Error('Remote branch/ref could not be resolved to a commit'), { status: 404 });
-    const rawUrl = `${RAW_GITHUB}/${repository}/${commit}/${manifestPath}`;
-    const content = await fetchText(rawUrl);
+    const content = await fetchText(
+        githubContentUrl(repository, manifestPath, commit),
+        'application/vnd.github.raw+json',
+    );
     const fileName = path.posix.basename(manifestPath).toLowerCase();
     const kustomizePath = ['kustomization.yaml', 'kustomization.yml'].includes(fileName)
         ? path.posix.dirname(manifestPath)
@@ -608,7 +625,7 @@ async function loadRemoteManifest(source: JsonRecord): Promise<ManifestSet> {
 
 function allowedLocalRoots(): string[] {
     const configured = process.env.PRISM_GUIDE_LOCAL_ROOTS
-        || [process.env.LLM_D_ROOT || '/root/wenxin/llm-d', process.cwd()].join(path.delimiter);
+        || [process.env.LLM_D_ROOT, process.cwd()].filter(Boolean).join(path.delimiter);
     return configured.split(path.delimiter).filter(Boolean).map((item) => path.resolve(item));
 }
 

@@ -145,6 +145,7 @@ def render_configuration(request: RenderRequest) -> RenderResponse:
         "manifestChecksum": text_checksum(rendered_manifest),
         "cluster": request.render.cluster_ref.model_dump(mode="json"),
         "deployment": request.render.deployment.model_dump(mode="json", by_alias=True),
+        "modelSecret": request.render.model_secret.model_dump(mode="json", by_alias=True),
     }
     content["model"] = {key: value for key, value in content["model"].items() if value is not None}
 

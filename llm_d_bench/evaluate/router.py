@@ -23,7 +23,7 @@ from llm_d_bench.cluster import deployment_runtime_overrides, sessions
 from llm_d_bench.configuration.service import get_configuration_artifact
 from llm_d_bench.deploy.application import deployment_run_manager
 from llm_d_bench.deploy.contracts import DeployableConfiguration, DeploymentRunCreateRequest, DeploymentStatus, RuntimeBinding
-from llm_d_bench.evaluate.models import EvaluationCreateRequest
+from llm_d_bench.evaluate.models import BenchmarkSource, EvaluationCreateRequest
 from llm_d_bench.utils.artifacts import configuration_checksum
 
 router = APIRouter(prefix="/api/v1/evaluate", tags=["evaluate"])
@@ -48,9 +48,25 @@ _workflow_directory.mkdir(parents=True, exist_ok=True)
 _tasks: dict[str, asyncio.Task[None]] = {}
 _workflow_tasks: dict[str, asyncio.Task[None]] = {}
 _benchmark_install_lock = asyncio.Lock()
-_BENCHMARK_REPOSITORY = "https://github.com/llm-d/llm-d-benchmark.git"
-_BENCHMARK_REVISION = "87d03da11e057e7eb5acf97f2cc01d79a35c7858"
+_BENCHMARK_REPOSITORY = os.environ.get(
+    "LLM_D_BENCHMARK_REPOSITORY", "https://github.com/llm-d/llm-d-benchmark.git"
+)
+_BENCHMARK_REVISION = os.environ.get(
+    "LLM_D_BENCHMARK_REVISION", "87d03da11e057e7eb5acf97f2cc01d79a35c7858"
+)
 _BENCHMARK_PLANNER = "git+https://github.com/llm-d-incubation/llm-d-planner.git@v0.1.0"
+
+
+@router.get("/benchmark-defaults")
+async def benchmark_defaults() -> dict[str, object]:
+    configured_executable = os.environ.get("LLM_D_BENCHMARK_EXECUTABLE", "").strip()
+    configured_root = os.environ.get("LLM_D_BENCHMARK_ROOT", "").strip()
+    return {
+        "mode": "local-runtime" if configured_executable or shutil.which("llmdbenchmark") else "managed-source",
+        "repository": _BENCHMARK_REPOSITORY,
+        "revision": _BENCHMARK_REVISION,
+        "localRuntimeConfigured": bool(configured_executable or configured_root or shutil.which("llmdbenchmark")),
+    }
 
 
 class EvaluateRunRequest(BaseModel):
@@ -61,9 +77,16 @@ class EvaluateRunRequest(BaseModel):
     workload: str = Field(default="sanity_random.yaml", pattern=r"^[A-Za-z0-9._-]+$")
     parallelism: int = Field(default=1, ge=1, le=32)
     wait_timeout_seconds: int = Field(default=7200, ge=1, le=14400)
+    accelerator_profile: str | None = Field(
+        default=None, max_length=253, pattern=r"^[a-z0-9]([-.a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-.a-z0-9]*[a-z0-9])?)+$"
+    )
+    storage_class_name: str | None = Field(
+        default=None, max_length=253, pattern=r"^[a-z0-9]([-.a-z0-9]*[a-z0-9])?$"
+    )
     http_proxy: str = Field(default="", max_length=1000)
     https_proxy: str = Field(default="", max_length=1000)
     no_proxy: str = Field(default="", max_length=2000)
+    benchmark_source: BenchmarkSource | None = None
 
 
 class EvaluateWorkflowRequest(BaseModel):
@@ -210,7 +233,9 @@ def _case_configuration(workflow: dict, case: dict) -> DeployableConfiguration:
 
 
 def _should_cleanup_deployment(*, owns_deployment: bool, benchmark_succeeded: bool, case: dict) -> bool:
-    return owns_deployment and benchmark_succeeded and not bool(case.get("preserve_deployment", False))
+    return owns_deployment and (
+        not benchmark_succeeded or not bool(case.get("preserve_deployment", False))
+    )
 
 
 def _runtime_binding(workflow: dict) -> RuntimeBinding:
@@ -473,6 +498,7 @@ async def _execute_evaluation(workflow_id: str) -> None:
                     ]
                     ready_case = max(ready_cases, key=lambda item: item.attempt, default=None)
                     if ready_case is not None:
+                        owns_deployment = True
                         execution = _store.get_execution(ready_case.execution_id)
                         case.update(
                             status="benchmarking", deployment_case_id=ready_case.id,
@@ -482,6 +508,7 @@ async def _execute_evaluation(workflow_id: str) -> None:
                             error=None,
                         )
                     elif deployment.status.value not in {"failed", "cancelled", "cleaned"}:
+                        owns_deployment = True
                         deployment_run_manager.resume_run(deployment.id)
                         case.update(status="deploying", error=None)
                         _save(workflow)
@@ -530,9 +557,12 @@ async def _execute_evaluation(workflow_id: str) -> None:
                     specification_file=_benchmark_specification(case),
                     harness=benchmark_spec["harness"], workload=benchmark_spec["workload"],
                     parallelism=benchmark_spec["parallelism"], wait_timeout_seconds=benchmark_spec["wait_timeout_seconds"],
+                    accelerator_profile=benchmark_spec.get("accelerator_profile"),
+                    storage_class_name=benchmark_spec.get("storage_class_name"),
                     http_proxy=workflow["runtime"].get("http_proxy", ""),
                     https_proxy=workflow["runtime"].get("https_proxy", ""),
                     no_proxy=workflow["runtime"].get("no_proxy", ""),
+                    benchmark_source=workflow.get("benchmark_source"),
                 ))
                 case["evaluation_run_id"] = benchmark["id"]
                 _save(workflow)
@@ -856,11 +886,18 @@ async def _kubernetes_resource_snapshot(session_id: str | None, namespace: str |
     }
 
 
-def _managed_benchmark_root() -> Path:
+def _managed_benchmark_root(
+    repository: str = _BENCHMARK_REPOSITORY, revision: str = _BENCHMARK_REVISION
+) -> Path:
     cache = Path(
         os.environ.get("LLM_D_BENCHMARK_CACHE_DIR", "~/.cache/llm-d-bench/backends")
     ).expanduser().resolve()
-    return cache / "llmdbenchmark" / _BENCHMARK_REVISION
+    source_key = (
+        revision
+        if repository == _BENCHMARK_REPOSITORY and revision == _BENCHMARK_REVISION
+        else configuration_checksum({"repository": repository, "revision": revision}).removeprefix("sha256:")
+    )
+    return cache / "llmdbenchmark" / source_key
 
 
 def _benchmark_ready(root: Path) -> bool:
@@ -884,23 +921,28 @@ def _benchmark_ready(root: Path) -> bool:
     return bool(interpreter) and Path(interpreter).exists()
 
 
-def _benchmark_runtime() -> tuple[str, Path] | None:
+def _benchmark_runtime(
+    repository: str = _BENCHMARK_REPOSITORY,
+    revision: str = _BENCHMARK_REVISION,
+    *,
+    allow_configured: bool = True,
+) -> tuple[str, Path] | None:
     configured = os.environ.get("LLM_D_BENCHMARK_EXECUTABLE", "").strip()
     configured_root = os.environ.get("LLM_D_BENCHMARK_ROOT", "").strip()
-    if configured:
+    if allow_configured and configured:
         executable = Path(configured).expanduser().resolve()
         root = Path(configured_root).expanduser().resolve() if configured_root else executable.parents[2]
         return (str(executable), root) if executable.is_file() and root.is_dir() else None
-    executable = shutil.which("llmdbenchmark")
+    executable = shutil.which("llmdbenchmark") if allow_configured else None
     if executable:
         root = Path(configured_root).expanduser().resolve() if configured_root else Path.cwd()
         return executable, root
-    root = _managed_benchmark_root()
+    root = _managed_benchmark_root(repository, revision)
     executable_path = root / ".venv" / "bin" / "llmdbenchmark"
     return (str(executable_path), root) if _benchmark_ready(root) else None
 
 
-def _install_benchmark(root: Path) -> None:
+def _install_benchmark(root: Path, repository: str, revision: str) -> None:
     root.parent.mkdir(parents=True, exist_ok=True)
     lock_path = root.parent / ".install.lock"
     with lock_path.open("w", encoding="utf-8") as lock:
@@ -912,13 +954,13 @@ def _install_benchmark(root: Path) -> None:
         temporary = Path(tempfile.mkdtemp(prefix=".llmdbenchmark-", dir=root.parent))
         try:
             clone = subprocess.run(
-                ["git", "clone", "--no-checkout", _BENCHMARK_REPOSITORY, str(temporary)],
+                ["git", "clone", "--no-checkout", repository, str(temporary)],
                 capture_output=True, text=True, timeout=300, check=False,
             )
             if clone.returncode:
                 raise RuntimeError(clone.stderr.strip() or "git clone failed")
             checkout = subprocess.run(
-                ["git", "-C", str(temporary), "checkout", "--detach", _BENCHMARK_REVISION],
+                ["git", "-C", str(temporary), "checkout", "--detach", revision],
                 capture_output=True, text=True, timeout=120, check=False,
             )
             if checkout.returncode:
@@ -954,16 +996,19 @@ def _install_benchmark(root: Path) -> None:
             shutil.rmtree(temporary, ignore_errors=True)
 
 
-async def _prepare_benchmark_runtime() -> tuple[str, Path]:
-    runtime = _benchmark_runtime()
+async def _prepare_benchmark_runtime(source: dict | None = None) -> tuple[str, Path]:
+    repository = str((source or {}).get("repository") or _BENCHMARK_REPOSITORY)
+    revision = str((source or {}).get("revision") or _BENCHMARK_REVISION)
+    allow_configured = source is None
+    runtime = _benchmark_runtime(repository, revision, allow_configured=allow_configured)
     if runtime is not None:
         return runtime
-    if os.environ.get("LLM_D_BENCHMARK_EXECUTABLE"):
+    if allow_configured and os.environ.get("LLM_D_BENCHMARK_EXECUTABLE"):
         raise ValueError("configured LLM_D_BENCHMARK_EXECUTABLE or LLM_D_BENCHMARK_ROOT is unavailable")
     async with _benchmark_install_lock:
-        root = _managed_benchmark_root()
+        root = _managed_benchmark_root(repository, revision)
         if not _benchmark_ready(root):
-            await asyncio.to_thread(_install_benchmark, root)
+            await asyncio.to_thread(_install_benchmark, root, repository, revision)
         return str(root / ".venv" / "bin" / "llmdbenchmark"), root
 
 
@@ -999,6 +1044,27 @@ def _execution_model(execution) -> str:
     raise ValueError("deployment execution does not define a benchmark model")
 
 
+def _execution_accelerator_profile(execution, configured: str | None = None) -> str | None:
+    """Resolve a benchmark runtime profile from request or the deployment's DRA driver."""
+    if configured:
+        return configured
+    driver_profiles = {
+        "gpu.intel.com": "intel-xpu",
+    }
+    candidates: set[str] = set()
+    for artifact in execution.configuration_artifacts:
+        try:
+            content = json.loads(artifact.content or "{}")
+        except json.JSONDecodeError:
+            continue
+        manifest = str((content.get("officialGuide") or {}).get("renderedManifest") or "")
+        candidates.update(re.findall(r"deviceClassName:\s*['\"]?([a-z0-9.-]+)", manifest, flags=re.IGNORECASE))
+    accelerator_drivers = sorted(
+        candidate for candidate in candidates if re.search(r"gpu|xpu|gaudi|tpu", candidate, flags=re.IGNORECASE)
+    )
+    return driver_profiles.get(accelerator_drivers[0]) if len(accelerator_drivers) == 1 else None
+
+
 async def _terminate_process_group(process: asyncio.subprocess.Process) -> None:
     if process.returncode is not None:
         return
@@ -1010,6 +1076,127 @@ async def _terminate_process_group(process: asyncio.subprocess.Process) -> None:
         await process.wait()
 
 
+async def _benchmark_kubectl_json(environment: dict[str, str], *arguments: str, stdin: bytes | None = None) -> dict:
+    kubectl = environment.get("LLM_D_BENCH_KUBECTL_PATH") or shutil.which("kubectl")
+    if not kubectl:
+        raise RuntimeError("kubectl is required to prepare benchmark storage")
+    process = await asyncio.create_subprocess_exec(
+        kubectl,
+        *arguments,
+        env=environment,
+        stdin=asyncio.subprocess.PIPE if stdin is not None else None,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    stdout, stderr = await process.communicate(stdin)
+    if process.returncode:
+        raise RuntimeError(stderr.decode(errors="replace").strip() or "kubectl command failed")
+    return json.loads(stdout or b"{}") if stdout.strip() else {}
+
+
+async def _prepare_benchmark_storage(
+    run_id: str,
+    namespace: str,
+    environment: dict[str, str],
+    configured_storage_class: str | None,
+) -> tuple[str, str | None]:
+    if configured_storage_class:
+        return configured_storage_class, None
+    storage_classes = await _benchmark_kubectl_json(environment, "get", "storageclass", "-o", "json")
+    for item in storage_classes.get("items", []):
+        annotations = (item.get("metadata") or {}).get("annotations") or {}
+        if annotations.get("storageclass.kubernetes.io/is-default-class") == "true" or annotations.get(
+            "storageclass.beta.kubernetes.io/is-default-class"
+        ) == "true":
+            return str(item["metadata"]["name"]), None
+    target_node = os.environ.get("PRISM_K8S_TARGET_NODE", "").strip()
+    if not target_node:
+        raise RuntimeError(
+            "cluster has no default StorageClass; configure benchmark storage_class_name or PRISM_K8S_TARGET_NODE"
+        )
+    storage_class = "prism-benchmark-local"
+    volume_name = f"prism-benchmark-{run_id}"
+    manifest = {
+        "apiVersion": "v1",
+        "kind": "List",
+        "items": [
+            {
+                "apiVersion": "storage.k8s.io/v1",
+                "kind": "StorageClass",
+                "metadata": {"name": storage_class},
+                "provisioner": "kubernetes.io/no-provisioner",
+                "reclaimPolicy": "Delete",
+                "volumeBindingMode": "Immediate",
+            },
+            {
+                "apiVersion": "v1",
+                "kind": "PersistentVolume",
+                "metadata": {"name": volume_name},
+                "spec": {
+                    "capacity": {"storage": "20Gi"},
+                    "accessModes": ["ReadWriteMany"],
+                    "persistentVolumeReclaimPolicy": "Delete",
+                    "storageClassName": storage_class,
+                    "claimRef": {"namespace": namespace, "name": "workload-pvc"},
+                    "hostPath": {
+                        "path": f"/var/tmp/llm-d-prism/benchmarks/{run_id}",
+                        "type": "DirectoryOrCreate",
+                    },
+                    "nodeAffinity": {
+                        "required": {
+                            "nodeSelectorTerms": [{
+                                "matchExpressions": [{
+                                    "key": "kubernetes.io/hostname",
+                                    "operator": "In",
+                                    "values": [target_node],
+                                }]
+                            }]
+                        }
+                    },
+                },
+            },
+        ],
+    }
+    await _benchmark_kubectl_json(
+        environment,
+        "apply",
+        "--filename=-",
+        "--output=json",
+        stdin=json.dumps(manifest).encode(),
+    )
+    return storage_class, volume_name
+
+
+async def _cleanup_benchmark_storage(
+    namespace: str, volume_name: str | None, environment: dict[str, str]
+) -> None:
+    if not volume_name:
+        return
+    try:
+        await _benchmark_kubectl_json(
+            environment,
+            "delete",
+            "pvc",
+            "workload-pvc",
+            "--namespace",
+            namespace,
+            "--ignore-not-found=true",
+            "--wait=false",
+            "--output=json",
+        )
+        await _benchmark_kubectl_json(
+            environment,
+            "delete",
+            "persistentvolume",
+            volume_name,
+            "--ignore-not-found=true",
+            "--wait=false",
+            "--output=json",
+        )
+    except (json.JSONDecodeError, RuntimeError):
+        pass
+
+
 async def _execute(run_id: str) -> None:
     run = _get("benchmark", run_id)
     if run is None:
@@ -1017,6 +1204,9 @@ async def _execute(run_id: str) -> None:
     run.update(status="running", started_at=_now())
     _save(run)
     process: asyncio.subprocess.Process | None = None
+    benchmark_volume: str | None = None
+    benchmark_namespace = ""
+    environment: dict[str, str] = {}
     try:
         execution = _store.get_execution(run["deployment_execution_id"])
         if execution is None or execution.status != DeploymentStatus.READY or execution.endpoint is None:
@@ -1034,9 +1224,16 @@ async def _execute(run_id: str) -> None:
         # receive proxy settings via --envvarspod below.
         for proxy_var in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy"):
             environment.pop(proxy_var, None)
-        cli, benchmark_root = await _prepare_benchmark_runtime()
+        cli, benchmark_root = await _prepare_benchmark_runtime(run.get("benchmark_source"))
         output = _results_root / run_id
         output.mkdir(parents=True, exist_ok=True)
+        benchmark_namespace = execution.namespace or "default"
+        storage_class, benchmark_volume = await _prepare_benchmark_storage(
+            run_id,
+            benchmark_namespace,
+            environment,
+            run.get("storage_class_name"),
+        )
         command = [
             cli, "--spec", run["specification_file"], "--workspace", str(output), "run",
             "--endpoint-url", execution.endpoint.url, "--model", _execution_model(execution),
@@ -1044,6 +1241,10 @@ async def _execute(run_id: str) -> None:
             "--harness", run["harness"], "--workload", run["workload"], "--parallelism", str(run["parallelism"]),
             "--wait-timeout", str(run["wait_timeout_seconds"]), "--output", "local",
         ]
+        accelerator_profile = _execution_accelerator_profile(execution, run.get("accelerator_profile"))
+        if accelerator_profile:
+            command.extend(["--set", f"accelerator.profile={accelerator_profile}"])
+        command.extend(["--set", f"storage.workloadPvc.storageClassName={storage_class}"])
         if harness_environment:
             command.extend(["--envvarspod", ",".join(harness_environment)])
         if not environment.get("KUBECONFIG"):
@@ -1058,6 +1259,9 @@ async def _execute(run_id: str) -> None:
         )
         stdout, stderr = await process.communicate()
         run["command"] = ["llmdbenchmark", "--spec", run["specification_file"], "run", "--endpoint-url", "<deployment-endpoint>", "--model", _execution_model(execution), "--namespace", execution.namespace or "default", "--harness", run["harness"], "--workload", run["workload"]]
+        if accelerator_profile:
+            run["command"].extend(["--set", f"accelerator.profile={accelerator_profile}"])
+        run["command"].extend(["--set", f"storage.workloadPvc.storageClassName={storage_class}"])
         run["output"] = str(output)
         run["stdout"] = stdout.decode(errors="replace")[-12000:]
         run["stderr"] = stderr.decode(errors="replace")[-12000:]
@@ -1072,6 +1276,8 @@ async def _execute(run_id: str) -> None:
     except Exception as error:
         run.update(status="failed", error=str(error), finished_at=_now())
     finally:
+        if benchmark_namespace and environment:
+            await _cleanup_benchmark_storage(benchmark_namespace, benchmark_volume, environment)
         _save(run)
         _tasks.pop(run_id, None)
 
@@ -1092,6 +1298,7 @@ async def _execute_workflow(workflow_id: str) -> None:
                     evaluation = await create_run(EvaluateRunRequest(
                         deployment_execution_id=ready_case.execution_id,
                         harness=workflow["harness"], workload=workflow["workload"], parallelism=workflow["parallelism"],
+                        benchmark_source=workflow.get("benchmark_source"),
                     ))
                     evaluation_id = evaluation["id"]
                     workflow.update(status="benchmarking", evaluation_run_id=evaluation_id)
@@ -1371,6 +1578,20 @@ async def reconcile_evaluate_runs() -> None:
 @router.get("/runs")
 async def list_runs() -> dict:
     return {"items": sorted(_records("benchmark"), key=lambda run: run["created_at"], reverse=True)}
+
+
+@router.delete("/runs/{run_id}", status_code=204)
+async def delete_benchmark_run(run_id: str) -> None:
+    try:
+        run = _get("benchmark", run_id)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    if run is None:
+        raise HTTPException(status_code=404, detail="evaluate run not found")
+    if run.get("status") not in {"succeeded", "failed", "cancelled"}:
+        raise HTTPException(status_code=409, detail="active benchmark must be cancelled before deletion")
+    shutil.rmtree((_results_root / _identifier(run_id)).resolve(), ignore_errors=True)
+    _path("benchmark", run_id).unlink(missing_ok=True)
 
 
 @router.get("/runs/{run_id}")

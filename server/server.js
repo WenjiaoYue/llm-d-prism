@@ -86,7 +86,7 @@ app.get('/api/config', (req, res) => {
     const defaultBuckets = rawBuckets.split(',');
     const defaultProjects = process.env.DEFAULT_PROJECTS ? process.env.DEFAULT_PROJECTS.split(',') : [];
     const deploymentDefaults = {
-        repository: process.env.LLM_D_ROOT || '/root/wenxin/llm-d',
+        repository: process.env.LLM_D_ROOT || '',
         branch: process.env.LLM_D_BRANCH || 'tpc-llmdbench',
         httpProxy: process.env.HTTP_PROXY || '',
         httpsProxy: process.env.HTTPS_PROXY || '',

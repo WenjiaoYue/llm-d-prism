@@ -80,6 +80,10 @@ if [[ -z "${LLM_D_BENCH_HELM_PATH:-}" ]]; then
     helm_path="$(command -v helm || true)"
     [[ -n "$helm_path" ]] && export LLM_D_BENCH_HELM_PATH="$(readlink -f "$helm_path")"
 fi
+if [[ -z "${LLM_D_BENCH_DOCKER_PATH:-}" ]]; then
+    docker_path="$(command -v docker || true)"
+    [[ -n "$docker_path" ]] && export LLM_D_BENCH_DOCKER_PATH="$(readlink -f "$docker_path")"
+fi
 
 echo "Starting Prism for Kubernetes node: $TARGET_NODE"
 echo "GPU PCI allowlist: $PRISM_GPU_PCI_ALLOWLIST"

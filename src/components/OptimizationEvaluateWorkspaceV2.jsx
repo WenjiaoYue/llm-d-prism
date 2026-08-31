@@ -23,9 +23,9 @@ const inputClass =
     "mt-1 h-9 w-full border border-slate-700 bg-slate-950 px-2 text-xs text-slate-100 outline-none focus:border-cyan-500";
 const DEFAULT_LOAD_LEVELS = [1, 2, 4, 8];
 const defaultRuntime = {
-    http_proxy: "http://proxy.ims.intel.com:911",
-    https_proxy: "http://proxy.ims.intel.com:911",
-    no_proxy: "intel.com,.intel.com,localhost,127.0.0.1",
+    http_proxy: "",
+    https_proxy: "",
+    no_proxy: "",
 };
 const newWorkload = (id) => ({
     id,
@@ -37,6 +37,8 @@ const newWorkload = (id) => ({
         workload: "sanity_random.yaml",
         parallelism: 1,
         wait_timeout_seconds: 7200,
+        accelerator_profile: null,
+        storage_class_name: null,
     },
 });
 
@@ -168,6 +170,24 @@ function WorkloadEditor({ value, index, artifact, onChange, onDuplicate, onRemov
                         onChange={(event) => updateBenchmark({ parallelism: Number(event.target.value) })}
                     />
                 </label>
+                <label className="text-xs text-slate-400">
+                    Accelerator DRA profile
+                    <input
+                        className={inputClass}
+                        value={value.benchmark.accelerator_profile || ""}
+                        placeholder="Auto from Configuration"
+                        onChange={(event) => updateBenchmark({ accelerator_profile: event.target.value || null })}
+                    />
+                </label>
+                <label className="text-xs text-slate-400">
+                    Workload StorageClass
+                    <input
+                        className={inputClass}
+                        value={value.benchmark.storage_class_name || ""}
+                        placeholder="Auto from cluster"
+                        onChange={(event) => updateBenchmark({ storage_class_name: event.target.value || null })}
+                    />
+                </label>
                 <label className="flex items-end gap-2 pb-2 text-xs">
                     <input
                         type="checkbox"
@@ -186,7 +206,7 @@ function WorkloadEditor({ value, index, artifact, onChange, onDuplicate, onRemov
                             onChange({ preserve_deployment: event.target.checked })
                         }
                     />
-                    Keep deployment namespace for Monitoring
+                    Keep successful deployment for Monitoring
                 </label>
             </div>
             <p className="mt-2 text-[10px] text-slate-500">Only request generation belongs here. Model, Guide, image, topology, mounts, and custom server parameters remain immutable in Configuration.</p>
@@ -395,6 +415,9 @@ export default function OptimizationEvaluateWorkspaceV2({ onNavigate }) {
     });
     const [name, setName] = useState(pendingIntent?.name || "Evaluation");
     const [runtime, setRuntime] = useState(pendingIntent?.runtime || defaultRuntime);
+    const [benchmarkDefaults, setBenchmarkDefaults] = useState(null);
+    const [benchmarkSourceMode, setBenchmarkSourceMode] = useState(pendingIntent?.benchmark_source ? "custom" : "default");
+    const [benchmarkSource, setBenchmarkSource] = useState(pendingIntent?.benchmark_source || { repository: "", revision: "" });
     const [prefilledCount] = useState(() => {
         try {
             const raw = sessionStorage.getItem("prism_evaluate_prefill_workloads");
@@ -452,6 +475,7 @@ export default function OptimizationEvaluateWorkspaceV2({ onNavigate }) {
         harness: "inference-perf",
         workload: "sanity_random.yaml",
         parallelism: 1,
+        accelerator_profile: "",
     });
     const [benchBusy, setBenchBusy] = useState(false);
     const [benchNotice, setBenchNotice] = useState("");
@@ -502,6 +526,8 @@ export default function OptimizationEvaluateWorkspaceV2({ onNavigate }) {
                     harness: benchParams.harness,
                     workload: benchParams.workload,
                     parallelism: Number(benchParams.parallelism),
+                    ...(benchParams.accelerator_profile ? { accelerator_profile: benchParams.accelerator_profile } : {}),
+                    ...(benchmarkSourceMode === "custom" ? { benchmark_source: benchmarkSource } : {}),
                 }),
             });
             setBenchNotice(`Benchmark ${benchmark.id} started against the selected deployment.`);
@@ -523,13 +549,20 @@ export default function OptimizationEvaluateWorkspaceV2({ onNavigate }) {
             loadBenchmarkRuns(),
             loadReadyDeployments(),
             loadSavedArtifacts(),
+            api("/api/v1/evaluate/benchmark-defaults").then((defaults) => {
+                setBenchmarkDefaults(defaults);
+                setBenchmarkSource((current) => ({
+                    repository: current.repository || defaults.repository || "",
+                    revision: current.revision || defaults.revision || "",
+                }));
+            }),
             sessionId
                 ? api(
                       `/api/cluster-overview/sessions/${encodeURIComponent(sessionId)}`,
                   ).then(setSession)
                 : Promise.resolve(),
         ]).catch((nextError) => setError(nextError.message));
-    }, []);
+    }, [sessionId]);
     useEffect(() => {
         if (!runs.some((run) => !terminalStatuses.has(run.status)))
             return undefined;
@@ -558,6 +591,7 @@ export default function OptimizationEvaluateWorkspaceV2({ onNavigate }) {
                     return_target: "optimization-evaluate",
                     name,
                     runtime,
+                    benchmark_source: benchmarkSourceMode === "custom" ? benchmarkSource : null,
                     workloads,
                     created_at: new Date().toISOString(),
                 }));
@@ -570,6 +604,7 @@ export default function OptimizationEvaluateWorkspaceV2({ onNavigate }) {
                     name,
                     cluster_session_id: session.id,
                     runtime,
+                    ...(benchmarkSourceMode === "custom" ? { benchmark_source: benchmarkSource } : {}),
                     benchmark_plans: workloads.map((workload) => ({
                         id: workload.id,
                         configuration_artifact_id: workload.configuration_artifact_id || configurationArtifact?.artifact_id,
@@ -583,7 +618,12 @@ export default function OptimizationEvaluateWorkspaceV2({ onNavigate }) {
             await loadRuns();
         } catch (nextError) {
             if (nextError.details?.code === "CONFIGURATION_REQUIRED") {
-                sessionStorage.setItem(INTENT_KEY, JSON.stringify({ name, runtime, workloads }));
+                sessionStorage.setItem(INTENT_KEY, JSON.stringify({
+                    name,
+                    runtime,
+                    benchmark_source: benchmarkSourceMode === "custom" ? benchmarkSource : null,
+                    workloads,
+                }));
                 onNavigate(nextError.details.action?.target || "optimization-explore");
                 return;
             }
@@ -634,7 +674,12 @@ export default function OptimizationEvaluateWorkspaceV2({ onNavigate }) {
                         : configurationArtifact ? `Legacy deployment configuration ${configurationArtifact.artifact_id}` : "Each workload requires a published deployment configuration artifact."}
                 </span>
                 <button type="button" onClick={() => {
-                    sessionStorage.setItem(INTENT_KEY, JSON.stringify({ name, runtime, workloads }));
+                    sessionStorage.setItem(INTENT_KEY, JSON.stringify({
+                        name,
+                        runtime,
+                        benchmark_source: benchmarkSourceMode === "custom" ? benchmarkSource : null,
+                        workloads,
+                    }));
                     onNavigate("optimization-explore");
                 }} className="underline">
                     {configurationArtifact || workloads.some((item) => item.configuration_artifact_id) ? "Change configuration" : "Create configuration"}
@@ -728,6 +773,11 @@ export default function OptimizationEvaluateWorkspaceV2({ onNavigate }) {
                             <span className="text-[11px] font-medium uppercase tracking-wide text-slate-400">Parallelism</span>
                             <input type="number" min="1" max="32" className={inputClass} value={benchParams.parallelism} onChange={(event) => setBenchParams((previous) => ({ ...previous, parallelism: event.target.value }))} />
                         </div>
+                        <div>
+                            <span className="text-[11px] font-medium uppercase tracking-wide text-slate-400">Accelerator DRA profile</span>
+                            <input className={inputClass} value={benchParams.accelerator_profile} placeholder="Auto from deployment" onChange={(event) => setBenchParams((previous) => ({ ...previous, accelerator_profile: event.target.value }))} />
+                            <p className="mt-1 text-[10px] text-slate-500">For this Intel XPU cluster the resolved runtime profile is intel-xpu.</p>
+                        </div>
                         <div className="flex items-end justify-end">
                             <button type="button" disabled={benchBusy || !benchTargetId} onClick={runExistingBenchmark} className="inline-flex h-9 items-center gap-2 border border-emerald-500 bg-emerald-500/10 px-3 text-xs text-emerald-200 disabled:opacity-40">
                                 <Play className="h-4 w-4" /> Run benchmark
@@ -790,6 +840,32 @@ export default function OptimizationEvaluateWorkspaceV2({ onNavigate }) {
                                     }
                                 />
                             </label>
+                        </div>
+                    </section>
+                    <section className="border border-slate-800 bg-slate-950/40 p-4">
+                        <h2 className="text-sm font-semibold">llm-d-benchmark runtime</h2>
+                        <p className="mt-1 text-[10px] text-slate-500">Choose the backend-managed default, or test with a specific repository and version. Overrides are recorded with this evaluation.</p>
+                        <div className="mt-3 grid gap-3 md:grid-cols-2">
+                            <label className="text-xs text-slate-400 md:col-span-2">
+                                Source
+                                <select className={inputClass} value={benchmarkSourceMode} onChange={(event) => setBenchmarkSourceMode(event.target.value)}>
+                                    <option value="default">Backend default{benchmarkDefaults?.localRuntimeConfigured ? " (configured local runtime)" : ""}</option>
+                                    <option value="custom">Custom repository and version</option>
+                                </select>
+                            </label>
+                            {benchmarkSourceMode === "default" ? <div className="md:col-span-2 border border-slate-800 bg-slate-900/30 p-3 text-[11px] text-slate-400">
+                                <p><span className="text-slate-500">Repository:</span> {benchmarkDefaults?.repository || "Loading…"}</p>
+                                <p className="mt-1 break-all"><span className="text-slate-500">Version:</span> {benchmarkDefaults?.revision || "Loading…"}</p>
+                            </div> : <>
+                                <label className="text-xs text-slate-400">
+                                    Repository URL
+                                    <input className={inputClass} value={benchmarkSource.repository} placeholder="https://github.com/llm-d/llm-d-benchmark.git" onChange={(event) => setBenchmarkSource({ ...benchmarkSource, repository: event.target.value })} />
+                                </label>
+                                <label className="text-xs text-slate-400">
+                                    Version (commit, tag, or branch)
+                                    <input className={inputClass} value={benchmarkSource.revision} placeholder="commit, tag, or branch" onChange={(event) => setBenchmarkSource({ ...benchmarkSource, revision: event.target.value })} />
+                                </label>
+                            </>}
                         </div>
                     </section>
                     <div className="flex justify-between">
