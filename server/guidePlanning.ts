@@ -41,7 +41,7 @@ type JsonRecord = Record<string, any>;
 type CatalogEntry = { id: string; label: string; accelerators: Array<{ id: string; modelServers: Array<{ id: string; variants: string[] }> }> };
 type ManifestSet = { variant: string; files: Array<{ path: string; content: string }>; rendered: string; source: JsonRecord };
 
-let catalogCache: { expiresAt: number; paths: string[]; catalog: CatalogEntry[]; commit: string } | null = null;
+let catalogCache: { expiresAt: number; paths: string[]; catalog: CatalogEntry[]; commit: string; localRoot?: string } | null = null;
 
 function githubHeaders(): Record<string, string> {
     const headers: Record<string, string> = { Accept: 'application/vnd.github+json', 'User-Agent': 'llm-d-prism' };
@@ -70,7 +70,7 @@ function githubContentUrl(repository: string, manifestPath: string, ref: string)
     return `${GITHUB_API}/repos/${repository}/contents/${manifestPath.split('/').map(encodeURIComponent).join('/')}?ref=${encodeURIComponent(ref)}`;
 }
 
-async function loadGuidePaths(): Promise<{ paths: string[]; commit: string }> {
+async function loadGuidePaths(): Promise<{ paths: string[]; commit: string; localRoot?: string }> {
     try {
         const url = `${GITHUB_API}/repos/${GITHUB_REPOSITORY}/git/trees/${encodeURIComponent(GITHUB_REF)}?recursive=1`;
         let payload: JsonRecord;
@@ -93,7 +93,10 @@ async function loadGuidePaths(): Promise<{ paths: string[]; commit: string }> {
         if (!llmDRoot) throw error;
         const commit = commandOutput('git', ['-C', llmDRoot, 'rev-parse', 'HEAD']);
         if (!/^[0-9a-f]{40}$/.test(commit)) throw error;
-        return { paths: FALLBACK_PATHS, commit };
+        const paths = commandOutput('git', ['-C', llmDRoot, 'ls-files', 'guides'])
+            .split('\n')
+            .filter((item) => /^guides\/[^/]+\/modelserver\/.+\.ya?ml$/i.test(item));
+        return { paths: paths.length ? paths : FALLBACK_PATHS, commit, localRoot: path.resolve(llmDRoot) };
     }
 }
 
@@ -126,8 +129,8 @@ function catalogFromPaths(paths: string[]): CatalogEntry[] {
 
 async function getCatalog() {
     if (catalogCache && catalogCache.expiresAt > Date.now()) return catalogCache;
-    const { paths, commit } = await loadGuidePaths();
-    catalogCache = { expiresAt: Date.now() + CATALOG_TTL_MS, paths, catalog: catalogFromPaths(paths), commit };
+    const { paths, commit, localRoot } = await loadGuidePaths();
+    catalogCache = { expiresAt: Date.now() + CATALOG_TTL_MS, paths, catalog: catalogFromPaths(paths), commit, localRoot };
     return catalogCache;
 }
 
@@ -556,16 +559,23 @@ async function loadManifests(guide: string, accelerator: string, modelServer: st
     const roots = relative.filter((item) => !item.includes('/'));
     const variant = roots.length ? '.' : relative.some((item) => item.startsWith('base/')) ? 'base' : relative[0].split('/')[0];
     const selected = matching.filter((item) => variant === '.' ? !item.slice(prefix.length).includes('/') : item.startsWith(`${prefix}${variant}/`));
-    const files = await Promise.all(selected.map(async (manifestPath) => ({
-        path: manifestPath,
-        content: await fetchText(
-            githubContentUrl(GITHUB_REPOSITORY, manifestPath, cache.commit),
-            'application/vnd.github.raw+json',
-        ),
-    })));
     const guidePath = variant === '.' ? prefix.slice(0, -1) : `${prefix}${variant}`;
-    const remoteKustomizeUrl = `https://github.com/${GITHUB_REPOSITORY}//${guidePath}?ref=${encodeURIComponent(GITHUB_REF)}`;
-    const rendered = commandOutput('kubectl', ['kustomize', remoteKustomizeUrl], 60_000);
+    const files = cache.localRoot
+        ? selected.map((manifestPath) => ({
+            path: manifestPath,
+            content: fs.readFileSync(path.join(cache.localRoot!, manifestPath), 'utf8'),
+        }))
+        : await Promise.all(selected.map(async (manifestPath) => ({
+            path: manifestPath,
+            content: await fetchText(
+                githubContentUrl(GITHUB_REPOSITORY, manifestPath, cache.commit),
+                'application/vnd.github.raw+json',
+            ),
+        })));
+    const kustomizeSource = cache.localRoot
+        ? path.join(cache.localRoot, guidePath)
+        : `https://github.com/${GITHUB_REPOSITORY}//${guidePath}?ref=${encodeURIComponent(GITHUB_REF)}`;
+    const rendered = commandOutput('kubectl', ['kustomize', kustomizeSource], 60_000);
     if (!rendered) {
         throw Object.assign(new Error('Could not render the selected official guide with kubectl kustomize'), { status: 502 });
     }
