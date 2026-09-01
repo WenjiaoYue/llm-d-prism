@@ -1149,12 +1149,31 @@ async def _prepare_benchmark_storage(
         ) == "true":
             return str(item["metadata"]["name"]), None
     target_node = os.environ.get("PRISM_K8S_TARGET_NODE", "").strip()
-    if not target_node:
-        raise RuntimeError(
-            "cluster has no default StorageClass; configure benchmark storage_class_name or PRISM_K8S_TARGET_NODE"
-        )
     storage_class = "prism-benchmark-local"
     volume_name = f"prism-benchmark-{run_id}"
+    persistent_volume_spec = {
+        "capacity": {"storage": "20Gi"},
+        "accessModes": ["ReadWriteOnce"],
+        "persistentVolumeReclaimPolicy": "Delete",
+        "storageClassName": storage_class,
+        "claimRef": {"namespace": namespace, "name": "workload-pvc"},
+        "hostPath": {
+            "path": f"/var/tmp/llm-d-prism/benchmarks/{run_id}",
+            "type": "DirectoryOrCreate",
+        },
+    }
+    if target_node:
+        persistent_volume_spec["nodeAffinity"] = {
+            "required": {
+                "nodeSelectorTerms": [{
+                    "matchExpressions": [{
+                        "key": "kubernetes.io/hostname",
+                        "operator": "In",
+                        "values": [target_node],
+                    }]
+                }]
+            }
+        }
     manifest = {
         "apiVersion": "v1",
         "kind": "List",
@@ -1171,28 +1190,7 @@ async def _prepare_benchmark_storage(
                 "apiVersion": "v1",
                 "kind": "PersistentVolume",
                 "metadata": {"name": volume_name},
-                "spec": {
-                    "capacity": {"storage": "20Gi"},
-                    "accessModes": ["ReadWriteOnce"],
-                    "persistentVolumeReclaimPolicy": "Delete",
-                    "storageClassName": storage_class,
-                    "claimRef": {"namespace": namespace, "name": "workload-pvc"},
-                    "hostPath": {
-                        "path": f"/var/tmp/llm-d-prism/benchmarks/{run_id}",
-                        "type": "DirectoryOrCreate",
-                    },
-                    "nodeAffinity": {
-                        "required": {
-                            "nodeSelectorTerms": [{
-                                "matchExpressions": [{
-                                    "key": "kubernetes.io/hostname",
-                                    "operator": "In",
-                                    "values": [target_node],
-                                }]
-                            }]
-                        }
-                    },
-                },
+                "spec": persistent_volume_spec,
             },
         ],
     }

@@ -103,6 +103,28 @@ async def test_benchmark_storage_uses_cluster_default(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_benchmark_storage_falls_back_without_storage_class_or_target_node(monkeypatch):
+    calls = []
+
+    async def fake_kubectl(_environment, *arguments, stdin=None):
+        calls.append((arguments, stdin))
+        return {"items": []} if arguments[0] == "get" else {}
+
+    monkeypatch.setattr(evaluate_router, "_benchmark_kubectl_json", fake_kubectl)
+    monkeypatch.delenv("PRISM_K8S_TARGET_NODE", raising=False)
+
+    storage_class, volume = await _prepare_benchmark_storage(
+        "00000000-0000-4000-8000-000000000002", "deployment-namespace", {}, None
+    )
+
+    manifest = json.loads(calls[1][1])
+    persistent_volume = manifest["items"][1]
+    assert storage_class == "prism-benchmark-local"
+    assert volume == "prism-benchmark-00000000-0000-4000-8000-000000000002"
+    assert "nodeAffinity" not in persistent_volume["spec"]
+
+
+@pytest.mark.asyncio
 async def test_benchmark_storage_creates_prebound_target_node_volume(monkeypatch):
     calls = []
 
