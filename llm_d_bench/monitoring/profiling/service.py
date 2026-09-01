@@ -10,24 +10,22 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import re
 import time
-from datetime import datetime, timezone
 
 import httpx
 
-from llm_d_bench.deploy.monitoring import (
-    CENTRAL_NAMESPACE,
-    _deployment_target,
-    _discover_epp_service,
-)
 from llm_d_bench.monitoring.cluster_stack.service import (
     _PROMETHEUS_PORT,
     _find_service,
     _service_name,
     _service_port,
 )
-from llm_d_bench.simulation.backends import live_summary_from_artifacts
-from llm_d_bench.simulation.service import latest_task_for_deployment
+from llm_d_bench.monitoring.deployment.service import (
+    CENTRAL_NAMESPACE,
+    _deployment_target,
+    _discover_epp_service,
+)
 from llm_d_bench.utils.kubernetes import (
     PortForwardError,
     ensure_port_forward,
@@ -39,7 +37,6 @@ from .models import (
     FlowMapEdge,
     FlowMapInstance,
     FlowMapResponse,
-    FlowMapSimulation,
 )
 
 logger = logging.getLogger(__name__)
@@ -51,7 +48,7 @@ COMPONENT_LABELS = {
 }
 FLOW_ORDER = ["epp", "prefill", "decode"]
 # PromQL lookback range, derived from the deployment monitors' scrape interval
-# (deploy/monitoring.py SCRAPE_INTERVAL = 5s). ``irate``/``rate`` need at least
+# (monitoring/deployment/service.py SCRAPE_INTERVAL = 5s). ``irate``/``rate`` need at least
 # two samples in the range to produce a value — a range equal to the scrape
 # interval regularly contains only one sample (the sample at the range's left
 # edge is excluded), which yields an empty result and reads as 0. Two scrapes
@@ -74,13 +71,6 @@ FAIL_REASONS = "abort|error"
 # that subprocess cost on every refresh.
 _COMPONENT_CACHE_TTL = 15.0
 _components_cache: dict[tuple[str, str | None], tuple[float, dict[str, list[str]]]] = {}
-
-# The bound simulation task's live summary is re-derived from in-progress
-# artifacts on every poll while a run is active, so the client-side timeout /
-# HTTP-error rates track the current run. Cache it only briefly (aligned with
-# the 5s scrape interval) to bound the cost of re-reading the artifact file.
-_SIMULATION_CACHE_TTL = 5.0
-_simulation_cache: dict[tuple[str, str], tuple[float, FlowMapSimulation | None]] = {}
 
 
 async def _prometheus_local_port(cluster_id: str | None) -> int | None:
@@ -202,209 +192,6 @@ async def _discover_components_uncached(
     return instances
 
 
-# Client-side flow is shown as a *current* rate over a short trailing window
-# so the map tracks live traffic. 5s matches the Prometheus scrape interval
-# and is long enough to catch bursty failures without the 1s window's
-# flicker-to-zero problem; an idle window still reads 0.
-_SIMULATION_RATE_WINDOW = 5.0
-
-
-def _timeline_rate(
-    timeline: object,
-    count_key: str,
-    window: float = _SIMULATION_RATE_WINDOW,
-    window_end: float | None = None,
-) -> float | None:
-    """Per-second rate of ``count_key`` over the timeline's trailing window.
-
-    The window ends at ``window_end`` (seconds since run start, i.e. the run's
-    current elapsed time). When omitted it falls back to the timeline's own
-    final bucket, which is only valid for a finished run. Buckets only
-    partially inside the window are counted proportionally to their overlap,
-    so the result is a smooth rate rather than a bucket-sum. A window that
-    falls entirely after the last recorded activity returns ``0.0`` (idle).
-    """
-    if not isinstance(timeline, list) or not timeline:
-        return None
-    if window_end is None:
-        last_end: float | None = None
-        for bucket in timeline:
-            if not isinstance(bucket, dict):
-                continue
-            end = bucket.get("end_seconds")
-            if isinstance(end, (int, float)) and math.isfinite(end):
-                last_end = max(last_end or 0.0, float(end))
-        window_end = last_end
-    if window_end is None or window_end <= 0:
-        return None
-    window_start = max(0.0, window_end - window)
-    total = 0.0
-    covered = 0.0
-    for bucket in timeline:
-        if not isinstance(bucket, dict):
-            continue
-        start = bucket.get("start_seconds")
-        end = bucket.get("end_seconds")
-        if not isinstance(start, (int, float)) or not isinstance(end, (int, float)):
-            continue
-        if not math.isfinite(start) or not math.isfinite(end) or end <= start:
-            continue
-        lo = max(float(start), window_start)
-        hi = min(float(end), window_end)
-        if hi <= lo:
-            continue
-        count = bucket.get(count_key)
-        if isinstance(count, (int, float)) and math.isfinite(count):
-            total += float(count) * ((hi - lo) / (end - start))
-        covered += hi - lo
-    if covered <= 0:
-        return 0.0
-    return total / covered
-
-
-def _run_elapsed_seconds(task) -> float | None:
-    """Seconds since the simulation task started, measured against wall-clock now.
-
-    Anchors the trailing rate window to the current moment so an idle or
-    completed run (whose timeline is frozen in the past) reads 0 instead of
-    replaying its last activity forever.
-    """
-    started = getattr(task, "started_at", None)
-    if not started:
-        return None
-    try:
-        start = datetime.fromisoformat(str(started).replace("Z", "+00:00"))
-    except (TypeError, ValueError):
-        return None
-    if start.tzinfo is None:
-        start = start.replace(tzinfo=timezone.utc)
-    return (datetime.now(timezone.utc) - start).total_seconds()
-
-
-async def _simulation_flow(run_id: str, case_id: str) -> FlowMapSimulation | None:
-    """Resolve the deployment's bound simulation task and derive client flow.
-
-    Splits the simulation's failures into client-side timeouts (``status_code``
-    is null — the client never received an HTTP response) and backend errors
-    (a 4xx/5xx response), then converts each into a per-second rate over a
-    trailing window (see ``_SIMULATION_RATE_WINDOW``) so the flow map shows
-    current traffic rather than a diluted lifetime average.
-    """
-    key = (run_id, case_id)
-    cached = _simulation_cache.get(key)
-    if cached is not None:
-        cached_at, summary = cached
-        if time.monotonic() - cached_at < _SIMULATION_CACHE_TTL:
-            return summary
-
-    summary: FlowMapSimulation | None = None
-    try:
-        task = await latest_task_for_deployment(run_id, case_id)
-    except Exception:
-        logger.warning("Unable to resolve simulation task for flow map", exc_info=True)
-        task = None
-    if task is not None:
-        payload = None
-        if task.result is not None and isinstance(task.result.summary, dict):
-            payload = task.result.summary
-        elif isinstance(task.live_summary, dict):
-            payload = task.live_summary
-        elif task.status == "running":
-            # A running task has no persisted result, and ``load_task`` doesn't
-            # attach a live summary. Derive one from the in-progress artifacts
-            # so the flow map reflects live client traffic instead of going
-            # blank until the run completes.
-            try:
-                payload = await asyncio.to_thread(live_summary_from_artifacts, task)
-            except Exception:
-                logger.warning(
-                    "Unable to compute live simulation summary for flow map",
-                    exc_info=True,
-                )
-                payload = None
-        if payload is not None:
-            duration = payload.get("duration_seconds")
-            total = payload.get("total_requests")
-            successful = payload.get("successful_requests")
-            failed = payload.get("failed_requests")
-            timeouts: float | None = None
-            backend_errors: float | None = None
-            breakdown = payload.get("status_code_breakdown")
-            if isinstance(breakdown, list):
-                timeouts = 0.0
-                backend_errors = 0.0
-                for entry in breakdown:
-                    if not isinstance(entry, dict):
-                        continue
-                    count = entry.get("count")
-                    if not isinstance(count, (int, float)):
-                        continue
-                    if entry.get("status_code") is None:
-                        timeouts += float(count)
-                    else:
-                        backend_errors += float(count)
-
-            # Client-side flow rates over a trailing window anchored to *now*
-            # (the run's elapsed wall-clock time), so the map tracks current
-            # traffic: an active run shows its live success/fail rate (4xx /
-            # timeout included), while an idle or completed run reads 0 rather
-            # than replaying a frozen historical value. Failures are split
-            # using the *window's own* per-bucket timeout/backend counts, not
-            # the lifetime ``status_code_breakdown`` — scaling the window rate
-            # by a lifetime share diluted backend 4xx/5xx failures (a small,
-            # concentrated burst) to near-zero and made them invisible.
-            success_rate: float | None = None
-            arrival_rate: float | None = None
-            timeout_rate: float | None = None
-            backend_rate: float | None = None
-            timeline = payload.get("completion_timeline")
-            # The timeline buckets are relative to the first request's arrival
-            # (``timeline_origin_seconds``), not the task's ``started_at``. The
-            # backend warm-up gap between the two (aiperf startup, ~10s here)
-            # would otherwise push a 5s trailing window entirely past the live
-            # timeline's tail and zero every rate while the run is actively
-            # failing. Anchor the window to the timeline's own origin so a
-            # running run reads its live tail and an idle/finished run (now
-            # minus origin beyond the frozen timeline) still slides to 0.
-            window_end = _run_elapsed_seconds(task)
-            origin = payload.get("timeline_origin_seconds")
-            if isinstance(origin, (int, float)) and math.isfinite(origin) and origin > 0:
-                window_end = time.time() - float(origin)
-            if window_end is not None:
-                success_rate = _timeline_rate(
-                    timeline, "successful_requests", window_end=window_end
-                )
-                arrival_rate = _timeline_rate(
-                    timeline, "arrived_requests", window_end=window_end
-                )
-                timeout_rate = _timeline_rate(
-                    timeline, "client_timeout_requests", window_end=window_end
-                )
-                backend_rate = _timeline_rate(
-                    timeline, "backend_error_requests", window_end=window_end
-                )
-            summary = FlowMapSimulation(
-                task_id=task.id,
-                duration_seconds=duration,
-                total_requests=total,
-                successful_requests=successful,
-                failed_requests=failed,
-                client_timeout_requests=timeouts,
-                backend_error_requests=backend_errors,
-                arrival_request_rate=arrival_rate,
-                success_request_rate=success_rate,
-                failed_request_rate=(
-                    (timeout_rate or 0.0) + (backend_rate or 0.0)
-                    if timeout_rate is not None or backend_rate is not None
-                    else None
-                ),
-                client_timeout_rate=timeout_rate,
-                backend_error_rate=backend_rate,
-            )
-    _simulation_cache[key] = (time.monotonic(), summary)
-    return summary
-
-
 def _sum_metrics(
     metrics_by_name: dict[str, dict[str, float | None]]
 ) -> dict[str, float | None]:
@@ -461,11 +248,52 @@ def _cache_queries(matcher: str) -> dict[str, str]:
     }
 
 
+# Prometheus matches with RE2, which rejects escapes it has no meaning for
+# (notably "\-", which re.escape emits). Escape only the true metacharacters;
+# "-" is not one outside a character class.
+_RE2_META = re.compile(r"([\\.+*?()|\[\]{}^$])")
+
+
+def _re2_escape(value: str) -> str:
+    return _RE2_META.sub(r"\\\1", value)
+
+
+def _epp_phase_queries(
+    namespace: str,
+    role_instances: dict[str, list[str]],
+) -> dict[str, str]:
+    """PromQL splitting the EPP's in-flight requests across pipeline phases.
+
+    The EPP publishes no per-phase in-flight counter: llm_d_epp_request_running
+    carries only fairness_id/priority/model_name, and its one endpoint-labelled
+    gauge (llm_d_epp_per_endpoint_queue_size) mirrors the servers' *waiting*
+    queues, which sit at zero whenever the pipeline keeps up — it says nothing
+    about which phase the work is in. Counting each role's own waiting plus
+    running gauges does, and in steady state the two sum to request_running
+    exactly. They come from the model servers rather than the EPP, so a scrape
+    landing mid-ramp can leave the parts briefly out of step with the total;
+    the values are reported as observed rather than rescaled to fit.
+    """
+    promqls: dict[str, str] = {}
+    for role, key in (("prefill", "prefill_inflight"), ("decode", "decode_inflight")):
+        pods = role_instances.get(role) or []
+        if not pods:
+            continue
+        pod_re = "|".join(_re2_escape(pod) for pod in pods)
+        matcher = f'{{namespace="{namespace}", pod=~"{pod_re}"}}'
+        promqls[key] = (
+            f"sum(vllm:num_requests_waiting{matcher})"
+            f" + sum(vllm:num_requests_running{matcher})"
+        )
+    return promqls
+
+
 async def _role_queries(
     client: httpx.AsyncClient,
     namespace: str,
     role: str,
     instance_names: list[str],
+    role_instances: dict[str, list[str]] | None = None,
 ) -> dict[str, dict[str, float | None]]:
     """Run a role's PromQL queries concurrently; return per-instance metrics.
 
@@ -475,10 +303,24 @@ async def _role_queries(
     """
     if role == "epp":
         matcher = f'{{namespace="{namespace}"}}'
+        _epp_rate = f'sum(irate(llm_d_epp_request_total{matcher}[{RATE_WINDOW}]))'
         promqls = {
-            "request_rate": f'sum(irate(llm_d_epp_request_total{matcher}[{RATE_WINDOW}]))',
-            "success_request_rate": f'sum(irate(llm_d_epp_request_total{matcher}[{RATE_WINDOW}]))',
+            # The EPP is a pass-through router, not a queueing stage: it holds
+            # no admission buffer of its own (its only queue gauges,
+            # llm_d_epp_average_queue_size / _per_endpoint_queue_size, are its
+            # *view of the model servers'* queues, labelled by
+            # model_server_endpoint) and dispatches every request downstream
+            # immediately. llm_d_epp_request_total is incremented on receipt,
+            # so arrival == throughput == outflow and all three intentionally
+            # share one query. That is why the users -> epp and epp -> prefill
+            # hops always carry the same rate; it is conservation, not a bug.
+            "request_rate": _epp_rate,
+            "arrival_request_rate": _epp_rate,
+            "success_request_rate": _epp_rate,
+            # In-flight (dispatched, still streaming), NOT queued-and-waiting.
             "queue_length": f'sum(llm_d_epp_request_running{matcher})',
+            # Which phase that in-flight work is in (see _epp_phase_queries).
+            **_epp_phase_queries(namespace, role_instances or {}),
             "input_token_rate": (
                 f'sum(irate(llm_d_epp_request_input_tokens_sum{matcher}[{RATE_WINDOW}]))'
             ),
@@ -499,6 +341,18 @@ async def _role_queries(
         "request_rate": (
             f'sum(irate(vllm:request_success_total{matcher}[{RATE_WINDOW}])) by (pod)'
         ),
+        # vLLM only exposes a *completion* counter (request_success_total), not
+        # an arrival counter. Reconstruct the true ingress via flow
+        # conservation: arrival = outflow (all finished_reason) + the rate of
+        # change of in-flight depth (waiting + running). The derivative terms
+        # capture a burst the instant it lands in the queue, even before any
+        # request completes — this is what makes users -> stage exceed
+        # stage -> output while the queue absorbs a burst.
+        "arrival_request_rate": (
+            f'sum by (pod) (irate(vllm:request_success_total{matcher}[{RATE_WINDOW}]))'
+            f' + sum by (pod) (deriv(vllm:num_requests_waiting{matcher}[{RATE_WINDOW}]))'
+            f' + sum by (pod) (deriv(vllm:num_requests_running{matcher}[{RATE_WINDOW}]))'
+        ),
         "success_request_rate": (
             f'sum(irate(vllm:request_success_total{{namespace="{namespace}", '
             f'pod=~"{pod_re}", finished_reason=~"{SUCCESS_REASONS}"}}[{RATE_WINDOW}])) by (pod)'
@@ -506,6 +360,14 @@ async def _role_queries(
         "failed_request_rate": (
             f'sum(rate(vllm:request_success_total{{namespace="{namespace}", '
             f'pod=~"{pod_re}", finished_reason=~"{FAIL_REASONS}"}}[{FAIL_RATE_WINDOW}])) by (pod)'
+        ),
+        "client_timeout_rate": (
+            f'sum(rate(vllm:request_success_total{{namespace="{namespace}", '
+            f'pod=~"{pod_re}", finished_reason="abort"}}[{FAIL_RATE_WINDOW}])) by (pod)'
+        ),
+        "backend_error_rate": (
+            f'sum(rate(vllm:request_success_total{{namespace="{namespace}", '
+            f'pod=~"{pod_re}", finished_reason="error"}}[{FAIL_RATE_WINDOW}])) by (pod)'
         ),
         "queue_length": f'sum(vllm:num_requests_waiting{matcher}) by (pod)',
         "input_token_rate": (
@@ -554,12 +416,11 @@ async def _component_latency(
     return None
 
 
-async def build_flow_map(cluster_id: str | None, run_id: str, case_id: str) -> FlowMapResponse:
-    """Assemble the request-pipeline Flow Map for a deployment."""
-    _, _, _, namespace, cluster_id = _deployment_target(cluster_id, run_id, case_id)
+async def build_flow_map(execution_id: str, cluster_id: str | None = None) -> FlowMapResponse:
+    """Assemble the request-pipeline Flow Map for a deployment execution."""
+    _context, namespace, cluster_id = _deployment_target(execution_id, cluster_id)
     local_port = await _prometheus_local_port(cluster_id)
     instances = await _discover_components(namespace, cluster_id)
-    simulation = await _simulation_flow(run_id, case_id)
 
     components: list[FlowMapComponent] = []
     by_role: dict[str, FlowMapComponent] = {}
@@ -582,6 +443,7 @@ async def build_flow_map(cluster_id: str | None, run_id: str, case_id: str) -> F
                         namespace,
                         role,
                         instances[role],
+                        instances,
                     )
                     for role in present_roles
                 )
@@ -613,11 +475,16 @@ async def build_flow_map(cluster_id: str | None, run_id: str, case_id: str) -> F
                 FlowMapInstance(
                     name=name,
                     request_rate=metrics.get("request_rate"),
+                    arrival_request_rate=metrics.get("arrival_request_rate"),
                     success_request_rate=metrics.get("success_request_rate"),
                     failed_request_rate=metrics.get("failed_request_rate"),
+                    client_timeout_rate=metrics.get("client_timeout_rate"),
+                    backend_error_rate=metrics.get("backend_error_rate"),
                     input_token_rate=metrics.get("input_token_rate"),
                     output_token_rate=metrics.get("output_token_rate"),
                     queue_length=metrics.get("queue_length"),
+                    prefill_inflight=metrics.get("prefill_inflight"),
+                    decode_inflight=metrics.get("decode_inflight"),
                     kv_cache_usage_perc=metrics.get("kv_cache_usage_perc"),
                     prefix_cache_hit_rate=metrics.get("prefix_cache_hit_rate"),
                     external_prefix_cache_hit_rate=metrics.get("external_prefix_cache_hit_rate"),
@@ -632,8 +499,11 @@ async def build_flow_map(cluster_id: str | None, run_id: str, case_id: str) -> F
         if present and metrics_by_name:
             totals = _sum_metrics(metrics_by_name)
             component.request_rate = totals.get("request_rate")
+            component.arrival_request_rate = totals.get("arrival_request_rate")
             component.success_request_rate = totals.get("success_request_rate")
             component.failed_request_rate = totals.get("failed_request_rate")
+            component.client_timeout_rate = totals.get("client_timeout_rate")
+            component.backend_error_rate = totals.get("backend_error_rate")
             component.input_token_rate = totals.get("input_token_rate")
             component.output_token_rate = totals.get("output_token_rate")
             component.queue_length = totals.get("queue_length")
@@ -685,12 +555,10 @@ async def build_flow_map(cluster_id: str | None, run_id: str, case_id: str) -> F
         message = "No EPP, prefill, or decode components found in this namespace."
 
     return FlowMapResponse(
-        run_id=run_id,
-        case_id=case_id,
+        execution_id=execution_id,
         namespace=namespace,
         prometheus_reachable=local_port is not None,
         message=message,
         components=components,
         edges=edges,
-        simulation=simulation,
     )

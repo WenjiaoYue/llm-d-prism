@@ -227,10 +227,10 @@ def test_shared_api_registers_scoped_monitoring_routes():
     client = TestClient(app)
     paths = client.get("/api/simulation/openapi.json").json()["paths"]
 
-    assert "/api/monitoring/cluster-stack/status" in paths
-    assert "/api/monitoring/cluster-stack/installations" in paths
-    assert "/api/monitoring/cluster-stack/operations/{operation_id}" in paths
-    assert "/api/monitoring/cluster-stack/links" in paths
+    assert "/api/v1/monitoring/cluster-stack/status" in paths
+    assert "/api/v1/monitoring/cluster-stack/installations" in paths
+    assert "/api/v1/monitoring/cluster-stack/operations/{operation_id}" in paths
+    assert "/api/v1/monitoring/cluster-stack/links" in paths
 
 
 def test_operation_path_cannot_escape_store(tmp_path: Path):

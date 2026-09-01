@@ -72,11 +72,30 @@ parameters filter the flattened execution list. For example:
 
 `GET /api/v1/deployments/executions?status=ready&cluster_id=cluster-1`
 
-The response is `{ "items": [...] }`. Each item contains the execution, run,
-and case IDs; lifecycle status; model; namespace; internal endpoint; any
-already-persisted forwarded endpoint; cluster identity; guide; and creation
-time. Listing executions never creates a port-forward. Call the case endpoint
-action below when a locally reachable endpoint is required.
+The response is `{ "items": [...] }`. Each item contains the `execution_id`;
+lifecycle status; model; namespace; internal endpoint; any already-persisted
+forwarded endpoint; cluster identity; guide; and creation time. `run_id` and
+`case_id` are deliberately omitted: `execution_id` is the only deployment
+reference Deploy exposes to other modules. Listing executions never creates a
+port-forward. Call the execution endpoint action below when a locally reachable
+endpoint is required.
+
+### Get One Deployment Execution
+
+`GET /api/v1/deployments/executions/{executionId}`
+
+Returns the same projection as the list entry, or `404` when no execution
+matches.
+
+### Connect a Deployment Execution
+
+`POST /api/v1/deployments/executions/{executionId}/endpoint`
+
+Ensures a host-reachable endpoint by reusing a healthy `kubectl port-forward`
+or rebuilding a dead one, then returns
+`{ success, execution_id, id, local_port, endpoint, forwarded_endpoint, namespace, service, remote_port }`.
+This is required because a stored `endpoint` is an in-cluster ClusterIP URL and
+tunnels do not survive a backend restart.
 
 ### Create a Run
 

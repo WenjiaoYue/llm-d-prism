@@ -6,23 +6,22 @@ import logging
 
 from fastapi import APIRouter, HTTPException, Query
 
-from llm_d_bench.deploy.monitoring import DeploymentMonitoringError
+from llm_d_bench.monitoring.deployment.service import DeploymentMonitoringError
 
 from .models import FlowMapResponse
 from .service import build_flow_map
 
 logger = logging.getLogger(__name__)
-router = APIRouter(prefix="/api/monitoring/profiling", tags=["deployment-profiling"])
+router = APIRouter(prefix="/api/v1/monitoring/profiling", tags=["deployment-profiling"])
 
 
 @router.get("/flow-map", response_model=FlowMapResponse)
 async def flow_map(
-    run_id: str = Query(max_length=128),
-    case_id: str = Query(max_length=128),
+    execution_id: str = Query(max_length=128),
     cluster_id: str | None = Query(default=None, max_length=64),
 ) -> FlowMapResponse:
     try:
-        return await build_flow_map(cluster_id, run_id, case_id)
+        return await build_flow_map(execution_id, cluster_id)
     except DeploymentMonitoringError as error:
         raise HTTPException(
             status_code=error.status_code,

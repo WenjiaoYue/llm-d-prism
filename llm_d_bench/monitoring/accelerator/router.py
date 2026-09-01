@@ -28,7 +28,7 @@ from .service import (
 )
 
 logger = logging.getLogger(__name__)
-router = APIRouter(prefix="/api/monitoring/accelerators", tags=["accelerator-observability"])
+router = APIRouter(prefix="/api/v1/monitoring/accelerators", tags=["accelerator-observability"])
 
 
 def _http_error(error: AcceleratorError) -> HTTPException:

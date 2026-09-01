@@ -6,10 +6,12 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
+from fastapi import HTTPException
 
 from llm_d_bench.deploy.contracts import DeploymentCaseStatus, DeploymentStatus
 
 router = importlib.import_module("llm_d_bench.deploy.router")
+executions = importlib.import_module("llm_d_bench.deploy.executions")
 
 
 @pytest.mark.asyncio
@@ -83,11 +85,11 @@ async def test_list_ready_executions_is_side_effect_free_and_filtered(monkeypatc
         cases=[_case(ready.execution_id), _case(failed.execution_id)],
         created_at=datetime.now(UTC),
     )
-    executions = {ready.execution_id: ready, failed.execution_id: failed}
+    store = {ready.execution_id: ready, failed.execution_id: failed}
     monkeypatch.setattr(
-        router,
+        executions,
         "_store",
-        SimpleNamespace(list_runs=lambda: [run], get_execution=executions.get),
+        SimpleNamespace(list_runs=lambda: [run], get_execution=store.get),
     )
 
     response = await router.list_executions(
@@ -98,19 +100,59 @@ async def test_list_ready_executions_is_side_effect_free_and_filtered(monkeypatc
     assert len(response["items"]) == 1
     assert response["items"][0] == {
         "execution_id": "execution-ready",
-        "run_id": "run-1",
-        "case_id": "case-execution-ready",
         "status": "ready",
-        "model": "Qwen",
-        "namespace": "namespace",
-        "endpoint": "http://execution-ready.namespace.svc:8000",
-        "forwarded_endpoint": None,
-        "guide": "optimized-baseline",
         "cluster_id": "cluster-1",
         "cluster_session_id": "session-1",
+        "namespace": "namespace",
+        "name": "qwen",
+        "model": "Qwen",
+        "backend": "vllm",
+        "guide": "optimized-baseline",
+        "endpoint": "http://execution-ready.namespace.svc:8000",
+        "forwarded_endpoint": None,
+        "replicas": None,
+        "tensor_parallel_size": None,
+        "image": None,
         "preserve_deployment": True,
         "created_at": ready.created_at.isoformat(),
     }
+
+
+@pytest.mark.asyncio
+async def test_execution_payload_omits_run_and_case_identifiers(monkeypatch):
+    """run_id/case_id stay inside Deploy and must not leak to API consumers."""
+    ready = _execution("execution-ready", DeploymentStatus.READY)
+    run = SimpleNamespace(
+        id="run-1",
+        provenance={"cluster_server_id": "cluster-1"},
+        cases=[_case(ready.execution_id)],
+        created_at=datetime.now(UTC),
+    )
+    monkeypatch.setattr(
+        executions,
+        "_store",
+        SimpleNamespace(list_runs=lambda: [run], get_execution=lambda _id: ready),
+    )
+
+    payload = await router.get_execution("execution-ready")
+
+    assert payload["execution_id"] == "execution-ready"
+    assert "run_id" not in payload
+    assert "case_id" not in payload
+
+
+@pytest.mark.asyncio
+async def test_get_execution_reports_missing_execution(monkeypatch):
+    monkeypatch.setattr(
+        executions,
+        "_store",
+        SimpleNamespace(list_runs=lambda: [], get_execution=lambda _id: None),
+    )
+
+    with pytest.raises(HTTPException) as error:
+        await router.get_execution("absent")
+
+    assert error.value.status_code == 404
 
 
 @pytest.mark.asyncio
@@ -123,7 +165,7 @@ async def test_list_executions_rejects_other_cluster(monkeypatch):
         created_at=datetime.now(UTC),
     )
     monkeypatch.setattr(
-        router,
+        executions,
         "_store",
         SimpleNamespace(list_runs=lambda: [run], get_execution=lambda _id: ready),
     )
