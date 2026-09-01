@@ -138,7 +138,7 @@ class PdDisaggregationAdapter:
         if status != 0:
             return ValidationResult(False, [(stderr or stdout).strip()])
         services = json.loads(stdout).get("items", [])
-        service = next((item for item in services if any(token in item["metadata"]["name"] for token in ("gateway", "inference", "router"))), None)
+        service = next((item for item in services if any(token in item["metadata"]["name"] for token in ("epp", "gateway", "inference", "router"))), None)
         if service is None:
             return ValidationResult(False, ["pd-disaggregation routing service was not discovered"])
         port = next((item["port"] for item in service["spec"].get("ports", []) if item.get("name") in {"http", "default", "web"} or item.get("port") == 80), None)

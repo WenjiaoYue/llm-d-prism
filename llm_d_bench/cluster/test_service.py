@@ -28,12 +28,19 @@ def test_active_gpu_allocations_ignore_admin_access_monitoring_claims():
 
 
 @pytest.mark.asyncio
-async def test_model_secret_discovery_returns_coordinates_without_values(monkeypatch):
+async def test_model_secret_discovery_returns_external_coordinates_without_values(monkeypatch):
     payload = {
         "items": [
             {
                 "metadata": {"namespace": "models", "name": "huggingface", "creationTimestamp": "now"},
                 "data": {"HF_TOKEN": "must-not-be-returned"},
+            },
+            {
+                "metadata": {
+                    "namespace": f"{service.cluster_settings.namespace_prefix}failed-deployment",
+                    "name": "llm-d-hf-token",
+                },
+                "data": {"HF_TOKEN": "copied-deployment-token"},
             },
             {"metadata": {"namespace": "models", "name": "unrelated"}, "data": {"OTHER": "value"}},
         ]

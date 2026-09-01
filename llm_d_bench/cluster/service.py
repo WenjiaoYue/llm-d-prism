@@ -49,16 +49,19 @@ async def cluster_is_ready(cluster: registry.Cluster) -> bool:
 
 
 async def list_model_secrets(cluster: registry.Cluster) -> list[dict[str, str]]:
-    """List Secret coordinates containing HF_TOKEN without exposing values."""
+    """List external Secret coordinates containing HF_TOKEN without exposing values."""
     result = await run_kubectl(["get", "secrets", "-A", "-o", "json"], cluster_id=cluster.id, timeout=30)
     payload = json_output(result, "model credential discovery")
     secrets = []
     for item in payload.get("items", []):
         metadata = item.get("metadata") or {}
+        namespace = str(metadata.get("namespace") or "default")
+        if namespace.startswith(cluster_settings.namespace_prefix):
+            continue
         if "HF_TOKEN" not in (item.get("data") or {}):
             continue
         secrets.append({
-            "namespace": str(metadata.get("namespace") or "default"),
+            "namespace": namespace,
             "name": str(metadata.get("name") or ""),
             "createdAt": str(metadata.get("creationTimestamp") or ""),
         })

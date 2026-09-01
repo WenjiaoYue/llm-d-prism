@@ -2,6 +2,7 @@
 
 import importlib
 import json
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -10,6 +11,8 @@ from pydantic import ValidationError
 from llm_d_bench.evaluate.models import BenchmarkSource
 from llm_d_bench.evaluate.router import (
     _execution_accelerator_profile,
+    _harness_proxy_override,
+    _install_helm_proxy_wrapper,
     _managed_benchmark_root,
     _prepare_benchmark_storage,
 )
@@ -38,6 +41,41 @@ def test_managed_benchmark_cache_is_source_specific(monkeypatch, tmp_path):
     second = _managed_benchmark_root("https://example.com/a.git", "v2")
     assert first != second
     assert first.parent == second.parent == tmp_path / "llmdbenchmark"
+
+
+def test_helm_proxy_wrapper_scopes_proxy_to_helm(monkeypatch, tmp_path):
+    helm = tmp_path / "system-bin" / "helm"
+    helm.parent.mkdir()
+    helm.write_text("#!/bin/sh\n", encoding="utf-8")
+    helm.chmod(0o700)
+    environment = {"PATH": str(helm.parent)}
+
+    _install_helm_proxy_wrapper(
+        tmp_path / "output",
+        environment,
+        {"HTTPS_PROXY": "http://proxy.example:911", "NO_PROXY": "localhost"},
+    )
+
+    wrapper = tmp_path / "output" / ".bin" / "helm"
+    assert wrapper.is_file()
+    assert environment["PATH"].split(os.pathsep)[0] == str(wrapper.parent)
+    assert "proxy.example:911" in wrapper.read_text(encoding="utf-8")
+
+
+def test_harness_proxy_override_injects_proxy_values_directly():
+    override = _harness_proxy_override({
+        "HTTP_PROXY": "http://proxy.example:911",
+        "HTTPS_PROXY": "http://proxy.example:911",
+        "NO_PROXY": "localhost,.svc",
+        "http_proxy": "ignored-duplicate",
+    })
+
+    assert override is not None
+    assert json.loads(override.split("=", 1)[1]) == [
+        {"name": "HTTP_PROXY", "value": "http://proxy.example:911"},
+        {"name": "HTTPS_PROXY", "value": "http://proxy.example:911"},
+        {"name": "NO_PROXY", "value": "localhost,.svc"},
+    ]
 
 
 def test_accelerator_profile_is_derived_from_deployment_manifest():
@@ -86,6 +124,24 @@ async def test_benchmark_storage_creates_prebound_target_node_volume(monkeypatch
     assert persistent_volume["spec"]["claimRef"] == {
         "namespace": "deployment-namespace", "name": "workload-pvc"
     }
+    assert persistent_volume["spec"]["accessModes"] == ["ReadWriteOnce"]
     assert persistent_volume["spec"]["nodeAffinity"]["required"]["nodeSelectorTerms"][0][
         "matchExpressions"
     ][0]["values"] == ["smc-18"]
+
+
+@pytest.mark.asyncio
+async def test_benchmark_storage_cleanup_deletes_volume_when_claim_cleanup_fails(monkeypatch):
+    calls = []
+
+    async def fake_kubectl(_environment, *arguments, stdin=None):
+        calls.append(arguments)
+        if arguments[1] == "pvc":
+            raise RuntimeError("namespace is gone")
+        return {}
+
+    monkeypatch.setattr(evaluate_router, "_benchmark_kubectl_json", fake_kubectl)
+
+    await evaluate_router._cleanup_benchmark_storage("deleted-namespace", "benchmark-volume", {})
+
+    assert calls[-1][:3] == ("delete", "persistentvolume", "benchmark-volume")
