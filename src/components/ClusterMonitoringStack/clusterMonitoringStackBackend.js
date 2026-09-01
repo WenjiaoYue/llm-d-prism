@@ -6,7 +6,7 @@
 //
 //     https://www.apache.org/licenses/LICENSE-2.0
 
-const BASE_PATH = '/api/monitoring/cluster-stack';
+const BASE_PATH = '/api/v1/monitoring/cluster-stack';
 
 function errorDetails(payload, response) {
     const detail = payload?.detail;
@@ -87,8 +87,31 @@ export function getClusterStackLinks(namespace, { signal, clusterId } = {}) {
     return requestJson(`${BASE_PATH}/links?${clusterQuery(namespace, clusterId)}`, { signal });
 }
 
-export function getDeploymentFlowMap(clusterId, runId, caseId, { signal } = {}) {
-    const query = new URLSearchParams({ run_id: runId, case_id: caseId });
+export function getDeploymentFlowMap(executionId, { signal, clusterId } = {}) {
+    const query = new URLSearchParams({ execution_id: executionId });
     if (clusterId) query.set('cluster_id', clusterId);
-    return requestJson(`/api/monitoring/profiling/flow-map?${query.toString()}`, { signal });
+    return requestJson(`/api/v1/monitoring/profiling/flow-map?${query.toString()}`, { signal });
+}
+
+export function getClusterDeploymentMonitoring(clusterId, { signal } = {}) {
+    return requestJson(
+        `/api/v1/monitoring/deployments?cluster_id=${encodeURIComponent(clusterId)}`,
+        { signal },
+    );
+}
+
+export function getDeploymentMonitoring(executionId, { signal, clusterId } = {}) {
+    const query = clusterId ? `?cluster_id=${encodeURIComponent(clusterId)}` : '';
+    return requestJson(
+        `/api/v1/monitoring/deployments/${encodeURIComponent(executionId)}${query}`,
+        { signal },
+    );
+}
+
+export function manageDeploymentMonitoring(executionId, action, { clusterId } = {}) {
+    const query = clusterId ? `?cluster_id=${encodeURIComponent(clusterId)}` : '';
+    return requestJson(
+        `/api/v1/monitoring/deployments/${encodeURIComponent(executionId)}/${encodeURIComponent(action)}${query}`,
+        { method: 'POST' },
+    );
 }

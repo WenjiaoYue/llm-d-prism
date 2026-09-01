@@ -8,8 +8,8 @@
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-    Activity, AlertTriangle, ArrowLeft, Brain, GitBranch, Maximize2,
-    Repeat, RotateCcw, Send, Users, Zap, ZoomIn, ZoomOut,
+    Activity, AlertTriangle, ArrowLeft, GitBranch, Maximize2,
+    RotateCcw, ZoomIn, ZoomOut,
 } from 'lucide-react';
 import * as echarts from 'echarts/core';
 import { SankeyChart } from 'echarts/charts';
@@ -19,6 +19,56 @@ import { Badge, Button, EmptyState, LoadingState, SectionLabel } from '../ui';
 import { getDeploymentFlowMap } from './clusterMonitoringStackBackend';
 
 echarts.use([SankeyChart, TooltipComponent, CanvasRenderer]);
+
+// Sankey hands every node the same nodeWidth, but the users and output columns
+// hold one word rather than a block of metric rows and look bloated at the full
+// card width. Layout stages run in registration order and the built-in sankey
+// layout is registered when the chart module is installed above, so this runs
+// after it. Shrinking those two columns also frees horizontal space, so the
+// remaining columns are re-spread to keep every gap equal — otherwise sankey's
+// own spacing (computed from the uniform nodeWidth) would leave the two inner
+// gaps too tight for their edge labels. Edge geometry is read from the node
+// layout at render time, so the ribbons follow automatically.
+echarts.registerLayout((ecModel) => {
+    ecModel.eachSeriesByType('sankey', (seriesModel) => {
+        if (!seriesModel.get('narrowEndColumns')) return;
+        const graph = seriesModel.getGraph();
+
+        const columns = new Map();
+        let left = Infinity;
+        let right = -Infinity;
+        graph.eachNode((node) => {
+            const layout = node.getLayout();
+            if (!layout || layout.dx == null) return;
+            const key = Math.round(layout.x);
+            if (!columns.has(key)) columns.set(key, []);
+            columns.get(key).push(node);
+            left = Math.min(left, layout.x);
+            right = Math.max(right, layout.x + layout.dx);
+        });
+        const keys = [...columns.keys()].sort((a, b) => a - b);
+        if (keys.length < 2) return;
+
+        // Only an end column is narrowed, and only when every node in it is a
+        // pure source or pure sink — an interior role that happens to be first
+        // or last still needs room for its metric rows.
+        const widthOf = (key, index) => {
+            const isEnd = index === 0 || index === keys.length - 1;
+            const bare = columns.get(key).every((n) => n.inEdges.length === 0 || n.outEdges.length === 0);
+            return isEnd && bare ? END_CARD_W : NODE_CARD_W;
+        };
+        const widths = keys.map(widthOf);
+        const total = widths.reduce((sum, w) => sum + w, 0);
+        const gap = (right - left - total) / (keys.length - 1);
+        if (!(gap > 0)) return;
+
+        let x = left;
+        keys.forEach((key, index) => {
+            columns.get(key).forEach((node) => node.setLayout({ x, dx: widths[index] }, true));
+            x += widths[index] + gap;
+        });
+    });
+});
 
 const PROFILING_TABS = [
     { value: 'flow-map', label: 'Flow Map', icon: GitBranch },
@@ -43,9 +93,17 @@ function formatQueue(value) {
     return value.toFixed(0);
 }
 
+// Adaptive precision: KV-cache usage on a small model under light load sits
+// well below 1% (e.g. 0.36%), and a fixed 0-decimal format would render every
+// such reading as a flat "0%" — indistinguishable from genuinely idle.
 function formatPercent(value) {
     if (value == null || !Number.isFinite(value)) return '—';
-    return `${value.toFixed(0)}%`;
+    if (value === 0) return '0%';
+    const abs = Math.abs(value);
+    if (abs >= 10) return `${value.toFixed(0)}%`;
+    if (abs >= 1) return `${value.toFixed(1)}%`;
+    if (abs >= 0.01) return `${value.toFixed(2)}%`;
+    return value > 0 ? '<0.01%' : '>-0.01%';
 }
 
 const ROLE_COLOR = {
@@ -60,25 +118,9 @@ const ROLE_SHORT = {
     epp: 'EPP', prefill: 'Prefill', decode: 'Decode', output: 'Output',
 };
 
-// Monochrome (white) role glyph rendered inside each node card.
-const ROLE_ICON = {
-    users: Users,
-    epp: Zap,
-    prefill: Brain,
-    decode: Repeat,
-    output: Send,
-};
-
-function roleIconFor(node) {
-    if (!node) return null;
-    if (node.isUser) return ROLE_ICON.users;
-    return ROLE_ICON[node.role] || null;
-}
-
 const LINK_COLOR = {
     success: '#b0c46b',
     error: '#e07a7a',
-    idle: '#64748b',
 };
 
 // Solid dark backdrop for the flow-map canvas. Each ribbon is outlined with
@@ -105,41 +147,170 @@ function FlowToolButton({ children, active, label, onClick }) {
     );
 }
 
+// Pod names end in a replica-set hash + pod hash, and llm-d appends a
+// "-rank-N" worker suffix. Naively keeping the last two segments yields
+// "rank-0" for every model-server pod, making all instances indistinguishable;
+// drop the rank suffix first so the identifying hashes survive.
 function shortInstanceName(name) {
     if (!name) return '';
-    const parts = String(name).split('-');
-    return parts.length > 2 ? parts.slice(-2).join('-') : String(name);
+    const trimmed = String(name).replace(/-rank-\d+$/, '');
+    const parts = trimmed.split('-');
+    return parts.length > 2 ? parts.slice(-2).join('-') : trimmed;
 }
 
 const FLOW_MAP_WIDTH = 1400;
 const FLOW_MAP_HEIGHT = 680;
+// Metrics live inside the node card, so the card is a card rather than the
+// thin bar a sankey normally draws. echarts hard-codes sankey edge labels to
+// the ribbon's centre (SankeyView sets textConfig.position = 'inside'), which
+// is exactly where a label block parked beside the node would land — the two
+// cannot share a gap at any realistic canvas width. Putting the metrics inside
+// the card sidesteps the collision and makes the opaque card back the text, so
+// the rows stay legible over a full-width ribbon.
+const NODE_CARD_W = 208;
+// The users and output columns carry a single word instead of metric rows, so
+// they get a slimmer card. Sankey applies nodeWidth uniformly, so this is
+// applied by narrowing their layout after the fact (see narrowEndColumns).
+const END_CARD_W = 76;
+const CHART_PAD_X = 30;
+// Below this the inter-column gaps get too narrow for the edge rate labels, so
+// the canvas stops shrinking with the panel and scrolls horizontally instead.
+// Sized from the post-shrink card widths so the four gaps still clear the
+// widest edge label ("fail 0.12 req/s") at the narrowest allowed canvas.
+const FLOW_MAP_MIN_WIDTH = 2 * CHART_PAD_X + 3 * NODE_CARD_W + 2 * END_CARD_W + 4 * 105;
+const NODE_GAP = 24;
+const CHART_PAD_Y = 28;
+// Vertical room a node needs for its label block (role 16px, instance 14px and
+// up to four 14px metric rows = 86px) plus padding inside the card.
+const MIN_NODE_PX = 104;
 
-function nodeLabelRich() {
-    return {
-        role: { color: '#e2e8f0', fontSize: 11, fontWeight: 700, lineHeight: 16 },
-        name: { color: '#f8fafc', fontSize: 9, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', lineHeight: 14 },
-        queue: { color: '#f8fafc', fontSize: 9, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', lineHeight: 14 },
-        cache: { color: '#fbbf24', fontSize: 9, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', lineHeight: 14 },
+const MONO_FONT = 'ui-monospace, SFMono-Regular, Menlo, monospace';
+// Metric rows render as three fixed-width columns — name, micro bar, value —
+// so bars start on a common vertical line and values right-align. Without the
+// fixed columns a per-instance stack of ragged rows is harder to scan than the
+// plain text it replaces.
+const LABEL_COL_W = 104;
+const BAR_W = 40;
+const BAR_H = 6;
+const VALUE_COL_W = 30;
+const VALUE_PAD_L = 4;
+const BAR_TRACK = '#334155';
+// Capacity-style metrics (how full is it) escalate cyan -> amber -> red.
+const CAPACITY_STOPS = [[85, '#f87171'], [60, '#fbbf24'], [0, '#22d3ee']];
+// Hit-rate metrics use one flat colour on purpose: a full bar means "good"
+// here and "about to saturate" for capacity, so reusing the escalating palette
+// would read 100% cache hit as an alarm.
+const HIT_COLOR = '#a3e635';
+// Queue depth is unbounded, so a linear bar either pins to full or squashes
+// every normal reading to nothing. Log-scale against a fixed ceiling: the
+// reference never drifts between frames (unlike scaling to the current max)
+// and it matches how depth actually reads — 1 vs 10 matters far more than
+// 100 vs 110.
+const QUEUE_LOG_MAX = 128;
+
+function capacityColor(percent) {
+    for (const [floor, color] of CAPACITY_STOPS) {
+        if (percent >= floor) return color;
+    }
+    return CAPACITY_STOPS[CAPACITY_STOPS.length - 1][1];
+}
+
+function queueFraction(value) {
+    return Math.min(1, Math.log1p(Math.max(0, value)) / Math.log1p(QUEUE_LOG_MAX));
+}
+
+// Builds one row per metric: a full-word label, a micro bar, and the value.
+// A null reading keeps its row but draws no bar at all — "no data" and "zero"
+// must not look alike, which is exactly the confusion an empty track creates.
+function metricRowsFor(node, downstreamRoles) {
+    if (node.isUser || node.role === 'output') return [];
+    const m = node.metrics || {};
+    const rows = [];
+    const addRow = (label, text, fraction, color) => {
+        const hasBar = fraction != null;
+        const fillW = hasBar ? Math.round(Math.min(1, Math.max(0, fraction)) * BAR_W) : 0;
+        rows.push({ label, text, color, hasBar, fillW, restW: hasBar ? BAR_W - fillW : 0 });
     };
+
+    const addDepthRow = (label, value) => {
+        if (value != null && Number.isFinite(value)) {
+            const fraction = queueFraction(value);
+            addRow(label, formatQueue(value), fraction, capacityColor(fraction * 100));
+        } else {
+            addRow(label, '—', null, BAR_TRACK);
+        }
+    };
+
+    // The EPP dispatches immediately and holds no admission buffer, so its
+    // request_running gauge is in-flight work, not a backlog.
+    addDepthRow(node.role === 'epp' ? 'in flight' : 'queue', m.queue_length);
+    if (node.role === 'epp') {
+        // Which phase that in-flight work is in. Requests spend almost all of
+        // their life in decode, so a large "in flight" with a near-empty
+        // prefill share is the healthy shape; the reverse means prefill is the
+        // bottleneck. A role that is not in the pipeline gets no row at all —
+        // an em dash there would imply a missing reading rather than a stage
+        // that does not exist.
+        if (downstreamRoles?.has('prefill')) addDepthRow('at prefill', m.prefill_inflight);
+        if (downstreamRoles?.has('decode')) addDepthRow('at decode', m.decode_inflight);
+        return rows;
+    }
+
+    const addPercentRow = (label, value, color) => {
+        const ok = value != null && Number.isFinite(value);
+        addRow(label, formatPercent(value), ok ? value / 100 : null, color(value));
+    };
+    addPercentRow('KV cache', m.kv_cache_usage_perc, capacityColor);
+    addPercentRow('prefix cache hit', m.prefix_cache_hit_rate, () => HIT_COLOR);
+    addPercentRow('external cache hit', m.external_prefix_cache_hit_rate, () => HIT_COLOR);
+    return rows;
+}
+
+// Rich styles are attached per node (not per series), so each bar segment can
+// carry its own exact pixel width instead of being quantised into shared
+// buckets.
+function nodeLabelRich(rows) {
+    const rich = {
+        role: { color: '#e2e8f0', fontSize: 11, fontWeight: 700, lineHeight: 16 },
+        name: { color: '#f8fafc', fontSize: 9, fontFamily: MONO_FONT, lineHeight: 14 },
+        lbl: { color: '#94a3b8', fontSize: 9, fontFamily: MONO_FONT, lineHeight: 14, width: LABEL_COL_W, align: 'left' },
+        val: { color: '#f8fafc', fontSize: 9, fontFamily: MONO_FONT, lineHeight: 14, width: VALUE_COL_W, align: 'right', padding: [0, 0, 0, VALUE_PAD_L] },
+        gap: { width: BAR_W, height: BAR_H, lineHeight: 14 },
+    };
+    (rows || []).forEach((row, i) => {
+        if (!row.hasBar) return;
+        // Round only the outer ends so the fill and the remaining track read as
+        // a single pill rather than two abutting capsules.
+        if (row.fillW > 0) {
+            rich[`f${i}`] = {
+                width: row.fillW, height: BAR_H, lineHeight: 14,
+                backgroundColor: row.color,
+                borderRadius: row.restW > 0 ? [3, 0, 0, 3] : 3,
+            };
+        }
+        if (row.restW > 0) {
+            rich[`r${i}`] = {
+                width: row.restW, height: BAR_H, lineHeight: 14,
+                backgroundColor: BAR_TRACK,
+                borderRadius: row.fillW > 0 ? [0, 3, 3, 0] : 3,
+            };
+        }
+    });
+    return rich;
 }
 
 function nodeLabelFormatter(params) {
     const node = params.data || {};
-    const isUser = node.isUser;
-    const roleLabel = isUser ? 'USERS' : ((ROLE_SHORT[node.role] || node.role || '').toUpperCase());
-    const showCache = !isUser && node.role !== 'output';
-    const m = node.metrics || {};
-    const queue = m.queue_length;
-    const hasQueue = showCache && queue != null && Number.isFinite(queue);
-    const kv = m.kv_cache_usage_perc;
-    const prefixHit = m.prefix_cache_hit_rate;
-    const extHit = m.external_prefix_cache_hit_rate;
+    const roleLabel = node.isUser ? 'USERS' : ((ROLE_SHORT[node.role] || node.role || '').toUpperCase());
     const lines = [`{role|${roleLabel}}`];
     if (node.shortLabel) lines.push(`{name|${node.shortLabel}}`);
-    if (hasQueue) lines.push(`{queue|queue ${formatQueue(queue)}}`);
-    if (showCache && kv != null && Number.isFinite(kv)) lines.push(`{cache|KV cache ${formatPercent(kv)}}`);
-    if (showCache && prefixHit != null && Number.isFinite(prefixHit)) lines.push(`{cache|prefix hit ${formatPercent(prefixHit)}}`);
-    if (showCache && extHit != null && Number.isFinite(extHit)) lines.push(`{cache|ext hit ${formatPercent(extHit)}}`);
+    (node.metricRows || []).forEach((row, i) => {
+        let bar = '{gap|}';
+        if (row.hasBar) {
+            bar = `${row.fillW > 0 ? `{f${i}|}` : ''}${row.restW > 0 ? `{r${i}|}` : ''}`;
+        }
+        lines.push(`{lbl|${row.label}}${bar}{val|${row.text}}`);
+    });
     return lines.join('\n');
 }
 
@@ -150,8 +321,11 @@ function nodeLabelFormatter(params) {
 // an "ok" ribbon for requests that advance and a "fail" ribbon for the ones
 // that fail at that hop — so failures stay visible at the stage where they
 // occurred instead of pooling into a single Failed sink.
-function buildSankeyOption(present, metric, simulation) {
+function buildSankeyOption(present, metric) {
     const showErrors = metric === 'request';
+    // Which serving roles are actually in this pipeline, so the EPP card only
+    // claims a per-role queue for stages that exist.
+    const downstreamRoles = new Set(present.map((component) => component.role));
 
     // One column per stage: users, each present role's instances, then the
     // output sink column.
@@ -194,16 +368,23 @@ function buildSankeyOption(present, metric, simulation) {
     // Per-stage flow: how much succeeds (continues downstream) and how much
     // fails (becomes the hop's fail ribbon). Token flow has no success/fail
     // split.
+    // `measured` distinguishes "this stage reported 0 req/s" from "this stage
+    // reported nothing at all" (its exporter is unreachable, e.g. the EPP's
+    // /metrics is behind an authenticated endpoint Prometheus cannot scrape).
+    // Both used to collapse to 0 and silently blank out every hop touching the
+    // stage, making a busy pipeline look idle.
     const flowOf = (node) => {
         if (node.isUser || node.role === 'output') {
-            return { success: 0, error: 0 };
-        }
-        if (metric === 'token') {
-            const m = node.metrics || {};
-            const value = (m.input_token_rate ?? 0) + (m.output_token_rate ?? 0);
-            return { success: Number.isFinite(value) && value > 0 ? value : 0, error: 0 };
+            return { success: 0, error: 0, measured: true };
         }
         const m = node.metrics || {};
+        if (metric === 'token') {
+            const inputRate = m.input_token_rate;
+            const outputRate = m.output_token_rate;
+            const measured = Number.isFinite(inputRate) || Number.isFinite(outputRate);
+            const value = (inputRate ?? 0) + (outputRate ?? 0);
+            return { success: measured && value > 0 ? value : 0, error: 0, measured };
+        }
         let success = m.success_request_rate ?? null;
         let fail = m.failed_request_rate ?? null;
         if (success == null && fail == null && m.request_rate != null) {
@@ -213,6 +394,7 @@ function buildSankeyOption(present, metric, simulation) {
         return {
             success: Number.isFinite(success) && success > 0 ? success : 0,
             error: Number.isFinite(fail) && fail > 0 ? fail : 0,
+            measured: Number.isFinite(success) || Number.isFinite(fail),
         };
     };
 
@@ -225,28 +407,57 @@ function buildSankeyOption(present, metric, simulation) {
     // flowing stage-to-stage as parallel ok/fail ribbons).
     const stageCols = columns.slice(1, -1);
     if (stageCols.length) {
-        const first = stageCols[0];
+        // Ingress is read from the first stage that actually reports metrics.
+        // When the entry stage has no exporter, deriving ingress from it would
+        // report zero traffic for the whole pipeline.
+        const measuredIdx = stageCols.findIndex((col) => col.some((n) => n.flow.measured));
+        const ingressIdx = measuredIdx >= 0 ? measuredIdx : 0;
+        const first = stageCols[ingressIdx];
         const last = stageCols[stageCols.length - 1];
-        // Users -> first stage shows the client's *arrival* rate (requests the
-        // client actually pushed into the queue), not the stage's own
-        // processing rate. When the client stops sending, arrival is 0 and the
-        // ingress ribbon collapses to 0 even if downstream stages are still
-        // draining backlog — so it only falls back to the processing rate when
-        // the backend didn't report an arrival rate at all.
+        // The users -> first-stage hop is sourced from the first stage's OWN
+        // Prometheus metrics (not a bound simulation task), matching the
+        // downstream hops' caliber. It uses the stage's ARRIVAL rate rather
+        // than its completion rate: vLLM only exposes a completion counter
+        // (request_success_total), so the backend reconstructs arrival as
+        // completion + the waiting/running depth delta. That lets the entry
+        // hop exceed the exit hop while the queue absorbs a burst, instead of
+        // always matching it. The ok ribbon carries arrival minus the abort /
+        // error portion; the timeout / backend ribbons carry abort / error, so
+        // users' total outflow equals the arrival rate and stays conserved.
         const ingress = first.reduce((sum, n) => sum + n.flow.success + n.flow.error, 0);
-        const hasArrival = simulation && Number.isFinite(simulation.arrival_request_rate);
-        const timeout = simulation && Number.isFinite(simulation.client_timeout_rate) && simulation.client_timeout_rate > 0
-            ? simulation.client_timeout_rate
+        const firstComponent = present[ingressIdx] || {};
+        const timeout = showErrors && Number.isFinite(firstComponent.client_timeout_rate) && firstComponent.client_timeout_rate > 0
+            ? firstComponent.client_timeout_rate
             : 0;
-        const backend = simulation && Number.isFinite(simulation.backend_error_rate) && simulation.backend_error_rate > 0
-            ? simulation.backend_error_rate
+        const backend = showErrors && Number.isFinite(firstComponent.backend_error_rate) && firstComponent.backend_error_rate > 0
+            ? firstComponent.backend_error_rate
             : 0;
+        const arrival = Number.isFinite(firstComponent.arrival_request_rate)
+            ? firstComponent.arrival_request_rate
+            : null;
+        let ingressSuccess;
+        if (!showErrors) {
+            // Token mode: the ingress hop must carry the same token rate as the
+            // rest of the chain. The request-rate reconstruction below is
+            // req/s and would render a token hop in the wrong unit entirely.
+            ingressSuccess = ingress;
+        } else if (Number.isFinite(arrival)) {
+            // Arrival already includes the abort/error portion (they finished,
+            // so they were counted as arrivals), so subtract them before
+            // splitting the remainder into ok + timeout + backend ribbons.
+            ingressSuccess = Math.max(0, arrival - timeout - backend);
+        } else if (Number.isFinite(firstComponent.request_rate)) {
+            ingressSuccess = Math.max(0, firstComponent.request_rate - timeout - backend);
+        } else if (Number.isFinite(firstComponent.success_request_rate)) {
+            ingressSuccess = Math.max(0, firstComponent.success_request_rate);
+        } else {
+            ingressSuccess = ingress;
+        }
         columns[0][0].flow = {
-            success: hasArrival ? Math.max(0, simulation.arrival_request_rate) : ingress,
+            success: ingressSuccess,
             error: showErrors ? timeout + backend : 0,
+            measured: measuredIdx >= 0,
         };
-        // Remember the client-side failure split so the users -> first-stage
-        // hop can render distinct timeout / 4xx fail ribbons.
         columns[0][0].clientTimeout = showErrors ? timeout : 0;
         columns[0][0].clientBackend = showErrors ? backend : 0;
         const outputNode = sinkCol.find((n) => n.role === 'output');
@@ -259,79 +470,162 @@ function buildSankeyOption(present, metric, simulation) {
 
     const indexOfId = new Map(nodes.map((n, i) => [n.id, i]));
 
+    // Per-column flow totals, and a lookup for the nearest column that saw any
+    // traffic. Requests are conserved end to end, so a run of stages reporting
+    // nothing still has to carry whatever the rest of the chain observed.
+    const colFlow = columns.map((col) => ({
+        success: col.reduce((sum, n) => sum + (n.flow.success || 0), 0),
+        error: col.reduce((sum, n) => sum + (n.flow.error || 0), 0),
+    }));
+    const nearestFlow = (ci, key) => {
+        for (let d = 0; d < columns.length; d += 1) {
+            if (colFlow[ci + d] && colFlow[ci + d][key] > 0) return colFlow[ci + d][key];
+            if (colFlow[ci - d] && colFlow[ci - d][key] > 0) return colFlow[ci - d][key];
+        }
+        return 0;
+    };
+
     // Success/fail chain: consecutive columns, distributing each source's
     // success and failure across the downstream column proportional to the
-    // target's total. Idle links get a floor so the topology stays visible
-    // (and labelable) at rest. Every adjacent hop therefore carries at least
-    // two ribbons — one ok and one fail (plus distinct timeout / 4xx ribbons
-    // on the users -> first-stage hop).
+    // target's total. Every adjacent hop carries an ok ribbon, plus a fail
+    // ribbon only where something actually failed (and distinct timeout / 4xx
+    // ribbons on the users -> first-stage hop).
     const rawLinks = [];
     for (let ci = 0; ci < columns.length - 1; ci += 1) {
         const colA = columns[ci];
         const colB = columns[ci + 1];
         const totalB = colB.reduce((sum, n) => sum + (n.total || 0), 0);
+        // A stage that observed no traffic borrows from the side that did,
+        // rather than zeroing the hop. This matters beyond missing metrics: in
+        // P/D a cache-served request never reaches prefill, so prefill can
+        // legitimately report 0 completions while EPP is admitting requests.
+        // Driving each hop off whichever neighbour saw traffic keeps the chain
+        // connected instead of making the flow vanish mid-diagram.
         for (const a of colA) {
             for (const t of colB) {
-                const share = totalB > 0 ? ((t.total || 0) / totalB) : 0;
-                rawLinks.push({ source: a.id, target: t.id, status: 'success', realValue: (a.flow.success || 0) * share });
+                // Weights apportion a source's outflow across the target
+                // column; with no target-side totals to weigh by, spread evenly.
+                const share = totalB > 0 ? ((t.total || 0) / totalB) : (1 / colB.length);
+                const relaySuccess = () => {
+                    if (colFlow[ci].success > 0) return (a.flow.success || 0) * share;
+                    if (colFlow[ci + 1].success > 0) return (t.flow.success || 0) / colA.length;
+                    return nearestFlow(ci, 'success') / (colA.length * colB.length);
+                };
+                rawLinks.push({ source: a.id, target: t.id, status: 'success', realValue: relaySuccess() });
                 if (!showErrors) continue;
                 if (a.isUser) {
                     // Client-side failures (timeout / 4xx) ride the users ->
                     // first-stage hop and never reach vLLM, so they don't show
-                    // up in any stage's Prometheus fail rate. Keep them as
-                    // distinct fail ribbons alongside the ok ribbon, and fall
-                    // back to a single zero fail ribbon so the hop always has
-                    // at least ok + fail lines even when nothing failed.
+                    // up in any stage's Prometheus fail rate. Emit them as
+                    // distinct fail ribbons alongside the ok ribbon; when
+                    // nothing failed the hop carries the ok ribbon alone.
                     const timeout = a.clientTimeout || 0;
                     const backend = a.clientBackend || 0;
                     if (timeout > 0) rawLinks.push({ source: a.id, target: t.id, status: 'error', failKind: 'timeout', realValue: timeout * share });
                     if (backend > 0) rawLinks.push({ source: a.id, target: t.id, status: 'error', failKind: 'backend', realValue: backend * share });
-                    if (timeout === 0 && backend === 0) rawLinks.push({ source: a.id, target: t.id, status: 'error', failKind: 'stage', realValue: 0 });
                 } else {
                     // Stage-level failures (abort/error at this stage) become
                     // the hop's fail ribbon, flowing toward the next stage.
-                    rawLinks.push({ source: a.id, target: t.id, status: 'error', failKind: 'stage', realValue: (a.flow.error || 0) * share });
+                    // Unlike successes these only travel downstream: a request
+                    // that failed at a later stage crossed this hop just fine,
+                    // so a fail rate must never be back-propagated upstream.
+                    // An entirely unmeasured source still borrows the target,
+                    // otherwise its fail ribbon would be lost outright.
+                    const sourceMeasured = colA.some((n) => n.flow.measured);
+                    let stageFail = 0;
+                    if (colFlow[ci].error > 0) stageFail = (a.flow.error || 0) * share;
+                    else if (!sourceMeasured) stageFail = (t.flow.error || 0) / colA.length;
+                    rawLinks.push({ source: a.id, target: t.id, status: 'error', failKind: 'stage', realValue: stageFail });
                 }
             }
         }
     }
 
-    const totalReal = rawLinks.reduce((sum, l) => sum + l.realValue, 0);
-    const idle = totalReal <= 1e-9;
     const maxReal = rawLinks.reduce((max, l) => Math.max(max, l.realValue), 0);
-    // Idle ribbons are deliberately wider (relative to real traffic) so their
-    // "0" label remains legible.
-    const idleFloor = maxReal > 0 ? maxReal * 0.1 : 1;
 
-    const links = rawLinks.map((l) => {
-        const isLive = l.realValue > 0;
-        return {
-            source: indexOfId.get(l.source),
-            target: indexOfId.get(l.target),
-            status: isLive ? l.status : (l.status === 'error' ? 'error' : 'idle'),
-            failKind: l.failKind,
-            realValue: l.realValue,
-            value: isLive ? l.realValue : idleFloor,
-        };
-    });
+    // A hop with no failures must not advertise one: the ribbon is already
+    // zero-width and invisible, so all it can contribute is a stray red
+    // "fail 0.00 req/s" label. Drop it entirely — the ok ribbon still carries
+    // the hop, so the topology stays complete either way.
+    const keptLinks = rawLinks.filter((l) => l.status !== 'error' || l.realValue > 0);
+
+    // ECharts sizes a sankey node from the flow through it, so a stage with no
+    // traffic collapses to a hairline and its right-hand label (role, instance
+    // name, queue and cache lines) lands on top of its neighbours'. A node's
+    // laid-out height is max(inflow, outflow, node.value) while a ribbon's
+    // width comes from its own value alone, so a floor on the node value buys
+    // box height without ever padding a ribbon: a 0 req/s hop still draws as a
+    // zero-width line, and only the box it connects to stays legible.
+    const inflow = new Map();
+    const outflow = new Map();
+    for (const l of keptLinks) {
+        outflow.set(l.source, (outflow.get(l.source) || 0) + l.realValue);
+        inflow.set(l.target, (inflow.get(l.target) || 0) + l.realValue);
+    }
+    const columnValues = columns.map((col) => col.map(
+        (n) => Math.max(inflow.get(n.id) || 0, outflow.get(n.id) || 0),
+    ));
+
+    // The floor can only hand a node as much room as the canvas has to give:
+    // once a column holds enough instances that an even split drops below the
+    // label block, every node in it overlaps no matter what the traffic is.
+    // Grow the canvas instead — the panel viewport scrolls.
+    const widestColumn = columns.reduce((max, col) => Math.max(max, col.length), 1);
+    const chartHeight = Math.max(
+        FLOW_MAP_HEIGHT,
+        CHART_PAD_Y * 2 + widestColumn * MIN_NODE_PX + (widestColumn - 1) * NODE_GAP,
+    );
+
+    // ECharts scales the whole diagram by ky = min over columns of (usable
+    // height / column value sum), so raising the floor also shrinks ky. The
+    // resulting node height is monotonic in the floor but has no closed form,
+    // so bisect for the smallest floor that still buys MIN_NODE_PX — keeping
+    // the live ribbons as close to their natural scale as possible.
+    const innerHeight = chartHeight - CHART_PAD_Y * 2;
+    const flooredNodePx = (floor) => {
+        let ky = Infinity;
+        columnValues.forEach((col) => {
+            const sum = col.reduce((acc, v) => acc + Math.max(v, floor), 0);
+            if (sum > 0) ky = Math.min(ky, (innerHeight - (col.length - 1) * NODE_GAP) / sum);
+        });
+        return Number.isFinite(ky) ? floor * ky : 0;
+    };
+    let lo = 0;
+    let hi = Math.max(maxReal, 1);
+    for (let i = 0; i < 40; i += 1) {
+        const mid = (lo + hi) / 2;
+        if (flooredNodePx(mid) >= MIN_NODE_PX) hi = mid; else lo = mid;
+    }
+    const nodeFloor = hi;
+
+    const links = keptLinks.map((l) => ({
+        source: indexOfId.get(l.source),
+        target: indexOfId.get(l.target),
+        status: l.status,
+        failKind: l.failKind,
+        realValue: l.realValue,
+        value: l.realValue,
+    }));
 
     const unit = metric === 'token' ? 'tok/s' : 'req/s';
 
     const echartsNodes = columns.flatMap((col, depth) => col.map((node) => {
         const accent = ROLE_COLOR[node.role] || '#94a3b8';
-        const isSink = depth === columns.length - 1;
+        const metricRows = metricRowsFor(node, downstreamRoles);
         return {
             name: node.id,
             depth,
+            value: nodeFloor,
             role: node.role,
             fullName: node.label,
             shortLabel: node.shortLabel,
             isUser: node.isUser,
             metrics: node.metrics,
+            metricRows,
             itemStyle: { color: '#16161f', borderColor: accent, borderWidth: 1.5, borderRadius: 10 },
             label: {
-                position: isSink ? 'left' : 'right',
-                rich: nodeLabelRich(),
+                position: 'inside',
+                rich: nodeLabelRich(metricRows),
             },
         };
     }));
@@ -346,7 +640,7 @@ function buildSankeyOption(present, metric, simulation) {
         realValue: l.realValue,
         lineStyle: {
             color: LINK_COLOR[l.status] || LINK_COLOR.success,
-            opacity: l.status === 'idle' ? 0.35 : 0.8,
+            opacity: 0.8,
             borderColor: FLOW_GAP_COLOR,
             borderWidth: 2,
         },
@@ -356,7 +650,10 @@ function buildSankeyOption(present, metric, simulation) {
 
     const edgeLabel = (params) => {
         const link = params.data || {};
-        if (link.status === 'idle') return '0';
+        // A zero-flow hop is drawn at zero width, so it has no visible ribbon.
+        // Labelling it anyway leaves a stray "fail 0.00 req/s" floating in
+        // empty space.
+        if (!(link.value > 0)) return '';
         if (metric === 'token') return formatRate(link.realValue, unit);
         if (link.status === 'success') return `ok ${formatRate(link.realValue, unit)}`;
         const kind = link.failKind === 'timeout' ? 'timeout' : link.failKind === 'backend' ? '4xx' : 'fail';
@@ -376,7 +673,7 @@ function buildSankeyOption(present, metric, simulation) {
             const link = params.data || {};
             const src = byId.get(link.source) || {};
             const tgt = byId.get(link.target) || {};
-            const rows = [`<b>${endpointName(src)}</b> → <b>${endpointName(tgt)}</b>`, edgeLabel({ data: link })];
+            const rows = [`<b>${endpointName(src)}</b> → <b>${endpointName(tgt)}</b>`, edgeLabel({ data: link })].filter(Boolean);
             if (link.status === 'error' && link.failKind === 'timeout') {
                 rows.push('client timeout — no HTTP response');
             } else if (link.status === 'error' && link.failKind === 'backend') {
@@ -396,6 +693,9 @@ function buildSankeyOption(present, metric, simulation) {
         if (metric === 'token') {
             rows.push(`tokens: ${formatRate(m.input_token_rate, 'tok/s')} in · ${formatRate(m.output_token_rate, 'tok/s')} out`);
         } else {
+            if (m.arrival_request_rate != null && Number.isFinite(m.arrival_request_rate)) {
+                rows.push(`arrival: ${formatRate(m.arrival_request_rate, 'req/s')}`);
+            }
             rows.push(`request: ${formatRate(m.request_rate, 'req/s')}`);
             rows.push(`ok: ${formatRate(m.success_request_rate, 'req/s')} · fail: ${formatRate(m.failed_request_rate, 'req/s')}`);
         }
@@ -415,7 +715,7 @@ function buildSankeyOption(present, metric, simulation) {
     };
 
     return {
-        idle,
+        height: chartHeight,
         option: {
             animationDuration: 200,
             animationDurationUpdate: 300,
@@ -430,12 +730,13 @@ function buildSankeyOption(present, metric, simulation) {
             },
             series: [{
                 type: 'sankey',
-                left: 60,
-                top: 28,
-                right: 60,
-                bottom: 28,
-                nodeWidth: 40,
-                nodeGap: 24,
+                left: CHART_PAD_X,
+                top: CHART_PAD_Y,
+                right: CHART_PAD_X,
+                bottom: CHART_PAD_Y,
+                nodeWidth: NODE_CARD_W,
+                narrowEndColumns: true,
+                nodeGap: NODE_GAP,
                 nodeAlign: 'justify',
                 layoutIterations: 32,
                 draggable: true,
@@ -473,43 +774,12 @@ function buildSankeyOption(present, metric, simulation) {
     };
 }
 
-// Computes the pixel position of each node card's center so a monochrome role
-// glyph can be overlaid inside the card. Sankey labels render outside the card,
-// so the icons are drawn as an HTML overlay on top of the canvas.
-function computeNodeIcons(chart, nodes) {
-    const byName = new Map();
-    for (const node of nodes || []) {
-        if (node && node.name) byName.set(node.name, node);
-    }
-    const model = chart.getModel();
-    const series = model && model.getSeriesByIndex(0);
-    const graph = series && series.getGraph();
-    if (!graph) return [];
-    // Sankey node layout coords are relative to the layout rect (which already
-    // excludes the series' left/top margins), so the canvas position is offset
-    // by layoutInfo.x/y. convertToPixel is an identity map for sankey, so add
-    // the offset explicitly instead of relying on it.
-    const layoutInfo = series.layoutInfo || { x: 0, y: 0 };
-    const icons = [];
-    graph.nodes.forEach((graphNode) => {
-        const data = byName.get(graphNode.id);
-        if (!data || !roleIconFor(data)) return;
-        const layout = graphNode.getLayout();
-        if (!layout || layout.dx == null) return;
-        const x = layoutInfo.x + layout.x + layout.dx / 2;
-        const y = layoutInfo.y + layout.y + layout.dy / 2;
-        icons.push({ id: graphNode.id, x, y, role: data.role, isUser: data.isUser });
-    });
-    return icons;
-}
-
 function FlowMap({ data, metric, onRefresh }) {
     const containerRef = useRef(null);
     const chartRef = useRef(null);
     const scrollRef = useRef(null);
     const [containerWidth, setContainerWidth] = useState(FLOW_MAP_WIDTH);
     const [zoom, setZoom] = useState(1);
-    const [nodeIcons, setNodeIcons] = useState([]);
 
     const zoomIn = () => setZoom((current) => Math.min(current + 0.25, 3));
     const zoomOut = () => setZoom((current) => Math.max(current - 0.25, 0.5));
@@ -519,11 +789,10 @@ function FlowMap({ data, metric, onRefresh }) {
         if (onRefresh) onRefresh();
     };
 
-    const { option, idle } = useMemo(() => {
+    const { option, height: chartHeight } = useMemo(() => {
         const present = (data.components || []).filter((component) => component.present);
-        return buildSankeyOption(present, metric, data.simulation);
+        return buildSankeyOption(present, metric);
     }, [data, metric]);
-    const nodeData = useMemo(() => (option.series[0]?.data) || [], [option]);
 
     useEffect(() => {
         if (!containerRef.current) return undefined;
@@ -552,18 +821,17 @@ function FlowMap({ data, metric, onRefresh }) {
         const chart = chartRef.current;
         if (!chart) return;
         chart.setOption(option);
-        setNodeIcons(computeNodeIcons(chart, nodeData));
-    }, [option, nodeData]);
+    }, [option]);
 
     useEffect(() => {
         const chart = chartRef.current;
         if (!chart) return;
         chart.resize();
-        setNodeIcons(computeNodeIcons(chart, nodeData));
-    }, [zoom, containerWidth, nodeData]);
+    }, [zoom, containerWidth, chartHeight]);
 
-    const width = containerWidth;
-    const height = FLOW_MAP_HEIGHT;
+    // Never shrink past the width the five node cards plus their edge labels
+    // need; the scroll container takes over below that.
+    const width = Math.max(containerWidth, FLOW_MAP_MIN_WIDTH);
 
     return (
         <div className="w-full">
@@ -574,26 +842,9 @@ function FlowMap({ data, metric, onRefresh }) {
                 <FlowToolButton label="Fit view" onClick={fitView}><Maximize2 size={15} /></FlowToolButton>
             </div>
             <div className="relative min-w-0 overflow-hidden rounded-xl border border-slate-800/60 bg-slate-950/50">
-                <div ref={scrollRef} className="overflow-auto" style={{ maxHeight: height + 24 }}>
+                <div ref={scrollRef} className="overflow-auto" style={{ maxHeight: FLOW_MAP_HEIGHT + 24 }}>
                     <div className="relative">
-                        <div ref={containerRef} style={{ width: width * zoom, height: height * zoom, backgroundColor: FLOW_GAP_COLOR }} />
-                        {nodeIcons.map(({ id, x, y, role, isUser }) => {
-                            const Icon = roleIconFor({ role, isUser });
-                            return (
-                                <div
-                                    key={id}
-                                    className="pointer-events-none absolute flex -translate-x-1/2 -translate-y-1/2 items-center justify-center text-slate-100"
-                                    style={{ left: x, top: y }}
-                                >
-                                    <Icon size={13} strokeWidth={2.25} />
-                                </div>
-                            );
-                        })}
-                        {idle && (
-                            <div className="pointer-events-none absolute left-1/2 top-3 -translate-x-1/2 whitespace-nowrap rounded-full border border-slate-700/60 bg-slate-900/80 px-3 py-1 font-mono text-[11px] text-slate-300">
-                                No traffic in the last 2m — pipeline topology shown at rest
-                            </div>
-                        )}
+                        <div ref={containerRef} style={{ width: width * zoom, height: chartHeight * zoom, backgroundColor: FLOW_GAP_COLOR }} />
                     </div>
                 </div>
             </div>
@@ -642,7 +893,7 @@ export function DeploymentProfilingPanel({ clusterId, deployment, onBack }) {
         const load = async (silent = false) => {
             if (!silent) setLoading(true);
             try {
-                const payload = await getDeploymentFlowMap(clusterId, deployment.run_id, deployment.case_id);
+                const payload = await getDeploymentFlowMap(deployment.execution_id, { clusterId });
                 if (cancelled) return;
                 setData(payload);
                 setError(null);
@@ -665,7 +916,7 @@ export function DeploymentProfilingPanel({ clusterId, deployment, onBack }) {
     }, [clusterId, deployment]);
 
     const refresh = () => {
-        getDeploymentFlowMap(clusterId, deployment.run_id, deployment.case_id)
+        getDeploymentFlowMap(deployment.execution_id, { clusterId })
             .then((payload) => { setData(payload); setError(null); })
             .catch((nextError) => setError(nextError.message));
     };

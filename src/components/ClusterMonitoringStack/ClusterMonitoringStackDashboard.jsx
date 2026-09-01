@@ -246,7 +246,7 @@ export default function ClusterMonitoringStackDashboard({ onNavigateBack, onTogg
                 )}
             />
 
-            <main className="w-full max-w-7xl px-6 py-8 flex flex-col space-y-6 z-10 relative">
+            <main className="w-full max-w-none px-6 py-8 flex flex-col space-y-6 z-10 relative">
                 <section className="relative overflow-hidden border border-slate-800/80 rounded-2xl bg-gradient-to-br from-slate-900/90 via-slate-900/50 to-slate-950/90 p-5 shadow-2xl backdrop-blur-xl group transition-all duration-500 hover:border-cyan-500/30">
                     <div className="absolute -top-24 -right-24 w-64 h-64 bg-cyan-500/10 rounded-full blur-3xl group-hover:bg-cyan-500/20 transition-all duration-700 pointer-events-none" />
                     <div className="relative flex flex-col gap-6">

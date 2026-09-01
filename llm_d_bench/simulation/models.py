@@ -64,8 +64,7 @@ class SimulationTaskCreateRequest(FrozenDomainModel):
     cluster_session_id: str | None = Field(default=None, min_length=36, max_length=36)
     endpoint_namespace: str | None = None
     endpoint_service: str | None = None
-    endpoint_deployment_run_id: str | None = None
-    endpoint_deployment_case_id: str | None = None
+    endpoint_deployment_execution_id: str | None = None
     endpoint_cluster_id: str | None = None
     endpoint_cluster_name: str | None = None
     endpoint_deployment_name: str | None = None
@@ -107,8 +106,7 @@ class SimulationTaskRerunRequest(FrozenDomainModel):
     """
 
     endpoint_url: str | None = None
-    endpoint_deployment_run_id: str | None = None
-    endpoint_deployment_case_id: str | None = None
+    endpoint_deployment_execution_id: str | None = None
     endpoint_cluster_id: str | None = None
     endpoint_cluster_name: str | None = None
     endpoint_deployment_name: str | None = None
@@ -213,6 +211,8 @@ class SimulationTask(BaseModel):
     endpoint_mode: EndpointMode = "external"
     endpoint_namespace: str | None = None
     endpoint_service: str | None = None
+    endpoint_deployment_execution_id: str | None = None
+    # Legacy identifiers retained so historical task records stay readable.
     endpoint_deployment_run_id: str | None = None
     endpoint_deployment_case_id: str | None = None
     endpoint_cluster_id: str | None = None

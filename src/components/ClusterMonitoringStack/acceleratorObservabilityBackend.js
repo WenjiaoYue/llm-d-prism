@@ -6,7 +6,7 @@
 //
 //     https://www.apache.org/licenses/LICENSE-2.0
 
-const BASE_PATH = '/api/monitoring/accelerators';
+const BASE_PATH = '/api/v1/monitoring/accelerators';
 
 function errorDetails(payload, response) {
     const detail = payload?.detail;

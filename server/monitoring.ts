@@ -10,7 +10,7 @@ import { Request, Response, Router } from 'express';
 
 export const monitoringRouter = Router();
 
-monitoringRouter.use('/api/monitoring', async (req, res) => {
+monitoringRouter.use('/api/v1/monitoring', async (req, res) => {
     const upstreamBase = process.env.MONITORING_API_URL
         || process.env.SIMULATION_API_URL
         || process.env.OPTIMALBENCH_URL

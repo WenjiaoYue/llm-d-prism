@@ -23,6 +23,7 @@ from llm_d_bench.deploy.router import router as deploy_router
 from llm_d_bench.evaluate import router as evaluate_router
 from llm_d_bench.monitoring.accelerator import router as accelerator_router
 from llm_d_bench.monitoring.cluster_stack import router as cluster_monitoring_stack_router
+from llm_d_bench.monitoring.deployment import router as deployment_monitoring_router
 from llm_d_bench.monitoring.profiling import router as profiling_router
 from llm_d_bench.simulation import router as simulation_router
 
@@ -55,6 +56,7 @@ app.include_router(configuration_router)
 app.include_router(deploy_router)
 app.include_router(evaluate_router)
 app.include_router(cluster_monitoring_stack_router)
+app.include_router(deployment_monitoring_router)
 app.include_router(profiling_router)
 app.include_router(accelerator_router)
 

@@ -65,7 +65,7 @@ import {
 } from './ui';
 import { MultiSelectDropdown } from './common';
 import { downloadFile } from '../utils/download';
-import { connectClusterDeployment, getClusterDeployments } from './OptimizationWorkspace/remoteDeployBackend';
+import { connectDeploymentExecution, getDeploymentExecutions } from './OptimizationWorkspace/remoteDeployBackend';
 
 const FALLBACK_SCENARIOS = [
     { value: 'chat', label: 'Chat' },
@@ -765,11 +765,11 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
             }));
             return;
         }
-        const deploymentKey = `${deployment.run_id}/${deployment.case_id}`;
+        const deploymentKey = deployment.execution_id;
         resetModelDiscovery();
         setConnectingDeployment(true);
         try {
-            const payload = await connectClusterDeployment(deployment.run_id, deployment.case_id);
+            const payload = await connectDeploymentExecution(deployment.execution_id);
             if (!payload?.success || !payload?.endpoint) {
                 throw new Error(payload?.error || 'A port-forward to the deployment could not be established.');
             }
@@ -795,9 +795,7 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
 
     const connectDeploymentEndpoint = (deploymentKey) => {
         setEndpointDeploymentError('');
-        const deployment = endpointDeployments.find((candidate) => (
-            `${candidate.run_id}/${candidate.case_id}` === deploymentKey
-        ));
+        const deployment = endpointDeployments.find((candidate) => candidate.execution_id === deploymentKey);
         void connectDeployment(deployment);
     };
 
@@ -809,8 +807,8 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
         setEndpointDeploymentsLoading(true);
         setEndpointDeploymentError('');
         try {
-            const deployments = (await getClusterDeployments(clusterId)).filter(
-                (deployment) => String(deployment.status).toLowerCase() === 'ready' && deployment.endpoint,
+            const deployments = (await getDeploymentExecutions({ status: 'ready', clusterId })).filter(
+                (deployment) => deployment.execution_id && deployment.endpoint,
             );
             setEndpointDeployments(deployments);
             resetModelDiscovery();
@@ -1482,13 +1480,11 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
         if (form.ttftSlo !== '') backendOptions.ttft_slo = Number(form.ttftSlo) / 1000;
         if (form.tpotSlo !== '') backendOptions.tpot_slo = Number(form.tpotSlo) / 1000;
         if (form.errorRateSlo !== '') backendOptions.error_rate_slo = Number(form.errorRateSlo);
-        const [endpointDeploymentRunId = '', endpointDeploymentCaseId = ''] = (
-            form.endpointMode === 'deployment' ? (form.endpointDeployment || '') : ''
-        ).split('/');
+        const endpointDeploymentExecutionId = form.endpointMode === 'deployment' ? (form.endpointDeployment || '') : '';
         const endpointCluster = endpointClusters.find((cluster) => cluster.id === form.endpointClusterId);
-        const endpointDeployment = endpointDeployments.find((deployment) => (
-            `${deployment.run_id}/${deployment.case_id}` === form.endpointDeployment
-        ));
+        const endpointDeployment = endpointDeployments.find(
+            (deployment) => deployment.execution_id === form.endpointDeployment,
+        );
         const body = {
             name: form.runName.trim() || `${scenarioDisplayName(form.scenario)} simulation`,
             description: form.description.trim()
@@ -1498,8 +1494,7 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
             endpoint_mode: form.endpointMode,
             endpoint_namespace: null,
             endpoint_service: null,
-            endpoint_deployment_run_id: form.endpointMode === 'deployment' ? (endpointDeploymentRunId || null) : null,
-            endpoint_deployment_case_id: form.endpointMode === 'deployment' ? (endpointDeploymentCaseId || null) : null,
+            endpoint_deployment_execution_id: endpointDeploymentExecutionId || null,
             endpoint_cluster_id: form.endpointMode === 'deployment' ? (form.endpointClusterId || null) : null,
             endpoint_cluster_name: form.endpointMode === 'deployment' ? (endpointCluster?.name || null) : null,
             endpoint_deployment_name: form.endpointMode === 'deployment' ? (endpointDeployment?.name || null) : null,
@@ -1621,28 +1616,25 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
         setActionError('');
         try {
             // Legacy deployment tasks created before deployment identity was persisted
-            // have no run_id/case_id, so a rerun would replay their stale endpoint URL.
-            // Fall back to the currently selected ready deployment so the backend can
+            // carry no deployment reference, so a rerun would replay their stale endpoint
+            // URL. Fall back to the currently selected ready deployment so the backend can
             // re-resolve the latest port-forward URL.
             let rerunBody = null;
             if (String(item?.endpoint_mode || '').toLowerCase() === 'deployment'
+                && !item?.endpoint_deployment_execution_id
                 && !item?.endpoint_deployment_run_id
                 && !item?.endpoint_deployment_case_id
                 && form.endpointDeployment) {
-                const [runId = '', caseId = ''] = String(form.endpointDeployment || '').split('/');
-                if (runId && caseId) {
-                    const cluster = endpointClusters.find((candidate) => candidate.id === form.endpointClusterId);
-                    const deployment = endpointDeployments.find((candidate) => (
-                        `${candidate.run_id}/${candidate.case_id}` === form.endpointDeployment
-                    ));
-                    rerunBody = {
-                        endpoint_deployment_run_id: runId,
-                        endpoint_deployment_case_id: caseId,
-                        endpoint_cluster_id: form.endpointClusterId || null,
-                        endpoint_cluster_name: cluster?.name || null,
-                        endpoint_deployment_name: deployment?.name || null,
-                    };
-                }
+                const cluster = endpointClusters.find((candidate) => candidate.id === form.endpointClusterId);
+                const deployment = endpointDeployments.find(
+                    (candidate) => candidate.execution_id === form.endpointDeployment,
+                );
+                rerunBody = {
+                    endpoint_deployment_execution_id: form.endpointDeployment,
+                    endpoint_cluster_id: form.endpointClusterId || null,
+                    endpoint_cluster_name: cluster?.name || null,
+                    endpoint_deployment_name: deployment?.name || null,
+                };
             }
             const payload = await requestJson(`/api/v1/simulation/tasks/${encodeURIComponent(id)}/rerun`, {
                 method: 'POST',
@@ -2741,7 +2733,7 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
                                                                 : 'No ready deployments'}
                                                     </option>
                                                     {endpointDeployments.map((deployment) => {
-                                                        const key = `${deployment.run_id}/${deployment.case_id}`;
+                                                        const key = deployment.execution_id;
                                                         return (
                                                             <option key={key} value={key}>
                                                                 {deployment.name || deployment.model_name || key} · {deployment.namespace}

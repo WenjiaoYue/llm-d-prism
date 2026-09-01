@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Activity, AlertCircle, BarChart3, Boxes, Check, CheckCircle2, ChevronDown, Copy, Cpu, GitBranch, Gpu, Loader2, MemoryStick, MoreVertical, Pause, Play, Plus, RefreshCw, Rocket, Server, Trash2, Upload, Webcam } from 'lucide-react';
 import { Badge, Button, EmptyState, Input, Label, Modal, SectionLabel, Select, StatCard, StatusChip, Textarea, WellLitHeader } from './ui';
-import { getClusterDeploymentMonitoring, manageDeploymentMonitoring } from './OptimizationWorkspace/remoteDeployBackend';
+import { getClusterDeploymentMonitoring, manageDeploymentMonitoring } from './ClusterMonitoringStack/clusterMonitoringStackBackend';
 import { getClusterStackLinks } from './ClusterMonitoringStack/clusterMonitoringStackBackend';
 
 const CENTRAL_NAMESPACE = 'llm-d-monitoring';
@@ -293,17 +293,17 @@ export default function OptimizationClusterOverview({ onNavigate, onNavigateBack
     const hardware = kubernetes.hardware || {};
     const availableDeployments = deployments.filter((deployment) => deployment.status === 'ready');
     const monitoringByDeployment = (deploymentMonitoring.items || []).reduce((acc, item) => {
-        acc[`${item.run_id}-${item.case_id}`] = item;
+        acc[item.execution_id] = item;
         return acc;
     }, {});
     const monitoringStackReady = deploymentMonitoring.stack_ready !== false && deploymentMonitoring.cluster_reachable !== false;
 
     const runMonitoringAction = async (deployment, action) => {
-        const key = `${deployment.run_id}:${deployment.case_id}:${action}`;
+        const key = `${deployment.execution_id}:${action}`;
         setMonitoringAction(key);
         setMonitoringError('');
         try {
-            await manageDeploymentMonitoring(selectedId, deployment.run_id, deployment.case_id, action);
+            await manageDeploymentMonitoring(deployment.execution_id, action, { clusterId: selectedId });
             const payload = await getClusterDeploymentMonitoring(selectedId);
             setDeploymentMonitoring(payload || { items: [] });
         } catch (nextError) {
@@ -629,12 +629,12 @@ export default function OptimizationClusterOverview({ onNavigate, onNavigateBack
                                             <tbody className="divide-y divide-slate-800/70">
                                                         {availableDeployments.map((deployment) => {
                                                             const chip = deploymentChip(deployment.status);
-                                                            const mon = monitoringByDeployment[`${deployment.run_id}-${deployment.case_id}`] || {};
+                                                            const mon = monitoringByDeployment[deployment.execution_id] || {};
                                                             const monChip = monitoringChip(mon.status);
-                                                            const actionKey = `${deployment.run_id}:${deployment.case_id}:`;
+                                                            const actionKey = `${deployment.execution_id}:`;
                                                             const installingEnabled = monitoringStackReady && mon.status !== 'enabled';
                                                             return (
-                                                                <tr key={`${deployment.run_id}-${deployment.case_id}`} className="transition-colors hover:bg-slate-800/40">
+                                                                <tr key={deployment.execution_id || `${deployment.run_id}-${deployment.case_id}`} className="transition-colors hover:bg-slate-800/40">
                                                                     <td className="px-5 py-3 font-mono text-xs text-slate-200">{deployment.name || deployment.guide || '—'}</td>
                                                                     <td className="px-5 py-3 font-mono text-xs text-slate-400">{deployment.namespace || '—'}</td>
                                                                     <td className="px-5 py-3"><StatusChip status={chip.status} label={chip.label} /></td>
@@ -699,8 +699,7 @@ export default function OptimizationClusterOverview({ onNavigate, onNavigateBack
                                                                                                             onNavigate?.('cluster-monitoring-stack', {
                                                                                                                 clusterId: selectedId,
                                                                                                                 profileDeployment: {
-                                                                                                                    run_id: deployment.run_id,
-                                                                                                                    case_id: deployment.case_id,
+                                                                                                                    execution_id: deployment.execution_id,
                                                                                                                     name: deployment.name || deployment.guide || '—',
                                                                                                                     namespace: deployment.namespace,
                                                                                                                 },

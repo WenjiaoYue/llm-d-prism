@@ -27,14 +27,17 @@ from typing import Optional
 
 import yaml
 
-from llm_d_bench.deploy.application import deployment_run_manager
+from llm_d_bench.deploy.executions import (
+    DeploymentExecutionNotFound,
+    get_execution_context,
+    list_execution_contexts,
+)
 from llm_d_bench.utils.kubernetes import (
     cluster_info,
     list_resources,
     scoped_runner,
 )
 
-_store = deployment_run_manager.store
 
 # The central kube-prometheus-stack is installed into this namespace once per
 # cluster (see the cluster observability "install" flow).  Its Prometheus is
@@ -57,6 +60,22 @@ MODELSERVER_ROLES = ("decode", "prefill")
 MARKER_NAME = "llm-d-prism-monitoring"
 EPP_MONITOR_NAME = "llm-d-prism-epp-monitor"
 MODELSERVER_MONITOR_NAME = "llm-d-prism-modelserver-monitor"
+
+# The EPP serves /metrics behind controller-runtime's authn/authz filter, so an
+# anonymous scrape gets 401. Prometheus must present a bearer token; its pod's
+# projected service-account token is used because the kubelet rotates it (a
+# Secret-stored token would silently expire and break scraping).
+SA_TOKEN_FILE = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+# Cluster-scoped RBAC that makes the authenticated scrape actually succeed:
+#   * the EPP's own ServiceAccount must be able to run TokenReview and
+#     SubjectAccessReview, otherwise its filter fails closed (500) for every
+#     token it is handed;
+#   * Prometheus's ServiceAccount must be authorized for the non-resource URL
+#     /metrics, otherwise the SubjectAccessReview denies it (403).
+METRICS_READER_ROLE = "llm-d-prism-metrics-reader"
+METRICS_READER_BINDING = "llm-d-prism-metrics-reader"
+AUTH_DELEGATOR_ROLE = "system:auth-delegator"
+DEFAULT_PROMETHEUS_SERVICE_ACCOUNT = "llmd-kube-prometheus-stack-prometheus"
 
 # Labels applied to every resource we manage so they can be discovered and
 # removed as a group without colliding with user-created monitors.
@@ -85,57 +104,46 @@ def _runner(cluster_id: Optional[str]):
     return scoped_runner(cluster_id)
 
 
-def _resolve_cluster_id(run, cluster_id):
-    """Resolve the effective cluster id, falling back to the run's binding."""
-    cid = str(cluster_id or "") or str(run.provenance.get("cluster_server_id") or "")
-    if not cid:
-        raise DeploymentMonitoringError(
-            "cluster_required", "a cluster id is required", 400
-        )
-    return cid
+def _deployment_target(execution_id, cluster_id=None):
+    """Resolve the cluster and namespace backing a deployment execution.
 
-
-def _deployment_target(cluster_id, run_id, case_id):
-    """Resolve the namespace for a deployment run/case."""
-    run = _store.get_run(run_id)
-    if run is None:
+    Deployment facts come from Deploy's public execution facade; this module
+    never reads Deploy's run store, and callers identify a deployment only by
+    ``execution_id``.
+    """
+    try:
+        context = get_execution_context(execution_id)
+    except DeploymentExecutionNotFound as error:
         raise DeploymentMonitoringError(
-            "deployment_not_found", f"deployment run '{run_id}' not found", 404
-        )
-    cluster_id = _resolve_cluster_id(run, cluster_id)
-    bound = str(run.provenance.get("cluster_server_id") or "")
-    if bound and cluster_id and bound != cluster_id:
+            "deployment_not_found",
+            f"deployment execution '{execution_id}' not found",
+            404,
+        ) from error
+    if cluster_id and context.cluster_id and context.cluster_id != str(cluster_id):
         raise DeploymentMonitoringError(
             "cluster_mismatch",
             "deployment does not belong to the selected cluster",
             404,
         )
-    case = _store.get_case(run_id, case_id)
-    if case is None:
+    resolved_cluster_id = str(cluster_id or "") or (context.cluster_id or "")
+    if not resolved_cluster_id:
         raise DeploymentMonitoringError(
-            "case_not_found", f"deployment case '{case_id}' not found", 404
+            "cluster_required", "a cluster id is required", 400
         )
-    execution = _store.get_execution(case.execution_id) if case.execution_id else None
-    namespace = execution.namespace if execution else None
-    if not namespace:
+    if not context.namespace:
         raise DeploymentMonitoringError(
             "no_namespace", "deployment has no namespace", 400
         )
-    return run, case, execution, namespace, cluster_id
+    return context, context.namespace, resolved_cluster_id
 
 
 def _cluster_deployment_targets(cluster_id):
-    """Yield (run_id, case_id, namespace) for every deployment in a cluster."""
-    targets = []
-    for run in _store.list_runs():
-        if str(run.provenance.get("cluster_server_id") or "") != cluster_id:
-            continue
-        for case in run.cases:
-            execution = _store.get_execution(case.execution_id) if case.execution_id else None
-            namespace = execution.namespace if execution else None
-            if namespace:
-                targets.append((run.id, case.id, namespace))
-    return targets
+    """Yield (execution_id, namespace) for every deployment in a cluster."""
+    return [
+        (context.execution_id, context.namespace)
+        for context in list_execution_contexts(cluster_id=cluster_id)
+        if context.namespace
+    ]
 
 
 async def _central_stack_ready(cluster_id) -> bool:
@@ -163,8 +171,111 @@ async def _discover_epp_service(namespace, cluster_id):
         name = str(metadata.get("name") or "")
         labels = dict(metadata.get("labels") or {})
         if _is_epp_service(name, labels):
-            return {"name": name, "labels": labels}
+            return {
+                "name": name,
+                "labels": labels,
+                "service_account": await _discover_epp_service_account(
+                    namespace, cluster_id, item
+                ),
+            }
     return None
+
+
+async def _discover_epp_service_account(namespace, cluster_id, service) -> str | None:
+    """Find the ServiceAccount the EPP pods run as.
+
+    That identity — not Prometheus's — is what performs the TokenReview for an
+    incoming /metrics scrape, so it is the one that needs the auth-delegator
+    role.
+    """
+    selector = ",".join(
+        f"{key}={value}" for key, value in ((service.get("spec") or {}).get("selector") or {}).items()
+    )
+    pods = await list_resources(
+        "pods", namespace=namespace, selector=selector or None, cluster_id=cluster_id
+    )
+    for pod in pods:
+        account = str((pod.get("spec") or {}).get("serviceAccountName") or "")
+        if account and account != "default":
+            return account
+    return None
+
+
+async def _discover_prometheus_service_account(cluster_id) -> str:
+    """Resolve the central Prometheus ServiceAccount that performs the scrape."""
+    for item in await list_resources(
+        "prometheuses", namespace=CENTRAL_NAMESPACE, cluster_id=cluster_id
+    ):
+        account = str((item.get("spec") or {}).get("serviceAccountName") or "")
+        if account:
+            return account
+    return DEFAULT_PROMETHEUS_SERVICE_ACCOUNT
+
+
+def _metrics_reader_manifests(prometheus_service_account: str) -> list[dict]:
+    """Authorize Prometheus for the non-resource URL ``/metrics``.
+
+    Cluster-scoped and shared by every monitored deployment, so it is applied
+    idempotently on enable and deliberately never removed on disable.
+    """
+    return [
+        {
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "ClusterRole",
+            "metadata": {"name": METRICS_READER_ROLE, "labels": dict(MANAGED_LABELS)},
+            "rules": [{"nonResourceURLs": ["/metrics"], "verbs": ["get"]}],
+        },
+        {
+            "apiVersion": "rbac.authorization.k8s.io/v1",
+            "kind": "ClusterRoleBinding",
+            "metadata": {"name": METRICS_READER_BINDING, "labels": dict(MANAGED_LABELS)},
+            "roleRef": {
+                "apiGroup": "rbac.authorization.k8s.io",
+                "kind": "ClusterRole",
+                "name": METRICS_READER_ROLE,
+            },
+            "subjects": [
+                {
+                    "kind": "ServiceAccount",
+                    "name": prometheus_service_account,
+                    "namespace": CENTRAL_NAMESPACE,
+                }
+            ],
+        },
+    ]
+
+
+def _epp_auth_delegator_binding_name(namespace: str) -> str:
+    return f"llm-d-prism-epp-auth-delegator-{namespace}"
+
+
+def _epp_auth_delegator_binding(namespace: str, service_account: str) -> dict:
+    """Let the EPP ServiceAccount run TokenReview/SubjectAccessReview.
+
+    Without it the EPP's metrics filter cannot verify any presented token and
+    fails closed, so the scrape never succeeds regardless of Prometheus's own
+    permissions.
+    """
+    return {
+        "apiVersion": "rbac.authorization.k8s.io/v1",
+        "kind": "ClusterRoleBinding",
+        "metadata": {
+            "name": _epp_auth_delegator_binding_name(namespace),
+            "labels": {**MANAGED_LABELS, "llm-d-prism.io/namespace": namespace},
+        },
+        "roleRef": {
+            "apiGroup": "rbac.authorization.k8s.io",
+            "kind": "ClusterRole",
+            "name": AUTH_DELEGATOR_ROLE,
+        },
+        "subjects": [
+            {
+                "kind": "ServiceAccount",
+                "name": service_account,
+                "namespace": namespace,
+            }
+        ],
+    }
 
 
 def _match_labels(service: dict) -> dict:
@@ -199,6 +310,7 @@ def _epp_service_monitor(namespace: str, epp_service: dict) -> dict:
                     "port": EPP_METRICS_PORT,
                     "path": "/metrics",
                     "interval": SCRAPE_INTERVAL,
+                    "bearerTokenFile": SA_TOKEN_FILE,
                 }
             ],
             "jobLabel": epp_service["name"],
@@ -279,8 +391,7 @@ async def _marker_state(namespace, cluster_id):
 async def _namespace_status(
     cluster_id,
     namespace,
-    run_id=None,
-    case_id=None,
+    execution_id=None,
     *,
     reachable=None,
     stack_ready=None,
@@ -290,8 +401,7 @@ async def _namespace_status(
 
     if not reachable:
         return {
-            "run_id": run_id,
-            "case_id": case_id,
+            "execution_id": execution_id,
             "namespace": namespace,
             "cluster_reachable": False,
             "stack_ready": False,
@@ -328,8 +438,7 @@ async def _namespace_status(
         message = "monitoring not installed"
 
     return {
-        "run_id": run_id,
-        "case_id": case_id,
+        "execution_id": execution_id,
         "namespace": namespace,
         "cluster_reachable": reachable,
         "stack_ready": stack_ready,
@@ -342,11 +451,9 @@ async def _namespace_status(
     }
 
 
-async def get_status(cluster_id, run_id, case_id):
-    _run, _case, _execution, namespace, cluster_id = _deployment_target(
-        cluster_id, run_id, case_id
-    )
-    return await _namespace_status(cluster_id, namespace, run_id, case_id)
+async def get_status(execution_id, cluster_id=None):
+    _context, namespace, cluster_id = _deployment_target(execution_id, cluster_id)
+    return await _namespace_status(cluster_id, namespace, execution_id)
 
 
 async def get_cluster_status(cluster_id):
@@ -362,12 +469,11 @@ async def get_cluster_status(cluster_id):
             _namespace_status(
                 cluster_id,
                 namespace,
-                run_id,
-                case_id,
+                execution_id,
                 reachable=reachable,
                 stack_ready=stack_ready,
             )
-            for run_id, case_id, namespace in _cluster_deployment_targets(cluster_id)
+            for execution_id, namespace in _cluster_deployment_targets(cluster_id)
         )
     )
     return {
@@ -382,6 +488,18 @@ async def _apply_manifests(cluster_id, namespace, epp_service):
     manifests = []
     if epp_service:
         manifests.append(_epp_service_monitor(namespace, epp_service))
+        # The EPP scrape is authenticated, so it only works once both sides of
+        # the authn/authz handshake are permitted. Applied together with the
+        # monitor so enabling monitoring is a single, complete operation.
+        if epp_service.get("service_account"):
+            manifests.append(
+                _epp_auth_delegator_binding(namespace, epp_service["service_account"])
+            )
+            manifests.extend(
+                _metrics_reader_manifests(
+                    await _discover_prometheus_service_account(cluster_id)
+                )
+            )
     manifests.append(_modelserver_pod_monitor(namespace))
     manifests.append(_marker_configmap(namespace, "enabled"))
     document = yaml.safe_dump_all(manifests, sort_keys=False)
@@ -407,6 +525,24 @@ async def _delete_monitors(cluster_id, namespace):
     if result.returncode != 0:
         detail = (result.stderr or result.stdout or "kubectl delete failed").strip()
         raise DeploymentMonitoringError("delete_failed", detail, 500)
+
+
+async def _delete_epp_rbac(cluster_id, namespace):
+    """Drop the namespace's EPP auth-delegator binding.
+
+    The shared metrics-reader role is left in place because other monitored
+    namespaces still depend on it.
+    """
+    await _runner(cluster_id).run(
+        [
+            "kubectl",
+            "delete",
+            "clusterrolebinding",
+            _epp_auth_delegator_binding_name(namespace),
+            "--ignore-not-found=true",
+        ],
+        timeout=30,
+    )
 
 
 async def _apply_marker(cluster_id, namespace, state):
@@ -437,10 +573,8 @@ async def _delete_marker(cluster_id, namespace):
         raise DeploymentMonitoringError("delete_failed", detail, 500)
 
 
-async def _enable(cluster_id, run_id, case_id):
-    _run, _case, _execution, namespace, cluster_id = _deployment_target(
-        cluster_id, run_id, case_id
-    )
+async def _enable(execution_id, cluster_id=None):
+    _context, namespace, cluster_id = _deployment_target(execution_id, cluster_id)
 
     reachable = (await cluster_info(cluster_id)).returncode == 0
     if not reachable:
@@ -461,42 +595,39 @@ async def _enable(cluster_id, run_id, case_id):
     return await _namespace_status(
         cluster_id,
         namespace,
-        run_id,
-        case_id,
+        execution_id,
         reachable=reachable,
         stack_ready=stack_ready,
     )
 
 
-async def install(cluster_id, run_id, case_id):
-    return await _enable(cluster_id, run_id, case_id)
+async def install(execution_id, cluster_id=None):
+    return await _enable(execution_id, cluster_id)
 
 
-async def enable(cluster_id, run_id, case_id):
-    return await _enable(cluster_id, run_id, case_id)
+async def enable(execution_id, cluster_id=None):
+    return await _enable(execution_id, cluster_id)
 
 
-async def disable(cluster_id, run_id, case_id):
-    _run, _case, _execution, namespace, cluster_id = _deployment_target(
-        cluster_id, run_id, case_id
-    )
+async def disable(execution_id, cluster_id=None):
+    _context, namespace, cluster_id = _deployment_target(execution_id, cluster_id)
     if (await cluster_info(cluster_id)).returncode != 0:
         raise DeploymentMonitoringError(
             "cluster_unreachable", "cluster is not reachable", 409
         )
     await _delete_monitors(cluster_id, namespace)
+    await _delete_epp_rbac(cluster_id, namespace)
     await _apply_marker(cluster_id, namespace, "disabled")
-    return await _namespace_status(cluster_id, namespace, run_id, case_id)
+    return await _namespace_status(cluster_id, namespace, execution_id)
 
 
-async def uninstall(cluster_id, run_id, case_id):
-    _run, _case, _execution, namespace, cluster_id = _deployment_target(
-        cluster_id, run_id, case_id
-    )
+async def uninstall(execution_id, cluster_id=None):
+    _context, namespace, cluster_id = _deployment_target(execution_id, cluster_id)
     if (await cluster_info(cluster_id)).returncode != 0:
         raise DeploymentMonitoringError(
             "cluster_unreachable", "cluster is not reachable", 409
         )
     await _delete_monitors(cluster_id, namespace)
+    await _delete_epp_rbac(cluster_id, namespace)
     await _delete_marker(cluster_id, namespace)
-    return await _namespace_status(cluster_id, namespace, run_id, case_id)
+    return await _namespace_status(cluster_id, namespace, execution_id)

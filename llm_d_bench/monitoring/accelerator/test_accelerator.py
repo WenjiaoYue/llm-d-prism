@@ -484,12 +484,12 @@ def test_shared_api_registers_accelerator_routes():
     client = TestClient(app)
     paths = client.get("/api/simulation/openapi.json").json()["paths"]
 
-    assert "/api/monitoring/accelerators" in paths
-    assert "/api/monitoring/accelerators/{accelerator}/status" in paths
-    assert "/api/monitoring/accelerators/{accelerator}/installations" in paths
-    assert "/api/monitoring/accelerators/{accelerator}/installations/preflight" in paths
-    assert "/api/monitoring/accelerators/{accelerator}/operations/{operation_id}" in paths
-    assert "/api/monitoring/accelerators/{accelerator}/links" in paths
+    assert "/api/v1/monitoring/accelerators" in paths
+    assert "/api/v1/monitoring/accelerators/{accelerator}/status" in paths
+    assert "/api/v1/monitoring/accelerators/{accelerator}/installations" in paths
+    assert "/api/v1/monitoring/accelerators/{accelerator}/installations/preflight" in paths
+    assert "/api/v1/monitoring/accelerators/{accelerator}/operations/{operation_id}" in paths
+    assert "/api/v1/monitoring/accelerators/{accelerator}/links" in paths
 
 
 def test_operation_path_cannot_escape_store(tmp_path: Path):

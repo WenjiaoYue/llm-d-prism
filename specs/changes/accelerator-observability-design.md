@@ -18,7 +18,7 @@
 "Deployment monitoring" 卡片，且完全没有 **加速器级别** 可观测性的概念。
 
 本次变更把加速器可观测性作为现有集群监控栈的 **同级能力** 引入，归属同一个
-monitoring 域，并复用同一 `/api/monitoring/*` 代理路径。第一个具体后端是
+monitoring 域，并复用同一 `/api/v1/monitoring/*` 代理路径。第一个具体后端是
 **Intel GPU**，通过 Intel XPUM Daemon（xpumd）Helm chart 进行监控。
 
 用户侧需求：
@@ -80,7 +80,7 @@ llm_d_bench/monitoring/accelerator/
 ├── registry.py        # provider registry + AcceleratorProvider 协议
 ├── intel_gpu.py       # Intel GPU（xpumd）provider：discovery + preflight + install argv
 ├── operations.py      # AcceleratorOperationManager（持久化异步 helm upgrade --install）
-├── router.py          # FastAPI 路由，前缀 /api/monitoring/accelerators
+├── router.py          # FastAPI 路由，前缀 /api/v1/monitoring/accelerators
 └── service.py         # 编排：解析 provider、校验、分发
 ```
 
@@ -105,7 +105,7 @@ from llm_d_bench.monitoring.accelerator import router as accelerator_router
 app.include_router(accelerator_router)
 ```
 
-现有 `server/monitoring.ts` 代理已把整个 `/api/monitoring/*` 转发到上游 Python
+现有 `server/monitoring.ts` 代理已把整个 `/api/v1/monitoring/*` 转发到上游 Python
 API，因此 **无需改动代理**。新路由自动继承现有 `requireMonitoringOperator`
 鉴权（GitHub token → `user`/`admin` 权限）。
 
@@ -219,18 +219,18 @@ Intel GPU 组件语义（见 §6.1）：
 
 ## 5. API 设计
 
-前缀：`/api/monitoring/accelerators`。鉴权继承自 `server/monitoring.ts`
+前缀：`/api/v1/monitoring/accelerators`。鉴权继承自 `server/monitoring.ts`
 （`requireMonitoringOperator`）。所有路由返回上述 DTO，并通过共享的
 `_http_error` 将 `AcceleratorError` 转为 `HTTPException`。
 
 | 方法 | 路径 | 请求 | 响应 | 用途 |
 |---|---|---|---|---|
-| GET | `/api/monitoring/accelerators` | — | `AcceleratorCapabilitiesResponse` | 列出支持的加速器（Tab） |
-| GET | `/api/monitoring/accelerators/{accelerator}/status?namespace=&access_mode=` | query | `AcceleratorStatusResponse` | 当前 xpumd 部署/健康状态 |
-| POST | `/api/monitoring/accelerators/{accelerator}/installations/preflight` | `AcceleratorInstallRequest` | `AcceleratorPreflightResponse` | 预检 + 命令预览 |
-| POST | `/api/monitoring/accelerators/{accelerator}/installations` | `AcceleratorInstallRequest` + `Idempotency-Key` 头 | `AcceleratorOperationResponse`（202） | 启动受跟踪的 helm upgrade --install（安装或修复） |
-| GET | `/api/monitoring/accelerators/{accelerator}/operations/{operation_id}` | — | `AcceleratorOperationResponse` | 轮询安装进度 |
-| GET | `/api/monitoring/accelerators/{accelerator}/links` | — | `AcceleratorLinksResponse` | 返回 Prometheus / Grafana 的可跳转链接（端口转发隧道） |
+| GET | `/api/v1/monitoring/accelerators` | — | `AcceleratorCapabilitiesResponse` | 列出支持的加速器（Tab） |
+| GET | `/api/v1/monitoring/accelerators/{accelerator}/status?namespace=&access_mode=` | query | `AcceleratorStatusResponse` | 当前 xpumd 部署/健康状态 |
+| POST | `/api/v1/monitoring/accelerators/{accelerator}/installations/preflight` | `AcceleratorInstallRequest` | `AcceleratorPreflightResponse` | 预检 + 命令预览 |
+| POST | `/api/v1/monitoring/accelerators/{accelerator}/installations` | `AcceleratorInstallRequest` + `Idempotency-Key` 头 | `AcceleratorOperationResponse`（202） | 启动受跟踪的 helm upgrade --install（安装或修复） |
+| GET | `/api/v1/monitoring/accelerators/{accelerator}/operations/{operation_id}` | — | `AcceleratorOperationResponse` | 轮询安装进度 |
+| GET | `/api/v1/monitoring/accelerators/{accelerator}/links` | — | `AcceleratorLinksResponse` | 返回 Prometheus / Grafana 的可跳转链接（端口转发隧道） |
 
 `{accelerator}` 必须是已注册的 `AcceleratorType`，否则
 `404 { "code": "ACCELERATOR_NOT_SUPPORTED", ... }`。
@@ -440,7 +440,7 @@ src/components/ClusterMonitoringStack/
   `ToggleGroup`（`fullWidth`，`role="tablist"`）渲染三个服务 Tab，绑定
   dashboard 的 `activeServiceTab` state；切换仅替换下方面板，不做卡片跳转。
 - **硬件 Tab（accelerator 面板内部）** — 每个来自
-  `GET /api/monitoring/accelerators` 的 `AcceleratorCapability` 对应一个 Tab。
+  `GET /api/v1/monitoring/accelerators` 的 `AcceleratorCapability` 对应一个 Tab。
   v1 只渲染一个 Tab，**Intel GPU**（使用 `Gauge` 图标）。Tab 为简单的
   `role="tablist"` 按钮组；激活的 Tab 驱动状态查询。
 - **激活 Tab 内容** — 复用现有卡片语法的状态卡片：
@@ -466,7 +466,7 @@ src/components/ClusterMonitoringStack/
 （相同的 `requestJson`、`errorDetails`、`X-Prism-Github-Token` 头处理）：
 
 ```js
-const BASE_PATH = '/api/monitoring/accelerators';
+const BASE_PATH = '/api/v1/monitoring/accelerators';
 getAcceleratorCapabilities({ signal })
 getAcceleratorStatus(accelerator, { namespace, accessMode, signal })
 preflightAcceleratorInstall(request, { signal })
@@ -494,17 +494,17 @@ sequenceDiagram
     participant API as FastAPI (accelerator router)
     participant K8s as kubectl / helm (CommandRunner)
 
-    UI->>Proxy: GET /api/monitoring/accelerators
+    UI->>Proxy: GET /api/v1/monitoring/accelerators
     Proxy->>API: forward (X-Prism-Github-Token)
     API-->>UI: AcceleratorCapabilitiesResponse (tabs)
 
-    UI->>Proxy: GET /api/monitoring/accelerators/intel_gpu/status
+    UI->>Proxy: GET /api/v1/monitoring/accelerators/intel_gpu/status
     Proxy->>API: forward
     API->>K8s: kubectl/helm discovery (async)
     K8s-->>API: JSON
     API-->>UI: AcceleratorStatusResponse
 
-    UI->>Proxy: POST /api/monitoring/accelerators/intel_gpu/installations
+    UI->>Proxy: POST /api/v1/monitoring/accelerators/intel_gpu/installations
     Proxy->>API: forward
     API->>K8s: helm upgrade --install xpumd --set gpuAccess=...
     API-->>UI: 202 AcceleratorOperationResponse
@@ -515,7 +515,7 @@ sequenceDiagram
 
 ## 9. 成功标准
 
-- `GET /api/monitoring/accelerators` 返回 `intel_gpu`，且 `access_modes: ["dra", "plugin"]`。
+- `GET /api/v1/monitoring/accelerators` 返回 `intel_gpu`，且 `access_modes: ["dra", "plugin"]`。
 - status/preflight/install/operation 接口行为与 `cluster-stack` 对应接口一致
   （错误码、202 + 幂等、操作恢复）。
 - "Accelerator Observability services" 面板渲染在 "Live infrastructure state" 下方，

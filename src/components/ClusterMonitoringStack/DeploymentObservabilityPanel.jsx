@@ -11,11 +11,13 @@ import { createPortal } from 'react-dom';
 import { Activity, AlertTriangle, BarChart3, Boxes, CheckCircle2, ChevronDown, GitBranch, Loader2, Pause, Play, RefreshCw, Rocket, Trash2 } from 'lucide-react';
 import { Badge, Button, EmptyState, LoadingState, SectionLabel } from '../ui';
 import {
-    getClusterDeployments,
-    getClusterDeploymentMonitoring,
-    manageDeploymentMonitoring,
+    getDeploymentExecutions,
 } from '../OptimizationWorkspace/remoteDeployBackend';
-import { getClusterStackLinks } from './clusterMonitoringStackBackend';
+import {
+    getClusterDeploymentMonitoring,
+    getClusterStackLinks,
+    manageDeploymentMonitoring,
+} from './clusterMonitoringStackBackend';
 
 const CENTRAL_NAMESPACE = 'llm-d-monitoring';
 const GRAFANA_PERFORMANCE_DASHBOARD = '/d/llm-d-performance/llm-d-performance-dashboard';
@@ -88,7 +90,7 @@ export function DeploymentObservabilityPanel({ clusterId, onOpenProfiling }) {
         const poll = async () => {
             try {
                 const [deps, mon] = await Promise.all([
-                    getClusterDeployments(clusterId),
+                    getDeploymentExecutions({ status: 'ready', clusterId }),
                     getClusterDeploymentMonitoring(clusterId),
                 ]);
                 if (cancelled) return;
@@ -106,9 +108,9 @@ export function DeploymentObservabilityPanel({ clusterId, onOpenProfiling }) {
         return () => { cancelled = true; window.clearInterval(interval); };
     }, [clusterId]);
 
-    const readyDeployments = deployments.filter((deployment) => deployment.status === 'ready');
+    const readyDeployments = deployments;
     const monitoringByDeployment = (monitoring.items || []).reduce((acc, item) => {
-        acc[`${item.run_id}-${item.case_id}`] = item;
+        acc[item.execution_id] = item;
         return acc;
     }, {});
     const clusterReachable = monitoring.cluster_reachable !== false;
@@ -116,11 +118,11 @@ export function DeploymentObservabilityPanel({ clusterId, onOpenProfiling }) {
     const actionsAllowed = clusterReachable && stackReady;
 
     const runAction = async (deployment, action) => {
-        const key = `${deployment.run_id}:${deployment.case_id}:${action}`;
+        const key = `${deployment.execution_id}:${action}`;
         setActionKey(key);
         setActionError('');
         try {
-            await manageDeploymentMonitoring(clusterId, deployment.run_id, deployment.case_id, action);
+            await manageDeploymentMonitoring(deployment.execution_id, action, { clusterId });
             const payload = await getClusterDeploymentMonitoring(clusterId);
             setMonitoring(payload || { items: [] });
         } catch (nextError) {
@@ -263,12 +265,12 @@ export function DeploymentObservabilityPanel({ clusterId, onOpenProfiling }) {
                             </thead>
                             <tbody className="divide-y divide-slate-800/70">
                                 {readyDeployments.map((deployment) => {
-                                    const mon = monitoringByDeployment[`${deployment.run_id}-${deployment.case_id}`] || {};
+                                    const mon = monitoringByDeployment[deployment.execution_id] || {};
                                     const chip = monitoringChip(mon.status);
-                                    const key = `${deployment.run_id}:${deployment.case_id}:`;
+                                    const key = `${deployment.execution_id}:`;
                                     const installEnabled = actionsAllowed && mon.status !== 'enabled';
                                     return (
-                                        <tr key={`${deployment.run_id}-${deployment.case_id}`} className="transition-colors hover:bg-slate-800/40">
+                                        <tr key={deployment.execution_id} className="transition-colors hover:bg-slate-800/40">
                                             <td className="px-5 py-3 font-mono text-xs text-slate-200">{deployment.name || deployment.guide || '—'}</td>
                                             <td className="px-5 py-3">{backendChip(deployment.backend) || <span className="text-slate-500">—</span>}</td>
                                             <td className="px-5 py-3 font-mono text-xs text-slate-400">{deployment.namespace || '—'}</td>

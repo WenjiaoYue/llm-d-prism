@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 
 from fastapi import APIRouter, HTTPException
@@ -16,11 +15,14 @@ from llm_d_bench.deploy.contracts import (
     DeploymentRunStatus,
     DeploymentStatus,
 )
-from llm_d_bench.deploy.endpoint import (
-    DeploymentEndpointResolutionError,
-    resolve_deployment_endpoint,
+from llm_d_bench.deploy.endpoint import DeploymentEndpointResolutionError
+from llm_d_bench.deploy.executions import (
+    DeploymentExecutionNotFound,
+    ensure_execution_endpoint,
+    find_execution_context,
+    list_execution_contexts,
+    serving_metadata,
 )
-from llm_d_bench.deploy import monitoring as deployment_monitoring
 from llm_d_bench.utils.kubernetes import PortForwardError
 
 router = APIRouter(prefix="/api/v1/deployments", tags=["deployments"])
@@ -135,35 +137,45 @@ async def list_executions(
     cluster_id: str = "",
 ):
     """List deployment executions without creating endpoint port-forwards."""
-    items: list[dict] = []
-    for run in reversed(_store.list_runs()):
-        if cluster_id and str(run.provenance.get("cluster_server_id") or "") != cluster_id:
-            continue
-        for case in run.cases:
-            if not case.execution_id:
-                continue
-            execution = _store.get_execution(case.execution_id)
-            if execution is None or (status is not None and execution.status != status):
-                continue
-            deployment = _deployment_payload(case, execution)
-            created_at = getattr(execution, "created_at", None) or getattr(run, "created_at", None)
-            items.append({
-                "execution_id": execution.execution_id,
-                "run_id": run.id,
-                "case_id": case.id,
-                "status": execution.status.value,
-                "model": deployment.get("model_name"),
-                "namespace": execution.namespace,
-                "endpoint": execution.endpoint.url if execution.endpoint else None,
-                "forwarded_endpoint": execution.forwarded_endpoint,
-                "guide": case.provider_ref,
-                "cluster_id": execution.provenance.get("cluster_server_id"),
-                "cluster_session_id": execution.provenance.get("cluster_session_id"),
-                "preserve_deployment": bool(execution.provenance.get("preserve_deployment")),
-                "created_at": created_at.isoformat() if hasattr(created_at, "isoformat") else created_at,
-            })
-    items.sort(key=lambda item: str(item.get("created_at") or ""), reverse=True)
-    return {"items": items}
+    contexts = list_execution_contexts(status=status, cluster_id=cluster_id)
+    return {"items": [context.api_payload() for context in contexts]}
+
+
+@router.get("/executions/{execution_id}")
+async def get_execution(execution_id: str):
+    """Return one deployment execution keyed by its own id."""
+    context = find_execution_context(execution_id)
+    if context is None:
+        raise HTTPException(status_code=404, detail="deployment execution not found")
+    return context.api_payload()
+
+
+@router.post("/executions/{execution_id}/endpoint")
+async def connect_execution_endpoint(execution_id: str):
+    """Port-forward a deployment execution's endpoint and return a reachable URL."""
+    try:
+        resolved = await ensure_execution_endpoint(execution_id)
+    except DeploymentExecutionNotFound as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except DeploymentEndpointResolutionError as error:
+        status_code = 422 if "missing namespace" in str(error) else 404
+        raise HTTPException(status_code=status_code, detail=str(error)) from error
+    except FileNotFoundError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    except PortForwardError as error:
+        raise HTTPException(status_code=502, detail=str(error)) from error
+
+    return {
+        "success": True,
+        "execution_id": execution_id,
+        "id": resolved.forward_id,
+        "local_port": resolved.local_port,
+        "endpoint": resolved.endpoint,
+        "forwarded_endpoint": resolved.endpoint,
+        "namespace": resolved.namespace,
+        "service": resolved.service,
+        "remote_port": resolved.remote_port,
+    }
 
 
 @router.get("/cluster/{cluster_id}")
@@ -177,69 +189,6 @@ async def list_cluster_deployments(cluster_id: str):
             execution = _store.get_execution(case.execution_id) if case.execution_id else None
             deployments.append(_deployment_payload(case, execution))
     return deployments
-
-
-@router.get("/cluster/{cluster_id}/monitoring")
-async def list_cluster_deployment_monitoring(cluster_id: str):
-    """Report per-deployment observability state for a cluster."""
-    try:
-        return await deployment_monitoring.get_cluster_status(cluster_id)
-    except FileNotFoundError as error:
-        raise HTTPException(status_code=404, detail=str(error)) from error
-
-
-@router.post("/runs/{run_id}/cases/{case_id}/monitoring/{action}")
-async def manage_deployment_monitoring(
-    run_id: str,
-    case_id: str,
-    action: str,
-    cluster_id: str = "",
-):
-    """Install/enable/disable/uninstall observability for one deployment."""
-    handlers = {
-        "install": deployment_monitoring.install,
-        "enable": deployment_monitoring.enable,
-        "disable": deployment_monitoring.disable,
-        "uninstall": deployment_monitoring.uninstall,
-    }
-    handler = handlers.get(action)
-    if handler is None:
-        raise HTTPException(
-            status_code=404, detail=f"unknown monitoring action '{action}'"
-        )
-    try:
-        return await handler(cluster_id, run_id, case_id)
-    except deployment_monitoring.DeploymentMonitoringError as error:
-        raise HTTPException(
-            status_code=error.status_code,
-            detail={"code": error.code, "message": error.message},
-        ) from error
-    except FileNotFoundError as error:
-        raise HTTPException(status_code=404, detail=str(error)) from error
-
-
-@router.post("/runs/{run_id}/cases/{case_id}/endpoint")
-async def connect_deployment_endpoint(run_id: str, case_id: str):
-    """Port-forward a deployment's in-cluster endpoint and return a reachable URL."""
-    try:
-        resolved = await resolve_deployment_endpoint(run_id, case_id)
-    except DeploymentEndpointResolutionError as error:
-        status_code = 422 if "missing namespace" in str(error) else 404
-        raise HTTPException(status_code=status_code, detail=str(error)) from error
-    except FileNotFoundError as error:
-        raise HTTPException(status_code=404, detail=str(error)) from error
-    except PortForwardError as error:
-        raise HTTPException(status_code=502, detail=str(error)) from error
-
-    return {
-        "success": True,
-        "id": resolved.forward_id,
-        "local_port": resolved.local_port,
-        "endpoint": resolved.endpoint,
-        "namespace": resolved.namespace,
-        "service": resolved.service,
-        "remote_port": resolved.remote_port,
-    }
 
 
 @router.get("/runs/{run_id}")
@@ -333,40 +282,22 @@ async def clean_case(run_id: str, case_id: str, request: CleanCaseRequest):
 
 
 def _deployment_payload(case, execution):
-    content = {}
-    if case and case.create_request.configuration_artifacts:
-        try:
-            content = json.loads(case.create_request.configuration_artifacts[0].content or "{}")
-        except json.JSONDecodeError:
-            content = {}
-    model = content.get("model") if isinstance(content, dict) else {}
-    decode = content.get("decode") if isinstance(content, dict) else {}
-    runtime = content.get("runtime") if isinstance(content, dict) else {}
-    manifest_ref = str(execution.artifact.manifest_ref or "") if execution else ""
-    provider_ref = case.provider_ref if case else ""
-    policy = case.create_request.deployment_policy.value if case else {}
-    deployment_name = str((policy or {}).get("deployment_name") or "") or provider_ref
-    backend = (
-        "sglang"
-        if "sglang" in manifest_ref or "sglang" in provider_ref
-        else "vllm"
-        if "vllm" in manifest_ref or provider_ref == "optimized-baseline"
-        else None
-    )
+    serving = serving_metadata(case, execution)
     return {
         "run_id": case.run_id if case else None,
         "case_id": case.id if case else None,
-        "name": deployment_name or None,
+        "execution_id": case.execution_id if case else None,
+        "name": serving["name"],
         "status": case.status.value if case else None,
         "namespace": execution.namespace if execution else None,
         "endpoint": execution.endpoint.url if execution and execution.endpoint else None,
         "forwarded_endpoint": execution.forwarded_endpoint if execution else None,
-        "guide": provider_ref or None,
-        "backend": backend,
-        "model_name": model.get("name") if isinstance(model, dict) else None,
-        "replicas": decode.get("replicaCount") if isinstance(decode, dict) else None,
-        "tensor_parallel_size": decode.get("tensorParallelSize") if isinstance(decode, dict) else None,
-        "image": runtime.get("image") if isinstance(runtime, dict) else None,
+        "guide": serving["guide"],
+        "backend": serving["backend"],
+        "model_name": serving["model_name"],
+        "replicas": serving["replicas"],
+        "tensor_parallel_size": serving["tensor_parallel_size"],
+        "image": serving["image"],
     }
 
 

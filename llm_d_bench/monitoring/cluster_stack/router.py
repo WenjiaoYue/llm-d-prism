@@ -17,7 +17,7 @@ from .models import (
 from .service import get_links, get_operation, get_status, install, preflight, validate_namespace
 
 logger = logging.getLogger(__name__)
-router = APIRouter(prefix="/api/monitoring/cluster-stack", tags=["cluster-monitoring-stack"])
+router = APIRouter(prefix="/api/v1/monitoring/cluster-stack", tags=["cluster-monitoring-stack"])
 
 
 def _http_error(error: ClusterStackError) -> HTTPException:

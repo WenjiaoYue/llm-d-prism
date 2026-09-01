@@ -270,63 +270,6 @@ async def get_task(task_id: str) -> SimulationTask | None:
     return task
 
 
-async def latest_task_for_deployment(run_id: str, case_id: str) -> SimulationTask | None:
-    """Return the most recently started task bound to a deployment run/case.
-
-    Used by the deployment profiling Flow Map to attribute client-observed
-    failures (timeouts, HTTP error responses) that never surface in vLLM's
-    server-side ``request_success_total`` counter.
-    """
-    if not run_id or not case_id:
-        return None
-    try:
-        entries = [
-            entry
-            for entry in task_root().iterdir()
-            if entry.is_dir() and TASK_ID_PATTERN.fullmatch(entry.name)
-        ]
-    except FileNotFoundError:
-        return None
-    loaded = await asyncio.gather(
-        *(load_task(entry.name) for entry in entries),
-        return_exceptions=True,
-    )
-    matches = [
-        task
-        for task in loaded
-        if isinstance(task, SimulationTask)
-        and task.endpoint_deployment_run_id == run_id
-        and task.endpoint_deployment_case_id == case_id
-    ]
-    if not matches:
-        return None
-
-    def started_timestamp(task: SimulationTask) -> float:
-        started = task.started_at or task.created_at
-        try:
-            return datetime.fromisoformat(started.replace("Z", "+00:00")).timestamp()
-        except (ValueError, AttributeError):
-            return 0.0
-
-    def has_summary(task: SimulationTask) -> bool:
-        if task.result is not None and isinstance(task.result.summary, dict):
-            return True
-        return isinstance(task.live_summary, dict)
-
-    # Prefer the most recent task that is either still running or carries a
-    # usable summary. A running task has no persisted result yet, but the Flow
-    # Map derives a live summary from its in-progress artifacts, so it must be
-    # returned in preference to an older, completed run — otherwise the Flow
-    # Map shows the previous run's frozen (and now-zero) rates while new
-    # traffic is flowing. A cancelled/failed run may be the newest entry but
-    # carry no request data, in which case fall back to the latest that does.
-    matches.sort(key=started_timestamp, reverse=True)
-    for task in matches:
-        if task.status == "running" or has_summary(task):
-            return task
-    return matches[0] if matches else None
-
-
 async def get_response_code_issues(
     task_id: str,
     status_code: int | None,
@@ -522,12 +465,22 @@ class ResolvedTaskEndpoint:
     deployment_name: str | None = None
 
 
+def _task_execution_id(task: SimulationTask) -> str | None:
+    """Return a task's deployment execution id, upgrading legacy run/case records."""
+    if task.endpoint_deployment_execution_id:
+        return task.endpoint_deployment_execution_id
+    from llm_d_bench.deploy.executions import resolve_legacy_execution_id
+
+    return resolve_legacy_execution_id(
+        task.endpoint_deployment_run_id, task.endpoint_deployment_case_id
+    )
+
+
 async def _resolve_task_endpoint_url(
     *,
     endpoint_mode: str,
     endpoint_url: str,
-    endpoint_deployment_run_id: str | None,
-    endpoint_deployment_case_id: str | None,
+    endpoint_deployment_execution_id: str | None,
 ) -> ResolvedTaskEndpoint:
     """Resolve the reachable endpoint URL for a task.
 
@@ -537,24 +490,19 @@ async def _resolve_task_endpoint_url(
     their provided URL unchanged.
     """
     url = endpoint_url.rstrip("/")
-    if (
-        endpoint_mode != "deployment"
-        or not endpoint_deployment_run_id
-        or not endpoint_deployment_case_id
-    ):
+    if endpoint_mode != "deployment" or not endpoint_deployment_execution_id:
         return ResolvedTaskEndpoint(url=url)
 
-    from llm_d_bench.deploy.endpoint import (
-        DeploymentEndpointResolutionError,
-        resolve_deployment_endpoint,
+    from llm_d_bench.deploy.endpoint import DeploymentEndpointResolutionError
+    from llm_d_bench.deploy.executions import (
+        DeploymentExecutionNotFound,
+        ensure_execution_endpoint,
     )
     from llm_d_bench.utils.kubernetes import PortForwardError
 
     try:
-        resolved = await resolve_deployment_endpoint(
-            endpoint_deployment_run_id, endpoint_deployment_case_id
-        )
-    except DeploymentEndpointResolutionError as error:
+        resolved = await ensure_execution_endpoint(endpoint_deployment_execution_id)
+    except (DeploymentEndpointResolutionError, DeploymentExecutionNotFound) as error:
         raise SimulationConfigurationError(str(error)) from error
     except FileNotFoundError as error:
         raise SimulationConfigurationError(f"kubectl is unavailable: {error}") from error
@@ -646,8 +594,7 @@ async def create_task(request: SimulationTaskCreateRequest) -> SimulationTask:
         resolved_endpoint = await _resolve_task_endpoint_url(
             endpoint_mode=request.endpoint_mode,
             endpoint_url=request.endpoint_url,
-            endpoint_deployment_run_id=request.endpoint_deployment_run_id,
-            endpoint_deployment_case_id=request.endpoint_deployment_case_id,
+            endpoint_deployment_execution_id=request.endpoint_deployment_execution_id,
         )
         endpoint_url = resolved_endpoint.url
         while True:
@@ -663,8 +610,7 @@ async def create_task(request: SimulationTaskCreateRequest) -> SimulationTask:
             endpoint_mode=request.endpoint_mode,
             endpoint_namespace=request.endpoint_namespace,
             endpoint_service=request.endpoint_service,
-            endpoint_deployment_run_id=request.endpoint_deployment_run_id,
-            endpoint_deployment_case_id=request.endpoint_deployment_case_id,
+            endpoint_deployment_execution_id=request.endpoint_deployment_execution_id,
             endpoint_cluster_id=request.endpoint_cluster_id or resolved_endpoint.cluster_id,
             endpoint_cluster_name=request.endpoint_cluster_name or resolved_endpoint.cluster_name,
             endpoint_deployment_name=request.endpoint_deployment_name or resolved_endpoint.deployment_name,
@@ -739,8 +685,7 @@ async def rerun_task(
     if source.prompt.dataset.name is None:
         raise SimulationConfigurationError("Simulation task does not reference a trace dataset")
     override = override or SimulationTaskRerunRequest()
-    run_id = override.endpoint_deployment_run_id or source.endpoint_deployment_run_id
-    case_id = override.endpoint_deployment_case_id or source.endpoint_deployment_case_id
+    execution_id = override.endpoint_deployment_execution_id or _task_execution_id(source)
     cluster_id = override.endpoint_cluster_id or source.endpoint_cluster_id
     cluster_name = override.endpoint_cluster_name or source.endpoint_cluster_name
     deployment_name = override.endpoint_deployment_name or source.endpoint_deployment_name
@@ -752,8 +697,7 @@ async def rerun_task(
         resolved_endpoint = await _resolve_task_endpoint_url(
             endpoint_mode=source.endpoint_mode,
             endpoint_url=base_url,
-            endpoint_deployment_run_id=run_id,
-            endpoint_deployment_case_id=case_id,
+            endpoint_deployment_execution_id=execution_id,
         )
         endpoint_url = resolved_endpoint.url
         cluster_id = cluster_id or resolved_endpoint.cluster_id
@@ -767,8 +711,9 @@ async def rerun_task(
             update={
                 "id": rerun_id,
                 "endpoint_url": endpoint_url,
-                "endpoint_deployment_run_id": run_id,
-                "endpoint_deployment_case_id": case_id,
+                "endpoint_deployment_execution_id": execution_id,
+                "endpoint_deployment_run_id": None,
+                "endpoint_deployment_case_id": None,
                 "endpoint_cluster_id": cluster_id,
                 "endpoint_cluster_name": cluster_name,
                 "endpoint_deployment_name": deployment_name,
@@ -832,8 +777,7 @@ async def _run_task(task: SimulationTask) -> None:
         resolved_endpoint = await _resolve_task_endpoint_url(
             endpoint_mode=task.endpoint_mode,
             endpoint_url=task.endpoint_url,
-            endpoint_deployment_run_id=task.endpoint_deployment_run_id,
-            endpoint_deployment_case_id=task.endpoint_deployment_case_id,
+            endpoint_deployment_execution_id=_task_execution_id(task),
         )
         task.endpoint_url = resolved_endpoint.url
         await save_task(task)
