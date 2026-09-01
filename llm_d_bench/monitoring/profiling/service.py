@@ -15,16 +15,16 @@ import time
 
 import httpx
 
-from llm_d_bench.monitoring.deployment.service import (
-    CENTRAL_NAMESPACE,
-    _deployment_target,
-    _discover_epp_service,
-)
 from llm_d_bench.monitoring.cluster_stack.service import (
     _PROMETHEUS_PORT,
     _find_service,
     _service_name,
     _service_port,
+)
+from llm_d_bench.monitoring.deployment.service import (
+    CENTRAL_NAMESPACE,
+    _deployment_target,
+    _discover_epp_service,
 )
 from llm_d_bench.utils.kubernetes import (
     PortForwardError,

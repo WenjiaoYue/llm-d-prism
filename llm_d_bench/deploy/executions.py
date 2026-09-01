@@ -22,7 +22,7 @@ from llm_d_bench.deploy.contracts import DeploymentStatus
 _store = deployment_run_manager.store
 
 
-class DeploymentExecutionNotFound(Exception):
+class DeploymentExecutionNotFoundError(Exception):
     """Raised when no deployment execution matches the requested id."""
 
 
@@ -188,7 +188,7 @@ def resolve_legacy_execution_id(run_id: str | None, case_id: str | None) -> str 
 
 
 def get_execution_context(execution_id: str) -> DeploymentExecutionContext:
-    """Resolve a deployment execution or raise :class:`DeploymentExecutionNotFound`.
+    """Resolve a deployment execution or raise :class:`DeploymentExecutionNotFoundError`.
 
     This is the supported entry point for other backend modules (Monitoring,
     Simulation) that need deployment facts. Callers must not read the Deploy run
@@ -196,7 +196,7 @@ def get_execution_context(execution_id: str) -> DeploymentExecutionContext:
     """
     context = find_execution_context(execution_id)
     if context is None:
-        raise DeploymentExecutionNotFound(f"deployment execution not found: {execution_id}")
+        raise DeploymentExecutionNotFoundError(f"deployment execution not found: {execution_id}")
     return context
 
 

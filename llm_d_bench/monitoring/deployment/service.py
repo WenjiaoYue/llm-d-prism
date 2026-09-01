@@ -28,7 +28,7 @@ from typing import Optional
 import yaml
 
 from llm_d_bench.deploy.executions import (
-    DeploymentExecutionNotFound,
+    DeploymentExecutionNotFoundError,
     get_execution_context,
     list_execution_contexts,
 )
@@ -37,7 +37,6 @@ from llm_d_bench.utils.kubernetes import (
     list_resources,
     scoped_runner,
 )
-
 
 # The central kube-prometheus-stack is installed into this namespace once per
 # cluster (see the cluster observability "install" flow).  Its Prometheus is
@@ -65,7 +64,7 @@ MODELSERVER_MONITOR_NAME = "llm-d-prism-modelserver-monitor"
 # anonymous scrape gets 401. Prometheus must present a bearer token; its pod's
 # projected service-account token is used because the kubelet rotates it (a
 # Secret-stored token would silently expire and break scraping).
-SA_TOKEN_FILE = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+SA_TOKEN_FILE = "/var/run/secrets/kubernetes.io/serviceaccount/token"  # noqa: S105 - a path, not a secret
 # Cluster-scoped RBAC that makes the authenticated scrape actually succeed:
 #   * the EPP's own ServiceAccount must be able to run TokenReview and
 #     SubjectAccessReview, otherwise its filter fails closed (500) for every
@@ -113,7 +112,7 @@ def _deployment_target(execution_id, cluster_id=None):
     """
     try:
         context = get_execution_context(execution_id)
-    except DeploymentExecutionNotFound as error:
+    except DeploymentExecutionNotFoundError as error:
         raise DeploymentMonitoringError(
             "deployment_not_found",
             f"deployment execution '{execution_id}' not found",

@@ -17,7 +17,7 @@ from llm_d_bench.deploy.contracts import (
 )
 from llm_d_bench.deploy.endpoint import DeploymentEndpointResolutionError
 from llm_d_bench.deploy.executions import (
-    DeploymentExecutionNotFound,
+    DeploymentExecutionNotFoundError,
     ensure_execution_endpoint,
     find_execution_context,
     list_execution_contexts,
@@ -155,7 +155,7 @@ async def connect_execution_endpoint(execution_id: str):
     """Port-forward a deployment execution's endpoint and return a reachable URL."""
     try:
         resolved = await ensure_execution_endpoint(execution_id)
-    except DeploymentExecutionNotFound as error:
+    except DeploymentExecutionNotFoundError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
     except DeploymentEndpointResolutionError as error:
         status_code = 422 if "missing namespace" in str(error) else 404

@@ -495,14 +495,14 @@ async def _resolve_task_endpoint_url(
 
     from llm_d_bench.deploy.endpoint import DeploymentEndpointResolutionError
     from llm_d_bench.deploy.executions import (
-        DeploymentExecutionNotFound,
+        DeploymentExecutionNotFoundError,
         ensure_execution_endpoint,
     )
     from llm_d_bench.utils.kubernetes import PortForwardError
 
     try:
         resolved = await ensure_execution_endpoint(endpoint_deployment_execution_id)
-    except (DeploymentEndpointResolutionError, DeploymentExecutionNotFound) as error:
+    except (DeploymentEndpointResolutionError, DeploymentExecutionNotFoundError) as error:
         raise SimulationConfigurationError(str(error)) from error
     except FileNotFoundError as error:
         raise SimulationConfigurationError(f"kubectl is unavailable: {error}") from error
