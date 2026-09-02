@@ -21,7 +21,8 @@ import {
     Upload,
     Workflow,
 } from "lucide-react";
-import { deleteConfigurationArtifact, loadConfigurationArtifacts, saveConfiguration } from "./OptimizationWorkspace/configurationBackend";
+import { deleteConfigurationArtifact, loadConfigurationArtifacts, renderConfiguration, saveConfiguration } from "./OptimizationWorkspace/configurationBackend";
+import { loadGuideCatalog, planGuideDeployment } from "./OptimizationWorkspace/guidePlanningBackend";
 import { getDeploymentExecutions } from "./OptimizationWorkspace/remoteDeployBackend";
 import { MultiSelectDropdown } from "./common/MultiSelectDropdown";
 import { Modal } from "./ui/Modal";
@@ -53,7 +54,7 @@ const DEFAULT_WORKLOAD_YAML = `load:
     type: constant
     stages:
         - rate: 1
-            duration: 30
+          duration: 30
     request_timeout: 30
     num_workers: 1
 api:
@@ -76,6 +77,13 @@ report:
         summary: true
         per_stage: true
         per_request: true`;
+
+function normalizeWorkloadYaml(value) {
+    return String(value || DEFAULT_WORKLOAD_YAML).replace(
+        /^(\s*)- rate:([^\n]*)\n\s+duration:/gm,
+        (_, indent, rate) => `${indent}- rate:${rate}\n${indent}  duration:`,
+    );
+}
 
     function canonicalize(value) {
         if (Array.isArray(value)) return value.map(canonicalize);
@@ -143,6 +151,15 @@ function comparisonName(type) {
         'optimized-baseline': 'llm-d optimized-baseline Guide',
         'kubernetes-service': 'Kubernetes Service round-robin',
     }[type] || type;
+}
+
+function integerVariants(value, fallback, label) {
+    const values = String(value || fallback).split(",").map((item) => Number(item.trim())).filter(Number.isFinite);
+    const unique = [...new Set(values)];
+    if (!unique.length || unique.some((item) => !Number.isInteger(item) || item < 1)) {
+        throw new Error(`${label} must contain comma-separated positive integers.`);
+    }
+    return unique;
 }
 
 function caseDetails(item) {
@@ -236,6 +253,39 @@ function TaskCard({ task, onOpen, onAction }) {
     );
 }
 
+function ComparisonPlan({ guides, selectedGuides, selectedArtifacts, parameters, editingGuide, includeRawVllm, needsKubernetesServiceComparison, onToggleGuide, onEditGuide, onUpdateParameter, onToggleRawVllm }) {
+    const source = selectedArtifacts[0]?.deployable_configuration?.content || {};
+    const decode = source.decode || source.serving || {};
+    const prefill = source.prefill || {};
+    const field = (guide, key, fallback, label, options = {}) => <label><span className="text-[9px] font-medium uppercase tracking-wide text-slate-500">{label}</span><input {...options} className={inputClass} value={parameters[guide]?.[key] ?? fallback} onChange={(event) => onUpdateParameter(guide, key, event.target.value)} /></label>;
+    return <div className="mt-3 rounded-lg border border-slate-800 bg-slate-950/45 p-3">
+        <div><p className="text-xs font-semibold text-slate-300">Comparison plan</p><p className="mt-0.5 text-[9px] text-slate-600">Add real Guide deployments to this Evaluation. All arms use the selected model, runtime, and benchmark workload.</p></div>
+        {selectedArtifacts.length !== 1 && <p className="mt-2 rounded border border-amber-500/25 bg-amber-500/5 p-2 text-[9px] text-amber-200">Select exactly one primary configuration to add official comparison Guides.</p>}
+        <div className="mt-3 grid gap-2 md:grid-cols-2">
+            {guides.map((guide) => {
+                const selected = selectedGuides.includes(guide.id);
+                const editing = editingGuide === guide.id;
+                const isPd = guide.id === "pd-disaggregation";
+                return <div key={guide.id} className={`rounded border p-2.5 ${selected ? "border-cyan-500/40 bg-cyan-500/10" : "border-slate-800"}`}>
+                    <div className="flex items-start gap-2"><input type="checkbox" disabled={selectedArtifacts.length !== 1} checked={selected} onChange={() => onToggleGuide(guide.id)} className="mt-0.5 accent-cyan-400" /><button type="button" disabled={selectedArtifacts.length !== 1} onClick={() => onToggleGuide(guide.id)} className="min-w-0 flex-1 text-left disabled:opacity-50"><span className="block text-[11px] font-semibold text-slate-200">{guide.label || guide.id}</span><span className="mt-0.5 block text-[9px] text-slate-500">Official Guide deployment; customize topology and key vLLM limits.</span></button><button type="button" disabled={selectedArtifacts.length !== 1} onClick={() => onEditGuide(editing ? "" : guide.id)} className="shrink-0 border border-slate-700 px-2 py-1 text-[9px] text-cyan-300 disabled:opacity-40">{editing ? "Done" : "Edit parameters"}</button></div>
+                    {editing && <div className="mt-3 grid gap-2 border-t border-slate-800 pt-3 sm:grid-cols-2">
+                        {isPd && <>{field(guide.id, "prefillReplicas", prefill.replicaCount || 1, "Prefill replicas")}{field(guide.id, "prefillTensorParallelSize", prefill.tensorParallelSize || decode.tensorParallelSize || 1, "Prefill TP")}</>}
+                        {field(guide.id, "replicas", decode.replicaCount || 1, isPd ? "Decode replicas" : "Replicas")}
+                        {field(guide.id, "tensorParallelSize", decode.tensorParallelSize || 1, isPd ? "Decode TP" : "Tensor parallel size")}
+                        {field(guide.id, "maxModelLen", decode.maxModelLen || decode.max_model_len || 16384, "Maximum model length", { type: "number", min: 1 })}
+                        {field(guide.id, "maxNumSeqs", decode.maxNumSeqs || decode.max_num_seqs || 64, "Maximum concurrent sequences", { type: "number", min: 1 })}
+                        <div className="sm:col-span-2">{field(guide.id, "gpuMemoryUtilization", 0.9, "GPU/XPU memory utilization", { type: "number", min: 0.1, max: 1, step: 0.01 })}</div>
+                        <p className="sm:col-span-2 text-[9px] text-slate-500">Replica and TP fields accept comma-separated variants. For example, optimized-baseline replicas “2,4” creates Aggregate-2 and Aggregate-4.</p>
+                    </div>}
+                </div>;
+            })}
+            <label className={`flex cursor-pointer items-start gap-2 rounded border p-2.5 ${includeRawVllm ? "border-amber-500/40 bg-amber-500/10" : "border-slate-800"}`}><input type="checkbox" checked={includeRawVllm} onChange={onToggleRawVllm} className="mt-0.5 accent-amber-400" /><span><span className="block text-[11px] font-semibold text-slate-200">Raw vLLM</span><span className="mt-0.5 block text-[9px] text-slate-500">Deploys a real plain vLLM reference without llm-d Router for every selected arm.</span></span></label>
+        </div>
+        {needsKubernetesServiceComparison && <div className="mt-3 rounded border border-emerald-500/30 bg-emerald-500/10 p-2.5 text-[9px] text-emerald-200">The required same-pod Kubernetes Service round-robin comparison is included automatically.</div>}
+        {!selectedGuides.length && !includeRawVllm && !needsKubernetesServiceComparison && <p className="mt-2 text-[9px] text-slate-500">No comparison selected — absolute candidate metrics only.</p>}
+    </div>;
+}
+
 export default function EvaluationDashboard({ onNavigate }) {
     const [runs, setRuns] = useState([]);
     const [benchmarkRuns, setBenchmarkRuns] = useState([]);
@@ -248,10 +298,15 @@ export default function EvaluationDashboard({ onNavigate }) {
     const [isNewTaskOpen, setIsNewTaskOpen] = useState(false);
     const [wizardStep, setWizardStep] = useState(0);
     const wizardTopRef = useRef(null);
+    const wizardNextRef = useRef(null);
     const [mode, setMode] = useState("deploy");
     const [name, setName] = useState("Evaluation");
     const [benchmark, setBenchmark] = useState({ harness: "inference-perf", workload: "sanity_random.yaml", parallelism: 1, wait_timeout_seconds: 7200 });
-    const [baselineTypes, setBaselineTypes] = useState([]);
+    const [comparisonCatalog, setComparisonCatalog] = useState(null);
+    const [comparisonGuides, setComparisonGuides] = useState([]);
+    const [comparisonParameters, setComparisonParameters] = useState({});
+    const [editingComparisonGuide, setEditingComparisonGuide] = useState("");
+    const [includeRawVllm, setIncludeRawVllm] = useState(false);
     const [targetId, setTargetId] = useState("");
     const [endpointSource, setEndpointSource] = useState("discovered");
     const [customEndpoint, setCustomEndpoint] = useState("");
@@ -262,7 +317,7 @@ export default function EvaluationDashboard({ onNavigate }) {
     const [yamlLoading, setYamlLoading] = useState(false);
     const [yamlSaving, setYamlSaving] = useState(false);
     const [workloadExpanded, setWorkloadExpanded] = useState(false);
-    const [workloadYaml, setWorkloadYaml] = useState(DEFAULT_WORKLOAD_YAML);
+    const [workloadYaml, setWorkloadYaml] = useState(() => normalizeWorkloadYaml(DEFAULT_WORKLOAD_YAML));
     const [matrixExpanded, setMatrixExpanded] = useState(false);
     const [matrixPoints, setMatrixPoints] = useState([]);
     const [concurrencyStages, setConcurrencyStages] = useState([]);
@@ -280,25 +335,11 @@ export default function EvaluationDashboard({ onNavigate }) {
     const selectedClusterSessions = [...new Set(selectedArtifactObjects.map((artifact) => artifact.deployable_configuration?.provenance?.cluster_ref?.session_id).filter(Boolean))];
     const selectedClusterNames = [...new Set(selectedArtifactObjects.map((artifact) => artifactDetails(artifact).cluster).filter(Boolean))];
     const selectedGuides = [...new Set(selectedArtifactObjects.map((artifact) => artifact.deployable_configuration?.provider_ref).filter(Boolean))];
-    const selectedReplicaCounts = selectedArtifactObjects.map((artifact) => Number(
-        artifact.deployable_configuration?.content?.decode?.replicaCount
-        ?? artifact.deployable_configuration?.content?.serving?.replicaCount
-        ?? 0
-    ));
-    const needsOfficialComparison = selectedGuides.some((guide) => ['pd-disaggregation', 'tiered-prefix-cache'].includes(guide));
     const needsKubernetesServiceComparison = selectedGuides.length === 1
         && selectedGuides[0] === 'precise-prefix-cache-routing';
-    const onlyOptimizedBaseline = selectedGuides.length === 1 && selectedGuides[0] === 'optimized-baseline';
-    const neutralReferenceApplicable = onlyOptimizedBaseline && selectedReplicaCounts.some((count) => count >= 2);
-    const effectiveBaselineTypes = baselineTypes.filter((baseline) => (
-        baseline === 'direct-vllm'
-        || (baseline === 'optimized-baseline' && needsOfficialComparison)
-        || (baseline === 'kubernetes-service' && needsKubernetesServiceComparison)
-        || (baseline === 'router-neutral' && neutralReferenceApplicable)
+    const comparisonGuideOptions = (comparisonCatalog?.guides || []).filter((guide) => (
+        guide.deploymentCapability && !selectedGuides.includes(guide.id)
     ));
-    const launchBaselineTypes = needsKubernetesServiceComparison
-        ? ['kubernetes-service']
-        : effectiveBaselineTypes;
     const successfulArtifactIds = useMemo(() => new Set(runs.flatMap((run) => (run.cases || [])
         .filter((item) => item.kind === "guide" && item.status === "succeeded" && item.configuration_artifact_id)
         .map((item) => item.configuration_artifact_id))), [runs]);
@@ -328,6 +369,10 @@ export default function EvaluationDashboard({ onNavigate }) {
         }
     };
 
+    useEffect(() => {
+        loadGuideCatalog().then(setComparisonCatalog).catch((nextError) => setError(nextError.message));
+    }, []);
+
     // Configuration publishes immutable artifacts, then returns here so the user can review
     // and edit Benchmark traffic before explicitly launching. Creation must never deploy by
     // itself: deployment is owned only by the New Task "Launch evaluation" action below.
@@ -356,16 +401,20 @@ export default function EvaluationDashboard({ onNavigate }) {
         const generatedBenchmark = plans[0]?.benchmark;
         if (generatedBenchmark) {
             setBenchmark((current) => ({ ...current, ...generatedBenchmark }));
+            setWorkloadYaml(normalizeWorkloadYaml(generatedBenchmark.workload_yaml || DEFAULT_WORKLOAD_YAML));
             setMatrixPoints(generatedBenchmark.matrix || []);
             setConcurrencyStages(generatedBenchmark.concurrency_stages || []);
             setWarmupRequests(generatedBenchmark.warmup_requests ?? 2);
             setRateStages(generatedBenchmark.shared_prefix?.stages || []);
             if (generatedBenchmark.shared_prefix) setSharedPrefixConfig(generatedBenchmark.shared_prefix);
         }
-        setBaselineTypes(plans[0]?.baseline_types || []);
+        setIncludeRawVllm(false);
+        setComparisonGuides([]);
+        setComparisonParameters({});
         setPreserveDeployment(plans.some((plan) => plan.preserve_deployment));
         setWizardStep(0);
         setIsNewTaskOpen(true);
+        window.requestAnimationFrame(() => window.requestAnimationFrame(() => wizardNextRef.current?.scrollIntoView({ block: "end" })));
         loadAll({ quiet: true });
     }, []);
     useEffect(() => {
@@ -441,16 +490,22 @@ export default function EvaluationDashboard({ onNavigate }) {
             setError(nextError.message);
         }
     };
-    const toggleBaseline = (baseline) => setBaselineTypes((current) => current.includes(baseline)
-        ? current.filter((item) => item !== baseline)
-        : [...current, baseline]);
-    const applyRecommendedComparison = () => setBaselineTypes(
-        needsKubernetesServiceComparison ? ['kubernetes-service']
-            : needsOfficialComparison ? ['optimized-baseline'] : [],
-    );
+    const toggleComparisonGuide = (guide) => setComparisonGuides((current) => current.includes(guide)
+        ? current.filter((item) => item !== guide)
+        : [...current, guide]);
+    const updateComparisonParameter = (guide, key, value) => setComparisonParameters((current) => ({
+        ...current,
+        [guide]: { ...(current[guide] || {}), [key]: value },
+    }));
     const goToWizardStep = (step) => {
         setWizardStep(step);
         window.requestAnimationFrame(() => wizardTopRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }));
+    };
+
+    const openNewTask = () => {
+        setWizardStep(0);
+        setWorkloadYaml(normalizeWorkloadYaml(DEFAULT_WORKLOAD_YAML));
+        setIsNewTaskOpen(true);
     };
 
     const inspectArtifact = async (artifactId) => {
@@ -514,7 +569,6 @@ export default function EvaluationDashboard({ onNavigate }) {
             runtime: defaultRuntime,
             workloads: [],
             selected_artifact_ids: selectedArtifacts,
-            baseline_types: launchBaselineTypes,
             preserve_deployment: preserveDeployment,
             created_at: new Date().toISOString(),
         }));
@@ -522,9 +576,83 @@ export default function EvaluationDashboard({ onNavigate }) {
         onNavigate("optimization-explore");
     };
 
+    const createComparisonArtifacts = async () => {
+        if (!comparisonGuides.length) return [];
+        if (selectedArtifactObjects.length !== 1) throw new Error("Select exactly one primary configuration before adding comparison Guides.");
+        const sourceArtifact = selectedArtifactObjects[0];
+        const sourceConfiguration = sourceArtifact.deployable_configuration || {};
+        const sourceContent = sourceConfiguration.content || {};
+        const sourceDecode = sourceContent.decode || sourceContent.serving || {};
+        const sourcePrefill = sourceContent.prefill || {};
+        const clusterRef = sourceConfiguration.provenance?.cluster_ref || {};
+        const model = sourceContent.model?.name;
+        if (!model || !clusterRef.session_id) throw new Error("The primary configuration must include a model and bound cluster session.");
+        const savedArtifacts = [];
+        for (const guideId of comparisonGuides) {
+            const guide = (comparisonCatalog?.guides || []).find((item) => item.id === guideId && item.deploymentCapability);
+            const accelerator = guide?.accelerators?.find((item) => item.id === "xpu") || guide?.accelerators?.[0];
+            const modelServer = accelerator?.modelServers?.find((item) => item.id === "vllm") || accelerator?.modelServers?.[0];
+            if (!guide || !accelerator || !modelServer) throw new Error(`No deployable target is available for ${guideId}.`);
+            const parameters = comparisonParameters[guideId] || {};
+            const isPd = guideId === "pd-disaggregation";
+            const replicas = integerVariants(parameters.replicas, sourceDecode.replicaCount || 1, `${guideId} replicas`);
+            const tps = integerVariants(parameters.tensorParallelSize, sourceDecode.tensorParallelSize || 1, `${guideId} TP`);
+            const prefillReplicas = isPd ? integerVariants(parameters.prefillReplicas, sourcePrefill.replicaCount || 1, `${guideId} prefill replicas`) : [0];
+            const prefillTps = isPd ? integerVariants(parameters.prefillTensorParallelSize, sourcePrefill.tensorParallelSize || sourceDecode.tensorParallelSize || 1, `${guideId} prefill TP`) : [0];
+            const variants = prefillReplicas.flatMap((prefillReplicaCount) => prefillTps.flatMap((prefillTpCount) => replicas.flatMap((replicaCount) => tps.map((tpCount) => ({ prefillReplicaCount, prefillTpCount, replicaCount, tpCount })))));
+            if (variants.length > 16) throw new Error(`${guideId} comparison is limited to 16 topology combinations.`);
+            const guideVariant = guideId === "tiered-prefix-cache"
+                ? guide.deploymentCapability.variants?.includes("native/cpu/base") ? "native/cpu/base" : guide.deploymentCapability.variants?.[0] || ""
+                : isPd ? "vllm" : "";
+            for (const [index, variant] of variants.entries()) {
+                const maxModelLen = Number(parameters.maxModelLen || sourceDecode.maxModelLen || sourceDecode.max_model_len || 16384);
+                const maxNumSeqs = Number(parameters.maxNumSeqs || sourceDecode.maxNumSeqs || sourceDecode.max_num_seqs || 64);
+                const gpuMemoryUtilization = Number(parameters.gpuMemoryUtilization || 0.9);
+                const planningRequest = {
+                    guide: guideId, accelerator: accelerator.id, modelServer: modelServer.id,
+                    source: { mode: "official" }, model,
+                    modelSource: sourceContent.runtime?.modelSource || "auto-cache",
+                    modelPath: sourceContent.runtime?.mountPath || "/mnt/data/huggingface-cache",
+                    replicas: variant.replicaCount, tensorParallelSize: variant.tpCount,
+                    prefillReplicas: variant.prefillReplicaCount, prefillTensorParallelSize: variant.prefillTpCount,
+                    decodeReplicas: variant.replicaCount, decodeTensorParallelSize: variant.tpCount,
+                    maxModelLen, maxNumSeqs, gpuMemoryUtilization,
+                    runtimeImage: sourceContent.runtime?.image || "",
+                    guideVariant, clusterSessionId: clusterRef.session_id,
+                    environment: { mode: "current", kubernetesMode: "required" },
+                };
+                const plan = await planGuideDeployment(planningRequest);
+                if (plan.validation?.status === "invalid" || plan.validation?.errors?.length) throw new Error(`${guideId} R${variant.replicaCount}/TP${variant.tpCount}: ${(plan.validation.errors || []).join("; ")}`);
+                const candidateConfig = {
+                    schema_version: "1.0", type: isPd ? "pd" : "baseline", candidate_source: { name: "evaluation-comparison" },
+                    target: { model, cluster_id: clusterRef.id, cluster_name: clusterRef.name },
+                    serving: { replicas: variant.replicaCount, tensor_parallel_size: variant.tpCount, max_model_len: maxModelLen },
+                    prefill: isPd ? { replicas: variant.prefillReplicaCount, tensor_parallel_size: variant.prefillTpCount } : null,
+                    decode: { replicas: variant.replicaCount, tensor_parallel_size: variant.tpCount, max_model_len: maxModelLen, max_num_seqs: maxNumSeqs },
+                    custom_parameters: [
+                        { target: "decode", kind: "argument", name: "max-num-seqs", value: String(maxNumSeqs) },
+                        { target: "decode", kind: "argument", name: "gpu-memory-utilization", value: String(gpuMemoryUtilization) },
+                    ],
+                    guide_variant: guideVariant || undefined,
+                    runtime: sourceContent.runtime || {},
+                };
+                const rendered = await renderConfiguration(candidateConfig, {
+                    guide_ref: guideId, template_ref: plan.source?.files?.[0], guide_source: plan.source,
+                    rendered_manifest: plan.plannedDeployment?.content, cluster_ref: clusterRef,
+                    deployment: plan.deployment, modelSecret: sourceContent.officialGuide?.modelSecret || { mode: "none" },
+                });
+                const saved = await saveConfiguration(rendered.deployable_configuration, `${guideId}-comparison-r${variant.replicaCount}-tp${variant.tpCount}-${Date.now()}-${index}.yaml`);
+                savedArtifacts.push(saved.artifact);
+            }
+        }
+        return savedArtifacts;
+    };
+
     const createTask = async () => {
         setBusy(true);
         setError("");
+        const normalizedWorkloadYaml = normalizeWorkloadYaml(workloadYaml);
+        if (normalizedWorkloadYaml !== workloadYaml) setWorkloadYaml(normalizedWorkloadYaml);
         const sharedPrefixPayload = rateStages.length ? {
             num_groups: Number(sharedPrefixConfig.num_groups),
             num_prompts_per_group: Number(sharedPrefixConfig.num_prompts_per_group),
@@ -539,6 +667,13 @@ export default function EvaluationDashboard({ onNavigate }) {
             if (mode === "deploy") {
                 if (!selectedArtifacts.length) throw new Error("Select at least one deployment configuration.");
                 if (selectedClusterSessions.length !== 1) throw new Error(selectedClusterSessions.length ? "Selected configurations belong to different clusters. Select configurations bound to one cluster." : "The selected configuration has no bound cluster session. Create a new configuration and select its deployment cluster there.");
+                const comparisonArtifacts = await createComparisonArtifacts();
+                const evaluationArtifactIds = [...selectedArtifacts, ...comparisonArtifacts.map((artifact) => artifact.artifact_id)];
+                const evaluationArtifacts = [...selectedArtifactObjects, ...comparisonArtifacts];
+                if (comparisonArtifacts.length) {
+                    setArtifacts((current) => [...comparisonArtifacts, ...current]);
+                    setSelectedArtifacts(evaluationArtifactIds);
+                }
                 await api("/api/v1/evaluate/evaluations", {
                     method: "POST",
                     body: JSON.stringify({
@@ -546,7 +681,13 @@ export default function EvaluationDashboard({ onNavigate }) {
                         cluster_session_id: selectedClusterSessions[0],
                         runtime: defaultRuntime,
                         compare_configurations: true,
-                        benchmark_plans: selectedArtifacts.map((artifactId, index) => ({
+                        benchmark_plans: evaluationArtifactIds.map((artifactId, index) => {
+                            const requiresKubernetesService = evaluationArtifacts[index]?.deployable_configuration?.provider_ref === "precise-prefix-cache-routing";
+                            const baselineTypes = [
+                                ...(requiresKubernetesService ? ["kubernetes-service"] : []),
+                                ...(includeRawVllm ? ["direct-vllm"] : []),
+                            ];
+                            return ({
                             id: `configuration-${index + 1}`,
                             configuration_artifact_id: artifactId,
                             benchmark: {
@@ -556,13 +697,13 @@ export default function EvaluationDashboard({ onNavigate }) {
                                 concurrency_stages: concurrencyStages.map((stage) => ({ concurrency: Number(stage.concurrency), num_requests: Number(stage.num_requests) })),
                                 warmup_requests: Number(warmupRequests),
                                 shared_prefix: sharedPrefixPayload,
-                                workload_yaml: !matrixPoints.length && !sharedPrefixPayload ? workloadYaml : null,
+                                workload_yaml: !matrixPoints.length && !sharedPrefixPayload ? normalizedWorkloadYaml : null,
                             },
-                            include_baseline: launchBaselineTypes.length > 0,
-                            baseline_type: launchBaselineTypes[0] || "direct-vllm",
-                            baseline_types: launchBaselineTypes,
+                            include_baseline: baselineTypes.length > 0,
+                            baseline_type: baselineTypes[0] || "direct-vllm",
+                            baseline_types: baselineTypes,
                             preserve_deployment: preserveDeployment,
-                        })),
+                        }); }),
                     }),
                 });
             } else {
@@ -591,7 +732,7 @@ export default function EvaluationDashboard({ onNavigate }) {
                         concurrency_stages: concurrencyStages.map((stage) => ({ concurrency: Number(stage.concurrency), num_requests: Number(stage.num_requests) })),
                         warmup_requests: Number(warmupRequests),
                         shared_prefix: sharedPrefixPayload,
-                        workload_yaml: !matrixPoints.length && !sharedPrefixPayload ? workloadYaml : null,
+                        workload_yaml: !matrixPoints.length && !sharedPrefixPayload ? normalizedWorkloadYaml : null,
                     }),
                 });
             }
@@ -620,7 +761,7 @@ export default function EvaluationDashboard({ onNavigate }) {
         <section className="mx-auto w-full max-w-[1560px] space-y-5 px-6 py-6 text-slate-100 lg:px-8">
             <header className="flex flex-col gap-4 border-b border-slate-800/70 pb-5 sm:flex-row sm:items-end sm:justify-between">
                 <div><div className="mb-2 inline-flex items-center gap-1.5 rounded-md border border-cyan-500/20 bg-cyan-500/5 px-2 py-1 text-[9px] font-bold uppercase tracking-[0.18em] text-cyan-400"><BarChart3 className="h-3 w-3" />Optimization</div><h1 className="text-2xl font-bold tracking-tight text-white">Evaluation</h1><p className="mt-1.5 text-xs text-slate-400">Deploy, benchmark, and compare serving configurations with reproducible evidence.</p></div>
-                <div className="flex items-center gap-2"><button onClick={() => loadAll()} disabled={loading} className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 text-[10px] font-semibold text-slate-300 hover:border-slate-600"><RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />Refresh</button><button onClick={() => { setWizardStep(0); setIsNewTaskOpen(true); }} className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-cyan-500 px-3 text-[10px] font-bold text-slate-950 hover:bg-cyan-400"><Plus className="h-3.5 w-3.5" />New Task</button></div>
+                <div className="flex items-center gap-2"><button onClick={() => loadAll()} disabled={loading} className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 text-[10px] font-semibold text-slate-300 hover:border-slate-600"><RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />Refresh</button><button onClick={openNewTask} className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-cyan-500 px-3 text-[10px] font-bold text-slate-950 hover:bg-cyan-400"><Plus className="h-3.5 w-3.5" />New Task</button></div>
             </header>
 
             {error && <div className="relative flex items-center gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-sm text-rose-200"><AlertTriangle className="h-4 w-4 shrink-0" />{error}<button onClick={() => setError("")} className="ml-auto text-xs text-rose-300">Dismiss</button></div>}
@@ -718,12 +859,11 @@ export default function EvaluationDashboard({ onNavigate }) {
                                 </div>
                             </div>}
                         </div>
-                        {mode === "deploy" && needsKubernetesServiceComparison && <label className={`mt-3 flex cursor-pointer items-start gap-2 rounded-lg border p-3 ${baselineTypes.includes('kubernetes-service') ? "border-emerald-500/40 bg-emerald-500/10" : "border-slate-800 bg-slate-950/45"}`}><input type="checkbox" checked={baselineTypes.includes('kubernetes-service')} onChange={() => toggleBaseline('kubernetes-service')} className="mt-0.5 accent-emerald-400" /><span><span className="flex items-center gap-2 text-[11px] font-semibold text-slate-200">Kubernetes Service round-robin <span className="border border-emerald-500/30 px-1 py-0.5 text-[8px] uppercase text-emerald-300">Required methodology</span></span><span className="mt-1 block text-[9px] text-slate-500">Runs the identical workload on the identical modelserver pods through a stock Kubernetes Service that completely bypasses EPP. The deployment remains alive until both arms finish.</span></span></label>}
-                        {mode === "deploy" && <div className="mt-3 rounded-lg border border-slate-800 bg-slate-950/45 p-3"><div className="flex items-center justify-between gap-3"><div><p className="text-xs font-semibold text-slate-300">Comparison plan</p><p className="mt-0.5 text-[9px] text-slate-600">Based on the selected Guide configuration{selectedGuides.length === 1 ? `: ${selectedGuides[0]}` : 's'}.</p></div><button type="button" disabled={!selectedArtifacts.length} onClick={applyRecommendedComparison} className="border border-emerald-500/30 px-2 py-1 text-[9px] text-emerald-300 disabled:opacity-30">Use recommended</button></div>{needsOfficialComparison ? <label className={`mt-2 flex cursor-pointer items-start gap-2 rounded-lg border p-3 ${baselineTypes.includes('optimized-baseline') ? "border-emerald-500/40 bg-emerald-500/10" : "border-slate-800"}`}><input type="checkbox" checked={baselineTypes.includes('optimized-baseline')} onChange={() => toggleBaseline('optimized-baseline')} className="mt-0.5 accent-emerald-400" /><span><span className="flex items-center gap-2 text-[11px] font-semibold text-slate-200">llm-d optimized-baseline Guide <span className="border border-emerald-500/30 px-1 py-0.5 text-[8px] uppercase text-emerald-300">Recommended official comparison</span></span><span className="mt-1 block text-[9px] text-slate-500">Both candidate and comparison use llm-d Router. Recommended for P/D and tiered-cache evaluations.</span></span></label> : selectedArtifacts.length ? <div className="mt-2 rounded-lg border border-cyan-500/20 bg-cyan-500/5 p-3 text-[10px] text-slate-400">{onlyOptimizedBaseline ? 'The selected candidate is already the llm-d optimized-baseline Guide. No separate official baseline is required.' : 'No single official comparison is defined for this mixed selection. Absolute candidate results will still be compared.'}</div> : <div className="mt-2 rounded-lg border border-slate-800 p-3 text-[10px] text-slate-500">Select one or more deployment configurations to receive a comparison recommendation.</div>}<details className="mt-2 rounded-lg border border-amber-500/20 bg-amber-500/5 p-2.5"><summary className="cursor-pointer text-[10px] font-semibold text-amber-200">Optional Prism experimental references</summary><p className="mt-2 text-[9px] leading-4 text-slate-500">Not official llm-d Guides. Use for exploratory context only; they may change more than one architectural variable.</p><div className="mt-2 grid gap-2 md:grid-cols-2"><label className={`flex cursor-pointer items-start gap-2 rounded border p-2 ${baselineTypes.includes('direct-vllm') ? "border-amber-500/40 bg-amber-500/10" : "border-slate-800"}`}><input type="checkbox" checked={baselineTypes.includes('direct-vllm')} onChange={() => toggleBaseline('direct-vllm')} className="mt-0.5 accent-amber-400" /><span><span className="block text-[10px] text-slate-200">Prism plain vLLM reference</span><span className="text-[9px] text-slate-500">Prism-generated, no Router; broad end-to-end reference.</span></span></label>{onlyOptimizedBaseline && <label className={`flex items-start gap-2 rounded border p-2 ${!neutralReferenceApplicable ? "cursor-not-allowed border-slate-800 opacity-45" : baselineTypes.includes('router-neutral') ? "cursor-pointer border-amber-500/40 bg-amber-500/10" : "cursor-pointer border-slate-800"}`}><input type="checkbox" disabled={!neutralReferenceApplicable} checked={baselineTypes.includes('router-neutral')} onChange={() => toggleBaseline('router-neutral')} className="mt-0.5 accent-amber-400" /><span><span className="block text-[10px] text-slate-200">Prism neutral-router reference</span><span className="text-[9px] text-slate-500">EPP/Envoy + random-picker; {!neutralReferenceApplicable ? 'requires a selected optimized-baseline configuration with at least 2 replicas.' : 'isolates routing-policy effects.'}</span></span></label>}</div></details>{!baselineTypes.length && <p className="mt-2 text-[9px] text-slate-500">No comparison selected — absolute candidate metrics only.</p>}</div>}
+                        {mode === "deploy" && <ComparisonPlan guides={comparisonGuideOptions} selectedGuides={comparisonGuides} selectedArtifacts={selectedArtifactObjects} parameters={comparisonParameters} editingGuide={editingComparisonGuide} includeRawVllm={includeRawVllm} needsKubernetesServiceComparison={needsKubernetesServiceComparison} onToggleGuide={toggleComparisonGuide} onEditGuide={setEditingComparisonGuide} onUpdateParameter={updateComparisonParameter} onToggleRawVllm={() => setIncludeRawVllm((current) => !current)} />}
                         {mode === "deploy" && <label className={`mt-3 flex cursor-pointer items-start gap-3 rounded-xl border p-3 ${preserveDeployment ? "border-cyan-400/40 bg-cyan-400/[0.07]" : "border-slate-800 bg-slate-950/40"}`}><input type="checkbox" checked={preserveDeployment} onChange={(event) => setPreserveDeployment(event.target.checked)} className="mt-0.5 accent-cyan-400" /><span><span className="block text-xs font-semibold text-slate-200">Keep deployment namespace after evaluation</span><span className="mt-1 block text-[10px] leading-4 text-slate-500">Preserve the generated namespace and ready endpoint for Monitoring. Cleanup must be performed manually later.</span></span></label>}
                     </section>}
 
-                    <div className="sticky -bottom-4 z-20 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-700/70 bg-[#090e18]/95 p-2.5 shadow-[0_-10px_30px_rgba(2,6,23,.6)] backdrop-blur-xl"><div className="flex items-center gap-2"><span className={`h-2 w-2 rounded-full ${mode === "deploy" ? selectedArtifacts.length && selectedClusterSessions.length === 1 ? "bg-emerald-400 shadow-[0_0_8px_#34d399]" : "bg-amber-400" : targetId || customEndpoint ? "bg-emerald-400 shadow-[0_0_8px_#34d399]" : "bg-amber-400"}`} /><p className="text-[10px] text-slate-400">{mode === "deploy" ? `${selectedArtifacts.length} configuration${selectedArtifacts.length === 1 ? "" : "s"} selected` : endpointSource === "url" ? customEndpoint || "Enter an endpoint URL" : targetId ? "Endpoint ready" : "Select an endpoint"}</p></div><div className="flex gap-2"><button onClick={() => setIsNewTaskOpen(false)} className="h-8 rounded-md border border-slate-700 px-3 text-[10px] text-slate-300 hover:bg-slate-800">Cancel</button>{wizardStep === 1 && <button onClick={() => goToWizardStep(0)} className="inline-flex h-8 items-center gap-1 rounded-md border border-slate-700 px-3 text-[10px] text-slate-300 hover:bg-slate-800"><ChevronLeft className="h-3.5 w-3.5" />Back</button>}{wizardStep === 0 ? <button disabled={mode === "deploy" ? !selectedArtifacts.length || selectedClusterSessions.length !== 1 : endpointSource === "url" ? !customEndpoint : !targetId} onClick={() => goToWizardStep(1)} className="inline-flex h-8 items-center gap-1.5 rounded-md bg-gradient-to-r from-cyan-400 to-blue-500 px-4 text-[10px] font-bold text-slate-950 disabled:cursor-not-allowed disabled:opacity-40">Next<ChevronRight className="h-3.5 w-3.5" /></button> : <button disabled={busy} onClick={createTask} className="inline-flex h-8 items-center gap-1.5 rounded-md bg-gradient-to-r from-cyan-400 to-blue-500 px-4 text-[10px] font-bold text-slate-950 shadow-[0_6px_18px_rgba(34,211,238,.16)] hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-40">{busy ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}Launch evaluation</button>}</div></div>
+                    <div ref={wizardNextRef} className="sticky -bottom-4 z-20 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-700/70 bg-[#090e18]/95 p-2.5 shadow-[0_-10px_30px_rgba(2,6,23,.6)] backdrop-blur-xl"><div className="flex items-center gap-2"><span className={`h-2 w-2 rounded-full ${mode === "deploy" ? selectedArtifacts.length && selectedClusterSessions.length === 1 ? "bg-emerald-400 shadow-[0_0_8px_#34d399]" : "bg-amber-400" : targetId || customEndpoint ? "bg-emerald-400 shadow-[0_0_8px_#34d399]" : "bg-amber-400"}`} /><p className="text-[10px] text-slate-400">{mode === "deploy" ? `${selectedArtifacts.length} configuration${selectedArtifacts.length === 1 ? "" : "s"} selected` : endpointSource === "url" ? customEndpoint || "Enter an endpoint URL" : targetId ? "Endpoint ready" : "Select an endpoint"}</p></div><div className="flex gap-2"><button onClick={() => setIsNewTaskOpen(false)} className="h-8 rounded-md border border-slate-700 px-3 text-[10px] text-slate-300 hover:bg-slate-800">Cancel</button>{wizardStep === 1 && <button onClick={() => goToWizardStep(0)} className="inline-flex h-8 items-center gap-1 rounded-md border border-slate-700 px-3 text-[10px] text-slate-300 hover:bg-slate-800"><ChevronLeft className="h-3.5 w-3.5" />Back</button>}{wizardStep === 0 ? <button disabled={mode === "deploy" ? !selectedArtifacts.length || selectedClusterSessions.length !== 1 : endpointSource === "url" ? !customEndpoint : !targetId} onClick={() => goToWizardStep(1)} className="inline-flex h-8 items-center gap-1.5 rounded-md bg-gradient-to-r from-cyan-400 to-blue-500 px-4 text-[10px] font-bold text-slate-950 disabled:cursor-not-allowed disabled:opacity-40">Next<ChevronRight className="h-3.5 w-3.5" /></button> : <button disabled={busy} onClick={createTask} className="inline-flex h-8 items-center gap-1.5 rounded-md bg-gradient-to-r from-cyan-400 to-blue-500 px-4 text-[10px] font-bold text-slate-950 shadow-[0_6px_18px_rgba(34,211,238,.16)] hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-40">{busy ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}Launch evaluation</button>}</div></div>
                 </div>
             </Modal>
         </section>

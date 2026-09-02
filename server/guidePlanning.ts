@@ -507,13 +507,32 @@ export function planDocuments(documents: any[], model: string, machine: JsonReco
             || Object.values(cluster.allocatable?.accelerators || {}).reduce((sum: number, value) => sum + Number(value), 0)
         : 0;
     const clusterDevices: JsonRecord[] = cluster?.accelerator?.devices || [];
-    const clusterPciAddresses = new Set(clusterDevices.map((device) => String(device.pciAddress || '')).filter(Boolean));
+    const normalizePciAddress = (value: unknown) => String(value || '').trim().toLowerCase();
+    const clusterPciAddresses = new Set(clusterDevices.map((device) => normalizePciAddress(device.pciAddress)).filter(Boolean));
     const configuredDevices = String(process.env.PRISM_GPU_PCI_ALLOWLIST || '').split(',').map((item) => item.trim()).filter(Boolean);
-    const invalidConfiguredDevices = configuredDevices.filter((address) => !clusterPciAddresses.has(address));
-    if (cluster && invalidConfiguredDevices.length) {
+    const targetNode = String(process.env.PRISM_K8S_TARGET_NODE || '').trim();
+    const clusterNodeNames = new Set((cluster?.nodes || []).map((node: JsonRecord) => String(node.name || '')).filter(Boolean));
+    if (cluster && targetNode && clusterNodeNames.size && !clusterNodeNames.has(targetNode)) {
+        errors.push(`Selected cluster does not contain configured target node ${targetNode}; choose the cluster that owns the configured GPU allowlist.`);
+    }
+    // ResourceSlice discovery is a separate Kubernetes API call from node discovery and may
+    // transiently fail or return no device attributes while a cluster session is otherwise
+    // healthy. An empty PCI inventory is not evidence that every configured card is absent.
+    // Trust the launcher's node-scoped allowlist in that case; when inventory is available,
+    // continue to reject any real mismatch.
+    const hasPciInventory = clusterPciAddresses.size > 0;
+    const invalidConfiguredDevices = hasPciInventory
+        ? configuredDevices.filter((address) => !clusterPciAddresses.has(normalizePciAddress(address)))
+        : [];
+    if (cluster && hasPciInventory && invalidConfiguredDevices.length) {
         errors.push(`Configured GPU PCI address(es) are not present in the selected cluster: ${invalidConfiguredDevices.join(', ')}`);
     }
-    const validConfiguredDevices = configuredDevices.filter((address) => clusterPciAddresses.has(address));
+    if (cluster && configuredDevices.length && !hasPciInventory) {
+        warnings.push(`Kubernetes did not return DRA PCI-address inventory; using the ${configuredDevices.length}-device allowlist pinned to ${targetNode || 'the Prism target node'}.`);
+    }
+    const validConfiguredDevices = hasPciInventory
+        ? configuredDevices.filter((address) => clusterPciAddresses.has(normalizePciAddress(address)))
+        : configuredDevices;
     const availableAccelerators = validConfiguredDevices.length || clusterAccelerators || Number(machine.accelerator?.count || 0);
     const claimCountByRole: Record<string, number> = {};
     let guideReplicas = 0;

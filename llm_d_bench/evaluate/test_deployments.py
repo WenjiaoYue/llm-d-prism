@@ -39,6 +39,37 @@ def test_explicit_baseline_types_select_expected_provider(baseline_type, provide
     assert baseline.checksum == configuration_checksum(baseline.content)
 
 
+def test_comparison_core_parameters_override_generated_baseline():
+    content = {
+        "model": {"name": "Qwen/Qwen3-8B"},
+        "decode": {"replicaCount": 1, "tensorParallelSize": 1, "maxModelLen": 20480},
+        "runtime": {"image": "example/vllm:test", "imageMode": "use-upstream-image"},
+        "customParameters": [{"target": "decode", "kind": "argument", "name": "block-size", "value": "16"}],
+    }
+    source = DeployableConfiguration(
+        type="baseline", provider_ref="optimized-baseline", format="manifest",
+        content=content, checksum=configuration_checksum(content),
+    )
+
+    baseline = router._baseline_configuration(
+        source, "direct-vllm", ["workload"], "artifact",
+        {
+            "replicas": 2, "tensor_parallel_size": 1, "max_model_len": 16384,
+            "max_num_seqs": 64, "gpu_memory_utilization": 0.85,
+            "block_size": 64, "max_num_batched_tokens": 2048,
+        },
+    )
+
+    assert baseline.content["decode"] == {
+        "replicaCount": 2, "tensorParallelSize": 1, "maxModelLen": 16384, "maxNumSeqs": 64,
+    }
+    arguments = {item["name"]: item["value"] for item in baseline.content["customParameters"]}
+    assert arguments == {
+        "gpu-memory-utilization": "0.85", "block-size": "64", "max-num-batched-tokens": "2048",
+    }
+    assert baseline.checksum == configuration_checksum(baseline.content)
+
+
 def test_evaluation_case_links_candidate_to_multiple_baselines():
     content = {
         "model": {"name": "Qwen/Qwen3-0.6B"},

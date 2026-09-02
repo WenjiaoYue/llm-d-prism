@@ -309,6 +309,34 @@ function LatencyDistribution({ benchmarks }) {
     return <section className="space-y-2"><div className="flex flex-wrap items-center justify-between gap-2"><h2 className="flex items-center gap-2 text-sm font-semibold"><Gauge className="h-4 w-4 text-violet-300" />TTFT / TPOT percentiles</h2><div className="flex flex-wrap gap-1">{series.map(([key, label, color]) => <button type="button" key={key} onClick={() => toggle(key)} className={`rounded-md border px-2 py-1 text-[9px] ${selectedSeries.includes(key) ? "border-slate-500 bg-slate-800 text-slate-100" : "border-slate-800 text-slate-600"}`}><span className="mr-1 inline-block h-2 w-2 rounded-full" style={{ backgroundColor: color }} />{label}</button>)}</div></div><div className="h-56 rounded-xl border border-slate-800 bg-slate-950/30 p-3"><ResponsiveContainer width="100%" height="100%"><LineChart data={data} margin={{ top: 6, right: 12, left: -10, bottom: 0 }}><CartesianGrid stroke="#1e293b" strokeDasharray="3 3" vertical={false} /><XAxis dataKey="percentile" stroke="#64748b" tick={{ fontSize: 9 }} /><YAxis stroke="#64748b" unit="ms" tick={{ fontSize: 9 }} /><RechartsTooltip cursor={chartTooltipCursor} contentStyle={chartTooltipStyle} />{series.filter(([key]) => selectedSeries.includes(key)).map(([key, label, color]) => <Line key={key} type="monotone" dataKey={key} name={label} stroke={color} strokeWidth={2} dot={{ r: 3 }} activeDot={{ r: 4 }} />)}</LineChart></ResponsiveContainer></div></section>;
 }
 
+function BenchmarkObservability({ benchmarks }) {
+    const available = benchmarks.filter((item) => item.metrics?.observability?.series?.length);
+    const [selectedId, setSelectedId] = useState("");
+    const item = available.find((entry) => entry.id === selectedId) || available[0];
+    const unavailable = benchmarks.find((entry) => entry.metrics?.observability || entry.metrics);
+    if (!item) {
+        const reason = unavailable?.metrics?.observability?.reason;
+        return <section className="overflow-hidden rounded-2xl border border-amber-500/20 bg-gradient-to-br from-[#090e18] to-amber-950/10 p-5"><div className="flex items-start gap-3"><AlertTriangle className="mt-0.5 h-4 w-4 text-amber-300" /><div><h2 className="text-sm font-semibold text-slate-200">Runtime observability unavailable</h2><p className="mt-1 text-xs leading-5 text-slate-500">{reason || "This run predates automatic Prometheus collection. New evaluations enable deployment monitoring before benchmark traffic starts."}</p></div></div></section>;
+    }
+    const observability = item.metrics.observability;
+    const summary = observability.summary || {};
+    const started = Date.parse(observability.window?.start || "");
+    const data = observability.series.map((point) => ({
+        ...point,
+        elapsed: Number.isFinite(started) ? Math.max(0, (Date.parse(point.timestamp) - started) / 1000) : point.timestamp,
+    }));
+    const cards = [
+        ["Output throughput", summary.output_token_rate_tps?.mean, "tok/s", "text-cyan-200"],
+        ["Request rate", summary.request_rate_rps?.mean, "req/s", "text-sky-200"],
+        ["KV cache", summary.kv_cache_usage_percent?.mean, "% avg", "text-violet-200"],
+        ["Queue pressure", summary.queue_depth?.p99, "req · P99", "text-amber-200"],
+        ["Prefix cache hit", summary.prefix_cache_hit_percent?.mean, "% avg", "text-emerald-200"],
+        ["Failed requests", summary.failed_request_rate_rps?.max, "req/s peak", "text-red-200"],
+    ];
+    const chart = (title, description, lines, rightDomain) => <section className="rounded-xl border border-slate-800/80 bg-[#090e18] p-4 shadow-xl"><div><h3 className="text-sm font-semibold text-slate-200">{title}</h3><p className="mt-1 text-[10px] text-slate-500">{description}</p></div><div className="mt-3 h-56"><ResponsiveContainer width="100%" height="100%"><LineChart data={data} margin={{ top: 5, right: 12, left: -8, bottom: 8 }}><defs><linearGradient id={`system-${title.replace(/\W/g, "")}`} x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor={lines[0][2]} stopOpacity="0.35" /><stop offset="100%" stopColor={lines[0][2]} stopOpacity="0" /></linearGradient></defs><CartesianGrid stroke="#172033" strokeDasharray="3 3" vertical={false} /><XAxis type="number" dataKey="elapsed" stroke="#64748b" tick={{ fontSize: 9 }} unit="s" domain={["dataMin", "dataMax"]} /><YAxis yAxisId="left" stroke="#64748b" tick={{ fontSize: 9 }} width={54} /><YAxis yAxisId="right" orientation="right" stroke="#64748b" tick={{ fontSize: 9 }} width={46} domain={rightDomain} /><RechartsTooltip cursor={{ stroke: "#475569", strokeDasharray: "3 3" }} contentStyle={chartTooltipStyle} labelFormatter={(value) => `${formatMetric(value)} seconds`} /><Legend wrapperStyle={{ fontSize: 10 }} />{lines.map(([key, label, color, axis = "left"]) => <Line key={key} yAxisId={axis} type="monotone" dataKey={key} name={label} stroke={color} strokeWidth={2} dot={false} connectNulls activeDot={{ r: 4 }} />)}</LineChart></ResponsiveContainer></div></section>;
+    return <section className="space-y-4"><div className="flex flex-wrap items-end justify-between gap-3"><div><h2 className="flex items-center gap-2 text-sm font-semibold"><Activity className="h-4 w-4 text-emerald-300" />Benchmark runtime observability</h2><p className="mt-1 text-[11px] text-slate-500">Prometheus samples restricted to the benchmark traffic window · {observability.step_seconds || 5}s resolution · {data.length} samples</p></div>{available.length > 1 && <select value={item.id} onChange={(event) => setSelectedId(event.target.value)} className="h-9 rounded-lg border border-slate-700 bg-slate-950 px-3 text-xs text-slate-200">{available.map((entry) => <option key={entry.id} value={entry.id}>{entry.name}</option>)}</select>}</div><div className="grid gap-px overflow-hidden rounded-xl border border-slate-800 bg-slate-800 sm:grid-cols-2 xl:grid-cols-6">{cards.map(([label, value, unit, color]) => <div key={label} className="bg-gradient-to-br from-slate-950 to-[#0b1220] p-4"><p className="text-[9px] uppercase tracking-wide text-slate-500">{label}</p><p className={`mt-2 text-xl font-semibold ${color}`}>{formatMetric(value)} <span className="text-[9px] font-normal text-slate-500">{typeof value === "number" ? unit : ""}</span></p></div>)}</div><div className="grid gap-4 2xl:grid-cols-2">{chart("Traffic and saturation", "Throughput growth is useful only when queue depth remains controlled.", [["output_token_rate_tps", "Output tokens/s", "#22d3ee"], ["request_rate_rps", "Requests/s", "#38bdf8"], ["queue_depth", "Queue depth", "#f59e0b", "right"]])}{chart("Cache and concurrency", "KV occupancy and prefix-cache effectiveness explain routing and memory behavior.", [["kv_cache_usage_percent", "KV cache usage %", "#a78bfa"], ["prefix_cache_hit_percent", "Prefix cache hit %", "#34d399"], ["running_requests", "Running requests", "#f59e0b", "right"]], [0, "auto"])}</div></section>;
+}
+
 function SystemIntelligence({ benchmarks }) {
     const snapshots = benchmarks.map((item) => item.metrics?.system_intelligence).filter(Boolean);
     const resources = benchmarks.map((item) => ({ name: item.guide, snapshot: item.resources })).filter((item) => item.snapshot);
@@ -397,8 +425,6 @@ function MatrixStatisticsPanel({ statistics }) {
     if (!statistics) return null;
     const ratioLabels = { throughput_tps: "Output throughput", ttft_ms: "TTFT", tpot_ms: "TPOT", request_latency_ms: "End-to-end" };
     const formatRatio = (value) => typeof value === "number" ? `${value >= 1 ? "+" : ""}${((value - 1) * 100).toFixed(1)}%` : "-";
-    const formatPair = (row, key) => typeof row.guide?.[key] === "number" && typeof row.baseline?.[key] === "number"
-        ? `${formatMetric(row.guide[key])} / ${formatMetric(row.baseline[key])}` : "-";
     const ratioTone = (value, betterHigher) => {
         if (typeof value !== "number") return "text-slate-400";
         const improved = betterHigher ? value > 1 : value < 1;
@@ -422,12 +448,12 @@ function MatrixStatisticsPanel({ statistics }) {
             <table className="w-full min-w-[560px] border-collapse text-[10px]">
                 <thead><tr className="border-b border-slate-800 text-left uppercase text-slate-500">
                     <th className="p-1.5 font-medium">ISL</th><th className="p-1.5 font-medium">OSL</th><th className="p-1.5 font-medium">Concurrency</th>
-                    {Object.values(ratioLabels).map((label) => <th key={label} className="p-1.5 font-medium">{label}<span className="block normal-case text-slate-600">Guide / baseline</span></th>)}
+                    {Object.values(ratioLabels).map((label) => <th key={label} className="p-1.5 font-medium">{label}</th>)}
                 </tr></thead>
                 <tbody>
                     {(statistics.rows || []).map((row, index) => <tr key={index} className="border-b border-slate-900/60 last:border-0">
                         <td className="p-1.5 text-slate-300">{row.isl}</td><td className="p-1.5 text-slate-300">{row.osl}</td><td className="p-1.5 text-slate-300">{row.concurrency}</td>
-                        {Object.keys(ratioLabels).map((key) => <td key={key} className={ratioTone(row.ratio?.[key], key === "throughput_tps")}><span className="block text-slate-300">{formatPair(row, key)}</span><span className="block">mean {formatRatio(row.ratio?.[key])}</span>{key !== "throughput_tps" && <span className="block text-[9px] opacity-70">p99 {formatRatio(row.ratio_p99?.[key])}</span>}</td>)}
+                        {Object.keys(ratioLabels).map((key) => <td key={key} className={ratioTone(row.ratio?.[key], key === "throughput_tps")}>{formatRatio(row.ratio?.[key])}</td>)}
                     </tr>)}
                 </tbody>
             </table>
@@ -439,8 +465,6 @@ function RateStageStatisticsPanel({ statistics }) {
     if (!statistics) return null;
     const ratioLabels = { throughput_tps: "Output throughput", ttft_ms: "TTFT", tpot_ms: "TPOT", request_latency_ms: "End-to-end" };
     const formatRatio = (value) => typeof value === "number" ? `${value >= 1 ? "+" : ""}${((value - 1) * 100).toFixed(1)}%` : "-";
-    const formatPair = (row, key) => typeof row.guide?.[key] === "number" && typeof row.baseline?.[key] === "number"
-        ? `${formatMetric(row.guide[key])} / ${formatMetric(row.baseline[key])}` : "-";
     const ratioTone = (value, betterHigher) => {
         if (typeof value !== "number") return "text-slate-400";
         const improved = betterHigher ? value > 1 : value < 1;
@@ -464,12 +488,12 @@ function RateStageStatisticsPanel({ statistics }) {
             <table className="w-full min-w-[480px] border-collapse text-[10px]">
                 <thead><tr className="border-b border-slate-800 text-left uppercase text-slate-500">
                     <th className="p-1.5 font-medium">Rate (req/s)</th><th className="p-1.5 font-medium">Duration (s)</th>
-                    {Object.values(ratioLabels).map((label) => <th key={label} className="p-1.5 font-medium">{label}<span className="block normal-case text-slate-600">Guide / baseline</span></th>)}
+                    {Object.values(ratioLabels).map((label) => <th key={label} className="p-1.5 font-medium">{label}</th>)}
                 </tr></thead>
                 <tbody>
                     {(statistics.rows || []).map((row, index) => <tr key={index} className="border-b border-slate-900/60 last:border-0">
                         <td className="p-1.5 text-slate-300">{row.rate}</td><td className="p-1.5 text-slate-300">{row.duration}</td>
-                        {Object.keys(ratioLabels).map((key) => <td key={key} className={ratioTone(row.ratio?.[key], key === "throughput_tps")}><span className="block text-slate-300">{formatPair(row, key)}</span><span className="block">mean {formatRatio(row.ratio?.[key])}</span>{key !== "throughput_tps" && <span className="block text-[9px] opacity-70">p90 {formatRatio(row.ratio_p90?.[key])} · p99 {formatRatio(row.ratio_p99?.[key])}</span>}</td>)}
+                        {Object.keys(ratioLabels).map((key) => <td key={key} className={ratioTone(row.ratio?.[key], key === "throughput_tps")}><span className="block">mean {formatRatio(row.ratio?.[key])}</span><span className="block text-[9px] opacity-70">p90 {formatRatio(row.ratio_p90?.[key])}</span></td>)}
                     </tr>)}
                 </tbody>
             </table>
@@ -591,14 +615,19 @@ function DeploymentTopology({ cases, benchmarks }) {
 function ResourceDiagnosis({ benchmarks }) {
     const item = primaryBenchmark(benchmarks);
     const telemetry = item?.resources?.gpu_telemetry;
+    const runtime = item?.metrics?.observability?.summary || {};
     if (!item) return null;
     const devices = telemetry?.devices || [];
     const peakMemory = Math.max(...devices.map((device) => device.memory_utilization_ratio || 0), 0) * 100;
     const gpu = (telemetry?.maximum_utilization_ratio || 0) * 100;
+    const kvCache = runtime.kv_cache_usage_percent?.p99;
+    const queue = runtime.queue_depth?.p99;
     const findings = [
         telemetry ? { label: gpu > 90 ? "GPU compute near saturation" : "GPU compute headroom detected", warn: gpu > 90, value: `${formatMetric(gpu)}% peak` } : { label: "GPU utilization sample unavailable", warn: true },
         devices.length ? { label: peakMemory > 90 ? "Memory pressure detected" : "Device memory headroom available", warn: peakMemory > 90, value: `${formatMetric(peakMemory)}% peak` } : { label: "Memory telemetry unavailable", warn: true },
-        { label: "KV-cache and queue telemetry not captured", warn: true, value: "runtime metrics required" },
+        typeof kvCache === "number" || typeof queue === "number"
+            ? { label: (queue || 0) > 0 ? "Runtime queue pressure observed" : "Runtime queue remained clear", warn: (queue || 0) > 0, value: `KV P99 ${formatMetric(kvCache)}% · queue P99 ${formatMetric(queue)}` }
+            : { label: "KV-cache and queue telemetry not captured", warn: true, value: "runtime metrics required" },
     ];
     return <section className="rounded-xl border border-slate-800/80 bg-[#090e18] p-4"><div className="flex flex-wrap items-center justify-between gap-2"><h2 className="flex items-center gap-2 text-sm font-semibold"><BrainCircuit className="h-4 w-4 text-violet-300" />Resource evidence</h2><span className="text-[9px] text-slate-500">Measured telemetry only</span></div><div className="mt-3 grid gap-2 lg:grid-cols-3">{findings.map((finding) => <div key={finding.label} className="flex min-h-14 items-start gap-2 rounded-lg border border-slate-800 bg-slate-950/50 p-2.5">{finding.warn ? <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-300" /> : <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-300" />}<span className="min-w-0 flex-1 text-[11px] leading-4 text-slate-300">{finding.label}<small className="mt-0.5 block text-[9px] text-slate-500">{finding.value}</small></span></div>)}</div></section>;
 }
@@ -794,7 +823,7 @@ export default function OptimizationEvaluationDetails({ onNavigate }) {
             {activeSection === "overview" && <div className="space-y-5"><div className="grid gap-4 xl:grid-cols-[minmax(0,1.6fr)_minmax(320px,.7fr)]"><DeploymentScorecard benchmarks={benchmarks} workflow={details.workflow} /><PrismAdvisor benchmarks={benchmarks} report={details.report} /></div><div className="grid gap-5 xl:grid-cols-[1fr_1fr_.65fr]"><BenchmarkRadar benchmarks={benchmarks} /><TokenDistribution benchmarks={benchmarks} /><WorkloadSummary benchmarks={benchmarks} /></div></div>}
             {activeSection === "performance" && <div className="space-y-5">{SHOW_LLM_PERFORMANCE_UNDER_LOAD && <ScalingCharts benchmarks={benchmarks} />}<div className="grid gap-5 2xl:grid-cols-2"><ThroughputProfile benchmarks={benchmarks} /><LatencyBreakdown benchmarks={benchmarks} /><LatencyDistribution benchmarks={benchmarks} /><TokenEfficiency benchmarks={benchmarks} /></div><BenchmarkPanel benchmarks={benchmarks} /></div>}
             {activeSection === "comparison" && <div className="space-y-5"><ComparisonEmptyState benchmarks={benchmarks} /><div className="grid gap-5 2xl:grid-cols-2"><PerformanceRanking benchmarks={benchmarks} /><FrontierChart benchmarks={benchmarks} /></div><TopologyComparisonPanel report={details.report} /><ComparisonTable report={details.report} /></div>}
-            {activeSection === "system" && <div className="space-y-5"><ResourceSnapshotCharts benchmarks={benchmarks} /><SystemIntelligence benchmarks={benchmarks} /></div>}
+            {activeSection === "system" && <div className="space-y-5"><BenchmarkObservability benchmarks={benchmarks} /><ResourceSnapshotCharts benchmarks={benchmarks} /><SystemIntelligence benchmarks={benchmarks} /></div>}
             {activeSection === "deployments" && <section className="space-y-4">
                 <RequestPathSummary benchmarks={benchmarks} />
                 <DeploymentTopology cases={cases} benchmarks={benchmarks} />

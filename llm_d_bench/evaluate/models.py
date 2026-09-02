@@ -118,6 +118,16 @@ class BenchmarkSource(BaseModel):
     revision: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
 
 
+class ComparisonCoreParameters(BaseModel):
+    replicas: int | None = Field(default=None, ge=1, le=32)
+    tensor_parallel_size: int | None = Field(default=None, ge=1, le=16)
+    max_model_len: int | None = Field(default=None, ge=1, le=1_000_000)
+    max_num_seqs: int | None = Field(default=None, ge=1, le=100_000)
+    gpu_memory_utilization: float | None = Field(default=None, ge=0.1, le=1.0)
+    block_size: int | None = Field(default=None, ge=1, le=1024)
+    max_num_batched_tokens: int | None = Field(default=None, ge=1, le=1_000_000)
+
+
 class BenchmarkPlan(BaseModel):
     id: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
     configuration_artifact_id: str = Field(min_length=36, max_length=36)
@@ -131,6 +141,7 @@ class BenchmarkPlan(BaseModel):
     ]] = Field(
         default_factory=list, max_length=3
     )
+    baseline_parameters: dict[str, ComparisonCoreParameters] = Field(default_factory=dict)
     preserve_deployment: bool = False
 
     @model_validator(mode="after")

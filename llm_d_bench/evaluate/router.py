@@ -26,6 +26,11 @@ from llm_d_bench.configuration.service import get_configuration_artifact
 from llm_d_bench.deploy.application import deployment_run_manager
 from llm_d_bench.deploy.contracts import DeployableConfiguration, DeploymentRunCreateRequest, DeploymentStatus, RuntimeBinding
 from llm_d_bench.evaluate.models import BenchmarkSource, ConcurrencyStage, EvaluationCreateRequest, RateStage, SharedPrefixWorkloadSpec, WorkloadMatrixPoint
+from llm_d_bench.monitoring.deployment import service as deployment_monitoring
+from llm_d_bench.monitoring.profiling.service import (
+    collect_benchmark_observability,
+    wait_for_deployment_metrics,
+)
 from llm_d_bench.utils.artifacts import configuration_checksum
 
 router = APIRouter(prefix="/api/v1/evaluate", tags=["evaluate"])
@@ -205,6 +210,7 @@ def _baseline_configuration(
     baseline_type: str,
     workload_ids: list[str],
     source_artifact_id: str,
+    parameters: dict | None = None,
 ) -> DeployableConfiguration:
     """Build an explicit XPU/vLLM comparison deployment from a candidate."""
     source_content = source.content
@@ -223,6 +229,34 @@ def _baseline_configuration(
         baseline_content["routerProfile"] = (
             "router-neutral" if baseline_type in {"router-neutral", "router-round-robin"} else baseline_type
         )
+    parameters = parameters or {}
+    decode = dict(baseline_content.get("decode") or {})
+    field_map = {
+        "replicas": "replicaCount",
+        "tensor_parallel_size": "tensorParallelSize",
+        "max_model_len": "maxModelLen",
+        "max_num_seqs": "maxNumSeqs",
+    }
+    for source_name, target_name in field_map.items():
+        if parameters.get(source_name) is not None:
+            decode[target_name] = parameters[source_name]
+    baseline_content["decode"] = decode
+    argument_map = {
+        "gpu_memory_utilization": "gpu-memory-utilization",
+        "block_size": "block-size",
+        "max_num_batched_tokens": "max-num-batched-tokens",
+    }
+    custom = [
+        item for item in baseline_content.get("customParameters", [])
+        if item.get("name") not in argument_map.values()
+    ]
+    custom.extend(
+        {"target": "decode", "kind": "argument", "name": argument_name, "value": str(parameters[field_name])}
+        for field_name, argument_name in argument_map.items()
+        if parameters.get(field_name) is not None
+    )
+    if custom:
+        baseline_content["customParameters"] = custom
     return DeployableConfiguration(
         type="baseline",
         provider_ref=provider_ref,
@@ -254,7 +288,9 @@ def _evaluation_cases(request: EvaluationCreateRequest, artifacts: dict) -> list
         guide_case_id = f"guide-{ordinal + 1}"
         plan_baseline_ids = []
         for baseline_type in plan.baseline_types:
-            baseline_benchmark = {**benchmark, "baseline_type": baseline_type}
+            parameter_model = plan.baseline_parameters.get(baseline_type)
+            baseline_parameters = parameter_model.model_dump(mode="json", exclude_none=True) if parameter_model else {}
+            baseline_benchmark = {**benchmark, "baseline_type": baseline_type, "baseline_parameters": baseline_parameters}
             # A Kubernetes-Service baseline is tied to one concrete candidate execution: it
             # must use that candidate's identical pods and cannot be deduplicated across plans,
             # even when their model/topology/workload checksums happen to match.
@@ -272,6 +308,7 @@ def _evaluation_cases(request: EvaluationCreateRequest, artifacts: dict) -> list
                     "benchmark": baseline_benchmark, "deployment_run_id": None, "evaluation_run_id": None,
                     "configuration_artifact_id": None,
                     "baseline_type": baseline_type,
+                    "baseline_parameters": baseline_parameters,
                     "dependent_guide_case_id": guide_case_id if baseline_type == "kubernetes-service" else None,
                     "preserve_deployment": False,
                 })
@@ -660,7 +697,9 @@ def _matrix_comparison(guide_results: list[dict], baseline_results: list[dict]) 
             row = {
                 "isl": guide_point.get("isl"), "osl": guide_point.get("osl"),
                 "concurrency": guide_stage.get("concurrency"), "num_requests": guide_stage.get("num_requests"),
-                "guide": {}, "baseline": {}, "ratio": {}, "ratio_p99": {},
+                "guide": {key: guide_metrics.get(key) for key in metric_keys},
+                "baseline": {key: baseline_metrics.get(key) for key in metric_keys},
+                "ratio": {}, "ratio_p99": {},
             }
             for metric_key in metric_keys:
                 distribution_name = distribution_names.get(metric_key)
@@ -676,8 +715,6 @@ def _matrix_comparison(guide_results: list[dict], baseline_results: list[dict]) 
                     baseline_value_p99 = (baseline_distributions.get(distribution_name) or {}).get("p99_ms")
                 if isinstance(guide_value, (int, float)) and isinstance(baseline_value, (int, float)) and baseline_value:
                     ratio = guide_value / baseline_value
-                    row["guide"][metric_key] = round(guide_value, 4)
-                    row["baseline"][metric_key] = round(baseline_value, 4)
                     row["ratio"][metric_key] = round(ratio, 4)
                     per_case_ratios[metric_key].append(ratio)
                     for group_name, group_value in (("isl", row["isl"]), ("osl", row["osl"]), ("concurrency", row["concurrency"])):
@@ -757,7 +794,7 @@ def _rate_stage_comparison(guide_stages: list[dict], baseline_stages: list[dict]
         baseline_distributions = baseline_metrics.get("latency_distributions") or {}
         row = {
             "rate": guide_stage.get("rate"), "duration": guide_stage.get("duration"),
-            "guide": {}, "baseline": {}, "ratio": {}, "ratio_p90": {}, "ratio_p99": {},
+            "ratio": {}, "ratio_p90": {}, "ratio_p99": {},
         }
         for metric_key in metric_keys:
             distribution_name = distribution_names.get(metric_key)
@@ -777,8 +814,6 @@ def _rate_stage_comparison(guide_stages: list[dict], baseline_stages: list[dict]
                 baseline_value_p99 = (baseline_distributions.get(distribution_name) or {}).get("p99_ms")
             if isinstance(guide_value, (int, float)) and isinstance(baseline_value, (int, float)) and baseline_value:
                 ratio = guide_value / baseline_value
-                row["guide"][metric_key] = round(guide_value, 4)
-                row["baseline"][metric_key] = round(baseline_value, 4)
                 row["ratio"][metric_key] = round(ratio, 4)
                 per_case_ratios[metric_key].append(ratio)
             if isinstance(guide_value_p90, (int, float)) and isinstance(baseline_value_p90, (int, float)) and baseline_value_p90:
@@ -1383,6 +1418,18 @@ def _shared_prefix_workload_yaml(spec: "SharedPrefixWorkloadSpec", model: str, e
     return yaml.safe_dump(workload, sort_keys=False)
 
 
+def _inline_workload_yaml(content: str, model: str, endpoint_url: str) -> str:
+    """Bind a user-authored inference-perf workload to the selected deployment."""
+    workload = yaml.safe_load(content)
+    workload["server"] = {
+        "type": "vllm",
+        "model_name": model,
+        "base_url": endpoint_url,
+        "ignore_eos": True,
+    }
+    return yaml.safe_dump(workload, sort_keys=False)
+
+
 async def _kubectl_json(arguments: list[str], environment: dict[str, str]) -> dict | None:
     process = await asyncio.create_subprocess_exec(
         "kubectl", *arguments, "-o", "json",
@@ -1879,10 +1926,40 @@ async def _execute(run_id: str) -> None:
     benchmark_volume: str | None = None
     benchmark_namespace = ""
     environment: dict[str, str] = {}
+    observability_started_at: str | None = None
+    monitoring_enabled = False
     try:
         execution = _store.get_execution(run["deployment_execution_id"])
         if execution is None or execution.status != DeploymentStatus.READY or execution.endpoint is None:
             raise ValueError("deployment execution is not ready for evaluation")
+        try:
+            monitoring_status = await deployment_monitoring.enable(
+                run["deployment_execution_id"]
+            )
+            monitoring_enabled = True
+            metrics_ready = await wait_for_deployment_metrics(
+                run["deployment_execution_id"]
+            )
+            run["monitoring"] = {
+                "status": "ready" if metrics_ready else "warming",
+                "enabled": True,
+                "message": (
+                    "Prometheus target is ready"
+                    if metrics_ready
+                    else "Monitoring is enabled but Prometheus has not reported a target yet"
+                ),
+                "resources": {
+                    "servicemonitors": monitoring_status.get("servicemonitors", []),
+                    "podmonitors": monitoring_status.get("podmonitors", []),
+                },
+            }
+        except Exception as monitoring_error:
+            run["monitoring"] = {
+                "status": "unavailable",
+                "enabled": False,
+                "message": str(monitoring_error),
+            }
+        _save(run)
         endpoint_url = execution.endpoint.url
         if run.get("use_baseline_endpoint"):
             if not execution.endpoint.baseline_url:
@@ -1912,6 +1989,7 @@ async def _execute(run_id: str) -> None:
         )
         accelerator_profile = _execution_accelerator_profile(execution, run.get("accelerator_profile"))
         pod_proxy_override = _harness_proxy_override(harness_environment)
+        observability_started_at = _now()
 
         def _base_command(workspace: Path) -> list[str]:
             command = [
@@ -2077,7 +2155,10 @@ async def _execute(run_id: str) -> None:
             run.update(status="succeeded", metrics=_metric_summary(output), finished_at=_now())
         elif run.get("workload_yaml"):
             workload_path = output / "workload.yaml"
-            workload_path.write_text(run["workload_yaml"], encoding="utf-8")
+            workload_path.write_text(
+                _inline_workload_yaml(run["workload_yaml"], _execution_model(execution), endpoint_url),
+                encoding="utf-8",
+            )
             command = _base_command(output) + ["--workload-file-path", str(workload_path)]
             process = await asyncio.create_subprocess_exec(
                 *command,
@@ -2129,6 +2210,37 @@ async def _execute(run_id: str) -> None:
     except Exception as error:
         run.update(status="failed", error=str(error), finished_at=_now())
     finally:
+        if monitoring_enabled and observability_started_at:
+            observability_finished_at = run.get("finished_at") or _now()
+            try:
+                observability = await collect_benchmark_observability(
+                    run["deployment_execution_id"],
+                    observability_started_at,
+                    observability_finished_at,
+                )
+                run.setdefault("metrics", {})["observability"] = observability
+                run["monitoring"] = {
+                    **run.get("monitoring", {}),
+                    "status": observability["status"],
+                    "window": observability["window"],
+                    "message": observability.get("reason"),
+                }
+            except Exception as monitoring_error:
+                run["monitoring"] = {
+                    **run.get("monitoring", {}),
+                    "status": "unavailable",
+                    "message": str(monitoring_error),
+                }
+        elif run.get("monitoring"):
+            run.setdefault("metrics", {}).setdefault(
+                "observability",
+                {
+                    "status": "unavailable",
+                    "reason": run["monitoring"].get("message"),
+                    "series": [],
+                    "summary": {},
+                },
+            )
         if benchmark_namespace and environment:
             await _cleanup_benchmark_storage(benchmark_namespace, benchmark_volume, environment)
         _save(run)
@@ -2282,6 +2394,7 @@ async def create_evaluation(request: EvaluationCreateRequest) -> dict:
             case.get("baseline_type", "direct-vllm"),
             case["workload_ids"],
             source_artifact_id,
+            case.get("baseline_parameters"),
         )
         case["deployment_configuration"] = baseline.model_dump(mode="json")
     try:

@@ -3,7 +3,12 @@ import test from 'node:test';
 
 import { applyCustomPatches, planDocuments } from './guidePlanning.ts';
 
-function deployment(role: 'prefill' | 'decode', replicas: number, tp: number) {
+function deployment(
+    role: 'prefill' | 'decode',
+    replicas: number,
+    tp: number,
+    env: Array<Record<string, unknown>> = [],
+) {
     return {
         apiVersion: 'apps/v1',
         kind: 'Deployment',
@@ -17,6 +22,7 @@ function deployment(role: 'prefill' | 'decode', replicas: number, tp: number) {
                         image: 'ghcr.io/llm-d/llm-d-xpu:v0.8.0',
                         args: ['Qwen/Qwen3-0.6B', `--tensor-parallel-size=${tp}`],
                         resources: { limits: { 'gpu.intel.com/i915': tp } },
+                        env,
                     }],
                     initContainers: role === 'decode' ? [{
                         name: 'routing-proxy',
@@ -76,12 +82,68 @@ test('PD planning reports prefill and decode tensor parallel sizes independently
     assert.ok(decode.spec.template.spec.initContainers[0].args.includes('--vllm-port=8200'));
 });
 
+test('planning uses node-scoped allowlist when DRA PCI inventory is temporarily unavailable', () => {
+    const previousAllowlist = process.env.PRISM_GPU_PCI_ALLOWLIST;
+    const previousTarget = process.env.PRISM_K8S_TARGET_NODE;
+    process.env.PRISM_GPU_PCI_ALLOWLIST = '0000:2b:00.0,0000:2f:00.0';
+    process.env.PRISM_K8S_TARGET_NODE = 'smc-16';
+    try {
+        const result = planDocuments(
+            [deployment('decode', 1, 1), claim('decode', 1)],
+            'Qwen/Qwen3-8B',
+            { cpu: { logicalCores: 128 }, memoryGiB: 512, accelerator: { model: 'B60', count: 8 } },
+            {
+                nodes: [{ name: 'smc-16' }],
+                accelerator: { model: 'B60', count: 8, devices: [] },
+                allocatable: { cpu: 128, memoryGiB: 512, accelerators: {} },
+                deviceClasses: ['gpu.intel.com'], preflightPassed: true,
+            },
+            { guide: 'optimized-baseline', replicas: 1, tensorParallelSize: 1 },
+        );
+        assert.ok(!result.validation.errors.some((message: string) => message.includes('PCI address')));
+        assert.ok(result.validation.warnings.some((message: string) => message.includes('did not return DRA PCI-address inventory')));
+        assert.equal(result.summary.availableAccelerators, 2);
+    } finally {
+        if (previousAllowlist === undefined) delete process.env.PRISM_GPU_PCI_ALLOWLIST;
+        else process.env.PRISM_GPU_PCI_ALLOWLIST = previousAllowlist;
+        if (previousTarget === undefined) delete process.env.PRISM_K8S_TARGET_NODE;
+        else process.env.PRISM_K8S_TARGET_NODE = previousTarget;
+    }
+});
+
+test('planning rejects a real PCI mismatch when DRA inventory is available', () => {
+    const previousAllowlist = process.env.PRISM_GPU_PCI_ALLOWLIST;
+    const previousTarget = process.env.PRISM_K8S_TARGET_NODE;
+    process.env.PRISM_GPU_PCI_ALLOWLIST = '0000:2b:00.0,0000:2f:00.0';
+    process.env.PRISM_K8S_TARGET_NODE = 'smc-16';
+    try {
+        const result = planDocuments(
+            [deployment('decode', 1, 1), claim('decode', 1)],
+            'Qwen/Qwen3-8B',
+            { cpu: { logicalCores: 128 }, memoryGiB: 512, accelerator: { model: 'B60', count: 1 } },
+            {
+                nodes: [{ name: 'smc-16' }],
+                accelerator: { model: 'B60', count: 1, devices: [{ pciAddress: '0000:2B:00.0', driver: 'gpu.intel.com' }] },
+                allocatable: { cpu: 128, memoryGiB: 512, accelerators: {} },
+                deviceClasses: ['gpu.intel.com'], preflightPassed: true,
+            },
+            { guide: 'optimized-baseline', replicas: 1, tensorParallelSize: 1 },
+        );
+        assert.ok(result.validation.errors.some((message: string) => message.includes('0000:2f:00.0')));
+        assert.ok(!result.validation.errors.some((message: string) => message.includes('0000:2b:00.0')));
+    } finally {
+        if (previousAllowlist === undefined) delete process.env.PRISM_GPU_PCI_ALLOWLIST;
+        else process.env.PRISM_GPU_PCI_ALLOWLIST = previousAllowlist;
+        if (previousTarget === undefined) delete process.env.PRISM_K8S_TARGET_NODE;
+        else process.env.PRISM_K8S_TARGET_NODE = previousTarget;
+    }
+});
+
 test('planning makes the Hugging Face token optional for public models', () => {
-    const modelDeployment: any = deployment('decode', 1, 1);
-    modelDeployment.spec.template.spec.containers[0].env = [{
+    const modelDeployment = deployment('decode', 1, 1, [{
         name: 'HF_TOKEN',
         valueFrom: { secretKeyRef: { name: 'llm-d-hf-token', key: 'HF_TOKEN' } },
-    }];
+    }]);
 
     const result = planDocuments(
         [modelDeployment, claim('decode', 1)],
@@ -204,3 +266,4 @@ test('applyCustomPatches is a no-op that changes nothing when no patches are pro
     assert.deepEqual(warnings, []);
     assert.equal(JSON.stringify(documents), snapshot);
 });
+

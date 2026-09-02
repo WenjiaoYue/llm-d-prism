@@ -191,10 +191,6 @@ export default function OptimizationConfiguration({ onNavigate }) {
             return null;
         }
     });
-    const [baselineTypes, setBaselineTypes] = useState(
-        () => pendingIntent?.baseline_types || (pendingIntent?.baseline_type ? [pendingIntent.baseline_type] : []),
-    );
-
     useEffect(() => {
         let active = true;
         setClustersLoading(true);
@@ -309,9 +305,6 @@ export default function OptimizationConfiguration({ onNavigate }) {
                     accelerator: accelerator?.id || '',
                     modelServer: modelServer?.id || '',
                 });
-                if (!pendingIntent?.baseline_types && !pendingIntent?.baseline_type) {
-                    setBaselineTypes(guide?.id === 'precise-prefix-cache-routing' ? ['kubernetes-service'] : []);
-                }
             })
             .catch((error) => active && setCatalogError(error.message || 'Could not load guide catalog'))
             .finally(() => active && setCatalogLoading(false));
@@ -329,15 +322,6 @@ export default function OptimizationConfiguration({ onNavigate }) {
             ? selectedGuide?.deploymentCapability?.variants || []
             : selectedModelServer?.variants || []
     ), [selection.guide, selectedGuide, selectedModelServer]);
-    const effectiveBaselineTypes = baselineTypes.filter((baseline) => (
-        baseline === 'direct-vllm'
-        || (baseline === 'optimized-baseline' && ['pd-disaggregation', 'tiered-prefix-cache'].includes(selection.guide))
-        || (baseline === 'kubernetes-service' && selection.guide === 'precise-prefix-cache-routing')
-        || (baseline === 'router-neutral' && selection.guide === 'optimized-baseline' && Number(replicas) >= 2)
-    ));
-    const launchBaselineTypes = selection.guide === 'precise-prefix-cache-routing'
-        ? ['kubernetes-service', ...effectiveBaselineTypes.filter((item) => item !== 'kubernetes-service')]
-        : effectiveBaselineTypes;
     const liveModelAdvice = useMemo(
         () => estimateModelResources(
             model,
@@ -405,7 +389,6 @@ export default function OptimizationConfiguration({ onNavigate }) {
         if (guide === 'pd-disaggregation') setGuideVariant('vllm');
         else if (guide === 'tiered-prefix-cache') setGuideVariant(next?.deploymentCapability?.variants?.includes('native/cpu/base') ? 'native/cpu/base' : next?.deploymentCapability?.variants?.[0] || '');
         else setGuideVariant('');
-        setBaselineTypes(guide === 'precise-prefix-cache-routing' ? ['kubernetes-service'] : []);
     };
     const selectAccelerator = (accelerator) => {
         const next = accelerators.find((item) => item.id === accelerator);
@@ -561,9 +544,8 @@ export default function OptimizationConfiguration({ onNavigate }) {
                 plans.push({
                     id: `${slug(workload.guide)}-${isPd ? `p${variant.prefillReplicaCount}d${variant.replicaCount}-ptp${variant.prefillTpCount}-dtp${variant.tpCount}` : `r${variant.replicaCount}-tp${variant.tpCount}`}-${index + 1}`,
                     configuration_artifact_id: saved.artifact.artifact_id,
-                    include_baseline: launchBaselineTypes.length > 0,
-                    baseline_type: launchBaselineTypes[0] || 'direct-vllm',
-                    baseline_types: launchBaselineTypes,
+                    include_baseline: false,
+                    baseline_types: [],
                     preserve_deployment: false,
                     benchmark: workload.benchmark,
                 });
@@ -616,9 +598,8 @@ export default function OptimizationConfiguration({ onNavigate }) {
             sendWorkloadsToEvaluate([{
                 id: `${slug(selection.guide)}-uploaded`,
                 configuration_artifact_id: saved.artifact.artifact_id,
-                include_baseline: launchBaselineTypes.length > 0,
-                baseline_type: launchBaselineTypes[0] || 'direct-vllm',
-                baseline_types: launchBaselineTypes,
+                include_baseline: false,
+                baseline_types: [],
                 preserve_deployment: false,
                 benchmark: defaultBenchmark(selection.guide),
             }], saved.artifact, onNavigate);

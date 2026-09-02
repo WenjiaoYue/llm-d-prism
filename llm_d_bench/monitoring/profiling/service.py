@@ -8,9 +8,11 @@ and token flow between hops, plus per-component queue depth.
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 import logging
 import math
 import re
+import statistics
 import time
 
 import httpx
@@ -103,6 +105,70 @@ async def _query(client: httpx.AsyncClient, promql: str) -> list[dict]:
     if payload.get("status") != "success":
         return []
     return (payload.get("data") or {}).get("result") or []
+
+
+async def _query_range(
+    client: httpx.AsyncClient,
+    promql: str,
+    start: str,
+    end: str,
+    step_seconds: int,
+) -> list[dict]:
+    """Execute a Prometheus range query and return its matrix result."""
+    try:
+        response = await client.get(
+            "/api/v1/query_range",
+            params={"query": promql, "start": start, "end": end, "step": step_seconds},
+        )
+        response.raise_for_status()
+        payload = response.json()
+    except (httpx.HTTPError, ValueError):
+        return []
+    if payload.get("status") != "success":
+        return []
+    return (payload.get("data") or {}).get("result") or []
+
+
+def _iso_timestamp(value: str) -> datetime:
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _range_points(results: list[dict]) -> dict[float, float]:
+    """Sum finite samples across every series at each timestamp."""
+    points: dict[float, float] = {}
+    for entry in results:
+        for sample in entry.get("values") or []:
+            if len(sample) < 2:
+                continue
+            try:
+                timestamp, number = float(sample[0]), float(sample[1])
+            except (TypeError, ValueError):
+                continue
+            if math.isnan(number) or math.isinf(number):
+                continue
+            points[timestamp] = points.get(timestamp, 0.0) + number
+    return points
+
+
+def _summary(values: list[float]) -> dict[str, float] | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+
+    def percentile(fraction: float) -> float:
+        index = min(len(ordered) - 1, max(0, math.ceil(fraction * len(ordered)) - 1))
+        return ordered[index]
+
+    return {
+        "mean": statistics.fmean(ordered),
+        "p50": percentile(0.50),
+        "p95": percentile(0.95),
+        "p99": percentile(0.99),
+        "max": ordered[-1],
+    }
 
 
 def _scalar(results: list[dict]) -> float | None:
@@ -414,6 +480,107 @@ async def _component_latency(
     if total is not None and count:
         return (total / count) * 1000
     return None
+
+
+async def wait_for_deployment_metrics(
+    execution_id: str,
+    cluster_id: str | None = None,
+    timeout_seconds: float = 20.0,
+) -> bool:
+    """Wait until Prometheus has scraped at least one deployment target."""
+    _context, namespace, cluster_id = _deployment_target(execution_id, cluster_id)
+    local_port = await _prometheus_local_port(cluster_id)
+    if local_port is None:
+        return False
+    deadline = time.monotonic() + timeout_seconds
+    async with httpx.AsyncClient(
+        base_url=f"http://127.0.0.1:{local_port}", timeout=5.0
+    ) as client:
+        while True:
+            if _scalar(await _query(client, f'count(up{{namespace="{namespace}"}})')):
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            await asyncio.sleep(min(2.5, max(0.0, deadline - time.monotonic())))
+
+
+async def collect_benchmark_observability(
+    execution_id: str,
+    start: str,
+    end: str,
+    cluster_id: str | None = None,
+) -> dict:
+    """Collect deployment runtime metrics over an exact benchmark traffic window."""
+    _context, namespace, cluster_id = _deployment_target(execution_id, cluster_id)
+    started = _iso_timestamp(start)
+    finished = _iso_timestamp(end)
+    duration_seconds = max(1.0, (finished - started).total_seconds())
+    step_seconds = max(5, math.ceil(duration_seconds / 240))
+    local_port = await _prometheus_local_port(cluster_id)
+    if local_port is None:
+        return {
+            "status": "unavailable",
+            "reason": "Prometheus is not reachable",
+            "window": {"start": start, "end": end},
+            "series": [],
+            "summary": {},
+        }
+
+    matcher = f'{{namespace="{namespace}"}}'
+    queries = {
+        "request_rate_rps": f'sum(rate(vllm:request_success_total{matcher}[30s]))',
+        "input_token_rate_tps": f'sum(rate(vllm:prompt_tokens_total{matcher}[30s]))',
+        "output_token_rate_tps": f'sum(rate(vllm:generation_tokens_total{matcher}[30s]))',
+        "queue_depth": f'sum(vllm:num_requests_waiting{matcher})',
+        "running_requests": f'sum(vllm:num_requests_running{matcher})',
+        "kv_cache_usage_percent": f'avg(vllm:kv_cache_usage_perc{matcher}) * 100',
+        "prefix_cache_hit_percent": (
+            f'sum(rate(vllm:prefix_cache_hits_total{matcher}[30s]))'
+            f' / sum(rate(vllm:prefix_cache_queries_total{matcher}[30s])) * 100'
+        ),
+        "epp_inflight_requests": f'sum(llm_d_epp_request_running{matcher})',
+        "failed_request_rate_rps": (
+            f'sum(rate(vllm:request_success_total{{namespace="{namespace}", '
+            f'finished_reason=~"{FAIL_REASONS}"}}[30s]))'
+        ),
+    }
+    async with httpx.AsyncClient(
+        base_url=f"http://127.0.0.1:{local_port}", timeout=10.0
+    ) as client:
+        results = await asyncio.gather(
+            *(_query_range(client, query, start, end, step_seconds) for query in queries.values())
+        )
+
+    values_by_metric = {
+        key: _range_points(result) for key, result in zip(queries, results)
+    }
+    timestamps = sorted({timestamp for points in values_by_metric.values() for timestamp in points})
+    series = [
+        {
+            "timestamp": datetime.fromtimestamp(timestamp, timezone.utc).isoformat().replace("+00:00", "Z"),
+            **{
+                key: points[timestamp]
+                for key, points in values_by_metric.items()
+                if timestamp in points
+            },
+        }
+        for timestamp in timestamps
+    ]
+    summary = {
+        key: stats
+        for key, points in values_by_metric.items()
+        if (stats := _summary(list(points.values()))) is not None
+    }
+    return {
+        "status": "available" if series else "empty",
+        "reason": None if series else "Prometheus returned no samples for the benchmark window",
+        "source": "prometheus",
+        "namespace": namespace,
+        "window": {"start": start, "end": end},
+        "step_seconds": step_seconds,
+        "series": series,
+        "summary": summary,
+    }
 
 
 async def build_flow_map(execution_id: str, cluster_id: str | None = None) -> FlowMapResponse:

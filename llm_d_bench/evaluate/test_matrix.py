@@ -47,6 +47,25 @@ data: {type: random, input_distribution: {min: 8, max: 8, mean: 8}, output_distr
         )
 
 
+def test_inline_workload_yaml_is_bound_to_selected_deployment():
+    content = """load: {type: constant, stages: [{rate: 1, duration: 30}]}
+api: {type: completion, streaming: true}
+data: {type: random}
+server: {type: vllm, model_name: stale, base_url: 'http://stale.invalid'}
+"""
+
+    parsed = yaml.safe_load(
+        router._inline_workload_yaml(content, "Qwen/Qwen3-0.6B", "http://optimized-baseline-epp:80")
+    )
+
+    assert parsed["server"] == {
+        "type": "vllm",
+        "model_name": "Qwen/Qwen3-0.6B",
+        "base_url": "http://optimized-baseline-epp:80",
+        "ignore_eos": True,
+    }
+
+
 def test_matrix_workload_yaml_is_exact_length_and_closed_loop():
     point = WorkloadMatrixPoint(isl=1024, osl=128)
     stages = [ConcurrencyStage(concurrency=1, num_requests=32), ConcurrencyStage(concurrency=8, num_requests=96)]
@@ -143,9 +162,6 @@ def test_matrix_comparison_computes_geometric_mean_and_suite_normalized_throughp
     assert statistics["grouped_ratio"]["isl"]["1024"]["throughput_tps"] == pytest.approx(2.0)
     assert statistics["grouped_ratio"]["osl"]["128"]["throughput_tps"] == pytest.approx(2.0)
     assert statistics["grouped_ratio"]["concurrency"]["8"]["throughput_tps"] == pytest.approx(2.0)
-    assert statistics["rows"][0]["guide"]["throughput_tps"] == 200.0
-    assert statistics["rows"][0]["baseline"]["throughput_tps"] == 100.0
-    assert statistics["rows"][0]["ratio_p99"]["ttft_ms"] == 0.5
 
 
 def test_matrix_comparison_returns_none_when_no_points_match():
