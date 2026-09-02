@@ -42,6 +42,39 @@ def test_benchmark_plan_disables_all_baselines_when_not_included():
     assert plan.baseline_types == []
 
 
+def test_benchmark_plan_accepts_named_suite_scenarios_and_keeps_legacy_benchmark():
+    plan = BenchmarkPlan(
+        id="candidate",
+        configuration_artifact_id="00000000-0000-4000-8000-000000000001",
+        benchmark={"workload": "legacy.yaml"},
+        scenarios=[{
+            "id": "interactive",
+            "name": "Interactive chat",
+            "benchmark": {
+                "matrix": [{"isl": 256, "osl": 128}],
+                "concurrency_stages": [{"concurrency": 8, "num_requests": 100}],
+            },
+            "sla_targets": {"ttft_ms": 500, "tpot_ms": 50, "success_rate_min_percent": 99},
+        }],
+    )
+
+    assert plan.benchmark.workload == "legacy.yaml"
+    assert plan.scenarios[0].benchmark.matrix[0].isl == 256
+    assert plan.scenarios[0].sla_targets.ttft_percentile == "p99"
+
+
+def test_benchmark_plan_rejects_duplicate_suite_scenario_ids():
+    with pytest.raises(ValidationError, match="scenario ids must be unique"):
+        BenchmarkPlan(
+            id="candidate",
+            configuration_artifact_id="00000000-0000-4000-8000-000000000001",
+            scenarios=[
+                {"id": "same", "name": "First"},
+                {"id": "same", "name": "Second"},
+            ],
+        )
+
+
 def test_benchmark_source_accepts_https_repository_and_version():
     source = BenchmarkSource(
         repository="https://github.com/llm-d/llm-d-benchmark.git",

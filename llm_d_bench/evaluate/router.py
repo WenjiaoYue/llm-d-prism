@@ -284,47 +284,60 @@ def _evaluation_cases(request: EvaluationCreateRequest, artifacts: dict) -> list
             raise ValueError(
                 "kubernetes-service baseline is supported only for precise-prefix-cache-routing configurations"
             )
-        benchmark = plan.benchmark.model_dump(mode="json")
-        guide_case_id = f"guide-{ordinal + 1}"
-        plan_baseline_ids = []
-        for baseline_type in plan.baseline_types:
-            parameter_model = plan.baseline_parameters.get(baseline_type)
-            baseline_parameters = parameter_model.model_dump(mode="json", exclude_none=True) if parameter_model else {}
-            baseline_benchmark = {**benchmark, "baseline_type": baseline_type, "baseline_parameters": baseline_parameters}
-            # A Kubernetes-Service baseline is tied to one concrete candidate execution: it
-            # must use that candidate's identical pods and cannot be deduplicated across plans,
-            # even when their model/topology/workload checksums happen to match.
-            key = (
-                f"kubernetes-service:{guide_case_id}"
-                if baseline_type == "kubernetes-service"
-                else _baseline_key(artifact.deployable_configuration, baseline_benchmark)
+        scenarios = plan.scenarios or [None]
+        for scenario_ordinal, scenario in enumerate(scenarios):
+            benchmark = (scenario.benchmark if scenario else plan.benchmark).model_dump(mode="json")
+            workload_id = f"{plan.id}--{scenario.id}" if scenario else plan.id
+            guide_case_id = (
+                f"guide-{ordinal + 1}-{scenario_ordinal + 1}" if scenario else f"guide-{ordinal + 1}"
             )
-            baseline_id = baseline_ids.get(key)
-            if baseline_id is None:
-                baseline_id = f"baseline-{len(baseline_ids) + 1}"
-                baseline_ids[key] = baseline_id
-                cases.append({
-                    "id": baseline_id, "kind": "baseline", "status": "queued", "workload_ids": [plan.id],
-                    "benchmark": baseline_benchmark, "deployment_run_id": None, "evaluation_run_id": None,
-                    "configuration_artifact_id": None,
-                    "baseline_type": baseline_type,
-                    "baseline_parameters": baseline_parameters,
-                    "dependent_guide_case_id": guide_case_id if baseline_type == "kubernetes-service" else None,
-                    "preserve_deployment": False,
-                })
-            else:
-                baseline_case = next(item for item in cases if item["id"] == baseline_id)
-                baseline_case["workload_ids"].append(plan.id)
-            plan_baseline_ids.append(baseline_id)
-        cases.append({
-            "id": guide_case_id, "kind": "guide", "status": "queued", "workload_ids": [plan.id],
-            "baseline_case_id": plan_baseline_ids[0] if plan_baseline_ids else None,
-            "baseline_case_ids": plan_baseline_ids, "benchmark": benchmark,
-            "deployment_run_id": None, "evaluation_run_id": None,
-            "configuration_artifact_id": plan.configuration_artifact_id,
-            "preserve_deployment": plan.preserve_deployment,
-            "deployment_configuration": artifact.deployable_configuration.model_dump(mode="json"),
-        })
+            scenario_metadata = {
+                "scenario_id": scenario.id if scenario else None,
+                "scenario_name": scenario.name if scenario else None,
+                "scenario_description": scenario.description if scenario else "",
+                "sla_targets": scenario.sla_targets.model_dump(mode="json", exclude_none=True) if scenario else {},
+            }
+            plan_baseline_ids = []
+            for baseline_type in plan.baseline_types:
+                parameter_model = plan.baseline_parameters.get(baseline_type)
+                baseline_parameters = parameter_model.model_dump(mode="json", exclude_none=True) if parameter_model else {}
+                baseline_benchmark = {**benchmark, "baseline_type": baseline_type, "baseline_parameters": baseline_parameters}
+                key = (
+                    f"kubernetes-service:{guide_case_id}"
+                    if baseline_type == "kubernetes-service"
+                    else _baseline_key(artifact.deployable_configuration, baseline_benchmark)
+                )
+                baseline_id = baseline_ids.get(key)
+                if baseline_id is None:
+                    baseline_id = f"baseline-{len(baseline_ids) + 1}"
+                    baseline_ids[key] = baseline_id
+                    cases.append({
+                        "id": baseline_id, "kind": "baseline", "status": "queued", "workload_ids": [workload_id],
+                        "benchmark": baseline_benchmark, "deployment_run_id": None, "evaluation_run_id": None,
+                        "configuration_artifact_id": None, "benchmark_plan_id": plan.id,
+                        "deployment_group_id": f"{plan.id}:baseline:{baseline_type}",
+                        "baseline_type": baseline_type,
+                        "baseline_parameters": baseline_parameters,
+                        "dependent_guide_case_id": guide_case_id if baseline_type == "kubernetes-service" else None,
+                        "preserve_deployment": False,
+                        **scenario_metadata,
+                    })
+                else:
+                    baseline_case = next(item for item in cases if item["id"] == baseline_id)
+                    baseline_case["workload_ids"].append(workload_id)
+                plan_baseline_ids.append(baseline_id)
+            cases.append({
+                "id": guide_case_id, "kind": "guide", "status": "queued", "workload_ids": [workload_id],
+                "baseline_case_id": plan_baseline_ids[0] if plan_baseline_ids else None,
+                "baseline_case_ids": plan_baseline_ids, "benchmark": benchmark,
+                "deployment_run_id": None, "evaluation_run_id": None,
+                "configuration_artifact_id": plan.configuration_artifact_id,
+                "benchmark_plan_id": plan.id,
+                "deployment_group_id": f"{plan.id}:guide",
+                "preserve_deployment": plan.preserve_deployment,
+                "deployment_configuration": artifact.deployable_configuration.model_dump(mode="json"),
+                **scenario_metadata,
+            })
     # Candidate correctness is the primary objective. Run user-selected Guide
     # configurations before optional comparison references so an experimental
     # control cannot prevent the actual Guide from being deployed and measured.
@@ -446,6 +459,26 @@ def _should_cleanup_deployment(*, owns_deployment: bool, benchmark_succeeded: bo
     )
 
 
+def _share_suite_deployment(workflow: dict, case: dict, deployment_run_id: str) -> None:
+    """Link later scenarios in the same suite arm to one reusable deployment."""
+    group_id = case.get("deployment_group_id")
+    if not group_id:
+        return
+    for sibling in workflow.get("cases", []):
+        if sibling.get("deployment_group_id") == group_id and sibling.get("status") == "queued":
+            sibling["deployment_run_id"] = deployment_run_id
+
+
+def _has_pending_suite_scenario(workflow: dict, case: dict) -> bool:
+    group_id = case.get("deployment_group_id")
+    return bool(group_id) and any(
+        sibling["id"] != case["id"]
+        and sibling.get("deployment_group_id") == group_id
+        and sibling.get("status") not in {"succeeded", "failed", "cancelled"}
+        for sibling in workflow.get("cases", [])
+    )
+
+
 def _runtime_binding(workflow: dict) -> RuntimeBinding:
     runtime = workflow["runtime"]
     return RuntimeBinding(
@@ -530,6 +563,7 @@ def _configuration_facts(case: dict) -> dict:
         "configuration_artifact_id": artifact_id,
         "model": (content.get("model") or {}).get("name"),
         "guide": configuration.provider_ref,
+        "guide_variant": content.get("guideVariant"),
         "replicas": decode.get("replicaCount"),
         "tensor_parallel_size": decode.get("tensorParallelSize"),
         "decode_replicas": decode.get("replicaCount"),
@@ -538,6 +572,36 @@ def _configuration_facts(case: dict) -> dict:
         "prefill_tensor_parallel_size": prefill.get("tensorParallelSize"),
         "benchmark": case.get("benchmark") or case.get("spec", {}).get("benchmark", {}),
     }
+
+
+def _sla_evaluation(metrics: dict, targets: dict) -> dict:
+    """Evaluate optional scenario targets without changing benchmark execution status."""
+    checks: dict[str, dict] = {}
+    distributions = metrics.get("latency_distributions") or {}
+    for metric, distribution in (("ttft", "ttft"), ("tpot", "tpot")):
+        threshold = targets.get(f"{metric}_ms")
+        if threshold is None:
+            continue
+        percentile = targets.get(f"{metric}_percentile", "p99")
+        actual = (distributions.get(distribution) or {}).get(f"{percentile}_ms")
+        checks[metric] = {
+            "actual": actual, "target": threshold, "unit": "ms", "percentile": percentile,
+            "met": actual <= threshold if isinstance(actual, (int, float)) else None,
+        }
+    for name, metric_key, target_key, higher_is_better, unit in (
+        ("throughput", "throughput_tps", "throughput_min_tps", True, "tok/s"),
+        ("success_rate", "success_rate", "success_rate_min_percent", True, "%"),
+    ):
+        threshold = targets.get(target_key)
+        if threshold is None:
+            continue
+        actual = metrics.get(metric_key)
+        checks[name] = {
+            "actual": actual, "target": threshold, "unit": unit,
+            "met": actual >= threshold if higher_is_better and isinstance(actual, (int, float)) else None,
+        }
+    evaluated = [item["met"] for item in checks.values() if item["met"] is not None]
+    return {"met": all(evaluated) if evaluated else None, "checks": checks}
 
 
 def _deployment_source(case: dict) -> dict:
@@ -876,6 +940,9 @@ def _comparison_report(workflow: dict) -> dict:
             baseline_rate_stages = (baseline.get("rate_stage_results") if baseline else None) or []
             comparisons.append({
                 "workload_id": case["workload_ids"][0],
+                "scenario_id": case.get("scenario_id"),
+                "scenario_name": case.get("scenario_name"),
+                "sla": _sla_evaluation(guide_metrics, case.get("sla_targets") or {}),
                 "guide": _configuration_facts(case).get("guide"),
                 "guide_case_id": case["id"],
                 "baseline_case_id": baseline.get("id") if baseline else None,
@@ -898,6 +965,8 @@ def _comparison_report(workflow: dict) -> dict:
         guides = [case for case in workflow["cases"] if case.get("kind") == "guide"]
         for left_index, left in enumerate(guides):
             for right in guides[left_index + 1:]:
+                if left.get("scenario_id") != right.get("scenario_id"):
+                    continue
                 left_facts = _configuration_facts(left)
                 right_facts = _configuration_facts(right)
                 left_metrics = left.get("metrics") or {}
@@ -1109,6 +1178,7 @@ async def _execute_evaluation(workflow_id: str) -> None:
                     ))
                     owns_deployment = True
                     case["deployment_run_id"] = deployment.id
+                    _share_suite_deployment(workflow, case, deployment.id)
                     _save(workflow)
                     _deployment, ready_case = await _wait_for_deployment(deployment.id)
                     execution = _store.get_execution(ready_case.execution_id)
@@ -1169,6 +1239,7 @@ async def _execute_evaluation(workflow_id: str) -> None:
                         case=case,
                     )
                     and not (benchmark_succeeded and has_same_pod_baseline)
+                    and not (benchmark_succeeded and _has_pending_suite_scenario(workflow, case))
                     and deployment is not None and ready_case is not None
                 ):
                     try:
@@ -2385,7 +2456,7 @@ async def create_evaluation(request: EvaluationCreateRequest) -> dict:
             continue
         source_plan = next(
             plan for plan in request.benchmark_plans
-            if plan.id in case["workload_ids"]
+            if plan.id == case.get("benchmark_plan_id") or plan.id in case["workload_ids"]
         )
         source_artifact_id = source_plan.configuration_artifact_id
         source_artifact = artifacts[source_artifact_id]

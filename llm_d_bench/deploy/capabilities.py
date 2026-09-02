@@ -20,6 +20,15 @@ _PROVIDER_CAPABILITIES = {
     "tiered-prefix-cache": {
         "label": "Tiered prefix cache",
         "variants": ["base", "native/cpu/base", "lmcache-connector/cpu/base"],
+        "variant_labels": {
+            "base": "HBM-only",
+            "native/cpu/base": "Native CPU offload",
+            "lmcache-connector/cpu/base": "LMCache CPU offload",
+        },
+        "variant_description": (
+            "Each selected deployment overlay becomes an independent configuration and is "
+            "evaluated with the same workload."
+        ),
         "accelerators": ["xpu"],
         "model_servers": ["vllm"],
         "supports_pd": False,

@@ -1,7 +1,32 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { applyCustomPatches, planDocuments } from './guidePlanning.ts';
+import { applyCustomPatches, planDocuments, selectManifestPaths } from './guidePlanning.ts';
+
+const pdManifestPaths = [
+    'guides/pd-disaggregation/modelserver/xpu/vllm/kustomization.yaml',
+    'guides/pd-disaggregation/modelserver/xpu/vllm/decode.yaml',
+    'guides/pd-disaggregation/modelserver/xpu/vllm-rdma/kustomization.yaml',
+    'guides/pd-disaggregation/modelserver/xpu/vllm-rdma/decode.yaml',
+];
+
+test('root-level model-server variant resolves without duplicating the directory name', () => {
+    const result = selectManifestPaths(pdManifestPaths, 'pd-disaggregation', 'xpu', 'vllm', 'vllm');
+
+    assert.equal(result.modelServer, 'vllm');
+    assert.equal(result.variant, '.');
+    assert.equal(result.guidePath, 'guides/pd-disaggregation/modelserver/xpu/vllm');
+    assert.equal(result.selected.length, 2);
+});
+
+test('alternate root-level model-server variant selects its own manifest directory', () => {
+    const result = selectManifestPaths(pdManifestPaths, 'pd-disaggregation', 'xpu', 'vllm', 'vllm-rdma');
+
+    assert.equal(result.modelServer, 'vllm-rdma');
+    assert.equal(result.variant, '.');
+    assert.equal(result.guidePath, 'guides/pd-disaggregation/modelserver/xpu/vllm-rdma');
+    assert.equal(result.selected.length, 2);
+});
 
 function deployment(
     role: 'prefill' | 'decode',
@@ -162,6 +187,42 @@ test('planning makes the Hugging Face token optional for public models', () => {
     assert.equal(secretKeyRef.optional, true);
 });
 
+test('planning adds startup budget and requested limits to shell-style vLLM commands', () => {
+    const modelDeployment = deployment('decode', 1, 1);
+    modelDeployment.spec.template.spec.containers[0].command = ['/bin/bash', '-c'];
+    modelDeployment.spec.template.spec.containers[0].args = [
+        'exec vllm serve \\\n  Qwen/Qwen3-8B \\\n  --tensor-parallel-size=1 \\\n  --max-num-seq 32 \\\n  --uvicorn-log-level warning',
+    ];
+
+    const result = planDocuments(
+        [modelDeployment, claim('decode', 1)],
+        'Qwen/Qwen3-8B',
+        { cpu: { logicalCores: 128 }, memoryGiB: 512, accelerator: { model: 'B60', count: 1 } },
+        {
+            accelerator: { model: 'B60', count: 1, devices: [] },
+            allocatable: { cpu: 128, memoryGiB: 512, accelerators: {} },
+            deviceClasses: ['gpu.intel.com'],
+            preflightPassed: true,
+        },
+        {
+            guide: 'tiered-prefix-cache', decodeReplicas: 1, decodeTensorParallelSize: 1,
+            maxModelLen: 16384, maxNumSeqs: 64, gpuMemoryUtilization: 0.9,
+            modelSource: 'auto-cache', modelPath: '/mnt/data/huggingface-cache',
+        },
+    );
+
+    const planned = result.documents[0];
+    const command = planned.spec.template.spec.containers[0].args[0];
+    assert.equal(planned.spec.progressDeadlineSeconds, 1800);
+    assert.deepEqual(planned.spec.template.spec.containers[0].command, ['/bin/bash', '-c']);
+    assert.match(command, /--max-model-len=16384/);
+    assert.match(command, /--max-num-seqs=64/);
+    assert.match(command, /--gpu-memory-utilization=0.9/);
+    assert.doesNotMatch(command, /\n\+/);
+    assert.ok(planned.spec.template.spec.containers[0].env.some((item: { name: string; value: string }) => item.name === 'HF_HOME' && item.value === '/model-cache'));
+    assert.ok(planned.spec.template.spec.containers[0].env.some((item: { name: string; value: string }) => item.name === 'HF_HUB_DISABLE_XET' && item.value === '1'));
+});
+
 function claimWithNamedRequests(name: string, requests: Array<{ name: string; count: number }>) {
     return {
         apiVersion: 'resource.k8s.io/v1',
@@ -266,4 +327,3 @@ test('applyCustomPatches is a no-op that changes nothing when no patches are pro
     assert.deepEqual(warnings, []);
     assert.equal(JSON.stringify(documents), snapshot);
 });
-

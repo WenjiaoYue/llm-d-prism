@@ -101,6 +101,82 @@ def test_evaluation_case_links_candidate_to_multiple_baselines():
     ]
 
 
+@pytest.mark.parametrize(
+    "provider_ref",
+    ["optimized-baseline", "pd-disaggregation", "tiered-prefix-cache", "precise-prefix-cache-routing"],
+)
+def test_suite_scenarios_expand_for_every_supported_guide(provider_ref):
+    content = {
+        "model": {"name": "Qwen/Qwen3-0.6B"},
+        "decode": {"replicaCount": 1, "tensorParallelSize": 1},
+        "runtime": {"image": "example/vllm:test"},
+    }
+    if provider_ref == "pd-disaggregation":
+        content["prefill"] = {"replicaCount": 1, "tensorParallelSize": 1}
+    configuration = DeployableConfiguration(
+        type="baseline", provider_ref=provider_ref, format="manifest",
+        content=content, checksum=configuration_checksum(content),
+    )
+    artifact_id = "00000000-0000-4000-8000-000000000001"
+    request = EvaluationCreateRequest(
+        cluster_session_id="00000000-0000-4000-8000-000000000002",
+        benchmark_plans=[{
+            "id": "candidate", "configuration_artifact_id": artifact_id, "include_baseline": False,
+            "scenarios": [
+                {"id": "smoke", "name": "Smoke", "benchmark": {"matrix": [{"isl": 128, "osl": 64}]}},
+                {"id": "chat", "name": "Chat", "benchmark": {"matrix": [{"isl": 256, "osl": 128}]}},
+            ],
+        }],
+    )
+
+    cases = router._evaluation_cases(
+        request, {artifact_id: SimpleNamespace(deployable_configuration=configuration)}
+    )
+
+    assert [case["id"] for case in cases] == ["guide-1-1", "guide-1-2"]
+    assert [case["scenario_id"] for case in cases] == ["smoke", "chat"]
+    assert all(case["deployment_configuration"]["provider_ref"] == provider_ref for case in cases)
+
+
+def test_suite_sla_evaluation_uses_requested_percentiles():
+    result = router._sla_evaluation(
+        {
+            "throughput_tps": 1200, "success_rate": 99.5,
+            "latency_distributions": {
+                "ttft": {"p99_ms": 450}, "tpot": {"p90_ms": 55},
+            },
+        },
+        {
+            "ttft_ms": 500, "ttft_percentile": "p99",
+            "tpot_ms": 50, "tpot_percentile": "p90",
+            "throughput_min_tps": 1000, "success_rate_min_percent": 99,
+        },
+    )
+
+    assert result["met"] is False
+    assert result["checks"]["ttft"]["met"] is True
+    assert result["checks"]["tpot"]["met"] is False
+
+
+def test_suite_scenarios_share_deployment_until_the_last_scenario():
+    workflow = {
+        "cases": [
+            {"id": "guide-1-1", "kind": "guide", "status": "benchmarking", "deployment_group_id": "candidate:guide"},
+            {"id": "guide-1-2", "kind": "guide", "status": "queued", "deployment_group_id": "candidate:guide", "deployment_run_id": None},
+            {"id": "guide-2-1", "kind": "guide", "status": "queued", "deployment_group_id": "other:guide", "deployment_run_id": None},
+        ]
+    }
+
+    first, second, other = workflow["cases"]
+    router._share_suite_deployment(workflow, first, "deployment-1")
+
+    assert second["deployment_run_id"] == "deployment-1"
+    assert other["deployment_run_id"] is None
+    assert router._has_pending_suite_scenario(workflow, first)
+    second["status"] = "succeeded"
+    assert not router._has_pending_suite_scenario(workflow, first)
+
+
 def test_evaluation_capacity_rejects_model_that_cannot_fit_xpu(monkeypatch):
     monkeypatch.setenv("PRISM_ACCELERATOR_MEMORY_GIB", "24")
     content = {

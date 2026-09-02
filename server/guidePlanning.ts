@@ -39,7 +39,7 @@ const FALLBACK_PATHS = [
 
 type JsonRecord = Record<string, any>;
 type CatalogEntry = { id: string; label: string; accelerators: Array<{ id: string; modelServers: Array<{ id: string; variants: string[] }> }> };
-type ManifestSet = { variant: string; files: Array<{ path: string; content: string }>; rendered: string; source: JsonRecord };
+type ManifestSet = { modelServer?: string; variant: string; files: Array<{ path: string; content: string }>; rendered: string; source: JsonRecord };
 
 let catalogCache: { expiresAt: number; paths: string[]; catalog: CatalogEntry[]; commit: string; localRoot?: string } | null = null;
 
@@ -368,6 +368,12 @@ function setArgument(args: any[], name: string, value: number): void {
     }
 }
 
+function setShellArgument(command: string, name: string, value: number): string {
+    const pattern = new RegExp(`(--${name}(?:=|\\s+))[^\\s\\\\]+`, 'i');
+    if (pattern.test(command)) return command.replace(pattern, `$1${value}`);
+    return `${command.trimEnd()} \\\n                --${name}=${value}`;
+}
+
 const PD_ROUTING_PROXY_IMAGE = 'ghcr.io/llm-d/llm-d-router-disagg-sidecar:v0.9.0';
 
 // --- User-supplied custom patches -------------------------------------------------
@@ -623,15 +629,18 @@ export function planDocuments(documents: any[], model: string, machine: JsonReco
                         tensorParallelSize = Number(tpMatch[1]);
                         tensorParallelSizeByRole[inheritedRole] = tensorParallelSize;
                     }
-                    if (Number(requested.maxModelLen) > 0 && /--max-model-len(?:=|\s+)\d+/i.test(next)) {
-                        next = next.replace(/(--max-model-len(?:=|\s+))\d+/i, `$1${Number(requested.maxModelLen)}`);
-                    }
-                    if (Number(requested.maxNumSeqs) > 0 && /--max-num-seqs?(?:=|\s+)\d+/i.test(next)) {
-                        next = next.replace(/(--max-num-seqs?(?:=|\s+))\d+/i, `$1${Number(requested.maxNumSeqs)}`);
-                    }
-                    if (Number(requested.gpuMemoryUtilization) > 0 && Number(requested.gpuMemoryUtilization) <= 1
-                        && /--gpu-memory-utilization(?:=|\s+)[\d.]+/i.test(next)) {
-                        next = next.replace(/(--gpu-memory-utilization(?:=|\s+))[\d.]+/i, `$1${Number(requested.gpuMemoryUtilization)}`);
+                    // Only the bash script containing the vLLM invocation may receive
+                    // appended flags. The same traversal also visits command entries such
+                    // as "/bin/bash" and "-c", which must remain exact executable tokens.
+                    if (/\bvllm\s+serve\b/i.test(next)) {
+                        if (Number(requested.maxModelLen) > 0) next = setShellArgument(next, 'max-model-len', Number(requested.maxModelLen));
+                        if (Number(requested.maxNumSeqs) > 0) {
+                            next = next.replace(/--max-num-seq(?:=|\s+)/i, '--max-num-seqs=');
+                            next = setShellArgument(next, 'max-num-seqs', Number(requested.maxNumSeqs));
+                        }
+                        if (Number(requested.gpuMemoryUtilization) > 0 && Number(requested.gpuMemoryUtilization) <= 1) {
+                            next = setShellArgument(next, 'gpu-memory-utilization', Number(requested.gpuMemoryUtilization));
+                        }
                     }
                     if (next !== item) replace(value, index, next, `${pointer}/${index}`, 'replace guide model/runtime parameters');
                 } else walk(item, `${pointer}/${index}`, inheritedRole);
@@ -641,6 +650,9 @@ export function planDocuments(documents: any[], model: string, machine: JsonReco
         if (!value || typeof value !== 'object') return;
         const currentRole = resourceRole(value, inheritedRole);
         if (value.kind === 'Deployment' && value.spec) {
+            if (Number(value.spec.progressDeadlineSeconds || 0) < 1800) {
+                replace(value.spec, 'progressDeadlineSeconds', 1800, `${pointer}/spec/progressDeadlineSeconds`, 'allow XPU DRA allocation and model initialization to complete');
+            }
             const role = currentRole;
             const guideCount = Number(value.spec.replicas || 1);
             guideReplicas += guideCount;
@@ -674,6 +686,9 @@ export function planDocuments(documents: any[], model: string, machine: JsonReco
                         const hfHome = environment.find((item: JsonRecord) => item?.name === 'HF_HOME');
                         if (hfHome) hfHome.value = '/model-cache';
                         else environment.push({ name: 'HF_HOME', value: '/model-cache' });
+                        const disableXet = environment.find((item: JsonRecord) => item?.name === 'HF_HUB_DISABLE_XET');
+                        if (disableXet) disableXet.value = '1';
+                        else environment.push({ name: 'HF_HUB_DISABLE_XET', value: '1' });
                     } else if (Array.isArray(container.env)) {
                         container.env = container.env.filter((item: JsonRecord) => item?.valueFrom?.secretKeyRef?.name !== 'llm-d-hf-token');
                     }
@@ -865,21 +880,41 @@ function deploymentContract(documents: any[], guide: string): JsonRecord {
     };
 }
 
-export async function loadManifests(guide: string, accelerator: string, modelServer: string, requestedVariant = '') {
-    const cache = await getCatalog();
-    const prefix = `guides/${guide}/modelserver/${accelerator}/${modelServer}/`;
-    const matching = cache.paths.filter((item) => item.startsWith(prefix));
+export function selectManifestPaths(paths: string[], guide: string, accelerator: string, requestedModelServer: string, requestedVariant = '') {
+    let modelServer = requestedModelServer;
+    let prefix = `guides/${guide}/modelserver/${accelerator}/${modelServer}/`;
+    let matching = paths.filter((item) => item.startsWith(prefix));
     if (!matching.length) throw Object.assign(new Error('No official YAML manifests match the selected guide, accelerator, and model server'), { status: 404 });
-    const relative = matching.map((item) => item.slice(prefix.length));
-    const roots = relative.filter((item) => !item.includes('/'));
-    const normalizedVariant = requestedVariant.trim().replace(/^\/+|\/+$/g, '');
+    let normalizedVariant = requestedVariant.trim().replace(/^\/+|\/+$/g, '');
     if (normalizedVariant && (normalizedVariant.split('/').includes('..') || !/^[A-Za-z0-9._/-]+$/.test(normalizedVariant))) {
         throw Object.assign(new Error('Guide variant path is invalid'), { status: 400 });
     }
+    const explicitVariantPrefix = `${prefix}${normalizedVariant}/`;
+    if (normalizedVariant && !matching.some((item) => item.startsWith(explicitVariantPrefix))) {
+        const alternatePrefix = `guides/${guide}/modelserver/${accelerator}/${normalizedVariant}/`;
+        const alternateMatching = paths.filter((item) => item.startsWith(alternatePrefix));
+        const alternateRoots = alternateMatching.filter((item) => !item.slice(alternatePrefix.length).includes('/'));
+        if (alternateRoots.length) {
+            modelServer = normalizedVariant;
+            prefix = alternatePrefix;
+            matching = alternateMatching;
+            normalizedVariant = '';
+        }
+    }
+    const relative = matching.map((item) => item.slice(prefix.length));
+    const roots = relative.filter((item) => !item.includes('/'));
     const variant = normalizedVariant || (roots.length ? '.' : relative.some((item) => item.startsWith('base/')) ? 'base' : relative[0].split('/')[0]);
     const selected = matching.filter((item) => variant === '.' ? !item.slice(prefix.length).includes('/') : item.startsWith(`${prefix}${variant}/`));
     if (!selected.length) throw Object.assign(new Error(`No official YAML manifests match Guide variant ${variant}`), { status: 404 });
     const guidePath = variant === '.' ? prefix.slice(0, -1) : `${prefix}${variant}`;
+    return { modelServer, variant, selected, guidePath };
+}
+
+export async function loadManifests(guide: string, accelerator: string, modelServer: string, requestedVariant = '') {
+    const cache = await getCatalog();
+    const selection = selectManifestPaths(cache.paths, guide, accelerator, modelServer, requestedVariant);
+    modelServer = selection.modelServer;
+    const { variant, selected, guidePath } = selection;
     const files = cache.localRoot
         ? selected.map((manifestPath) => ({
             path: manifestPath,
@@ -900,6 +935,7 @@ export async function loadManifests(guide: string, accelerator: string, modelSer
         throw Object.assign(new Error('Could not render the selected official guide with kubectl kustomize'), { status: 502 });
     }
     return {
+        modelServer,
         variant,
         files,
         rendered,
@@ -1056,7 +1092,7 @@ guidePlanningRouter.post('/api/guide-planning/plan', async (req, res) => {
         const status = cluster?.preflightPassed && !planned.validation.errors.length ? 'VERIFIED' : 'PLANNED';
         return res.json({
             status,
-            source: { ...manifestSet.source, guide, accelerator, modelServer, variant: manifestSet.variant, files: manifestSet.files.map((file) => file.path) },
+            source: { ...manifestSet.source, guide, accelerator, modelServer: manifestSet.modelServer || modelServer, variant: manifestSet.variant, files: manifestSet.files.map((file) => file.path) },
             environment: { machineMode: environment.mode === 'remote' ? 'remote' : 'current', kubernetesMode, kubernetesDetected: Boolean(detectedCluster?.preflightPassed), clusterSessionId: clusterSessionId || null },
             baseManifest: manifestSet.files.map((file) => ({ path: file.path, content: file.content })),
             machineProfile: machine,

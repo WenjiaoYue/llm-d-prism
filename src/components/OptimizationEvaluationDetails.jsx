@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
-import { Activity, AlertTriangle, ArrowLeft, Boxes, BrainCircuit, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, Cpu, Database, FileText, Gauge, Network, Pause, RefreshCw, RotateCcw, Send, Server, Sparkles, Square, Terminal, TrendingUp, Trash2 } from "lucide-react";
+import { Activity, AlertTriangle, ArrowLeft, Boxes, BrainCircuit, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, Cpu, Database, Download, FileText, Gauge, Network, Pause, RefreshCw, RotateCcw, Send, Server, Share2, Sparkles, Square, Terminal, TrendingUp, Trash2 } from "lucide-react";
 import { Bar, BarChart, CartesianGrid, Legend, Line, LineChart, PolarAngleAxis, PolarGrid, Radar, RadarChart, ResponsiveContainer, Scatter, ScatterChart, Tooltip as RechartsTooltip, XAxis, YAxis } from "recharts";
 import { getParetoFrontier } from "../utils/dashboardHelpers";
+import { buildEvaluationMarkdown, evaluationReportFilename } from "../utils/evaluationReport";
 
 const terminalStatuses = new Set(["succeeded", "failed", "cancelled", "cleaned"]);
 const SHOW_LLM_PERFORMANCE_UNDER_LOAD = false;
@@ -75,13 +76,14 @@ function extractBenchmarks(details) {
             const spec = entry.case.configuration || entry.case.spec || {};
             const isBaseline = entry.case.kind === "baseline";
             const deploymentKind = isBaseline ? comparisonName(entry.case.baseline_type || "direct-vllm") : spec.guide;
+            const deploymentLabel = spec.guide_variant ? `${deploymentKind} · ${spec.guide_variant}` : deploymentKind;
             const usedDeployment = (entry.deployment_cases || []).find((candidate) => candidate.id === entry.case.deployment_case_id)
                 || entry.deployment_cases?.[0];
             items.push({
                 id: entry.case.id,
-                name: `${spec.model || "model"} · ${deploymentKind || "guide"}`.trim(),
+                name: `${spec.model || "model"} · ${deploymentLabel || "guide"}`.trim(),
                 model: spec.model,
-                guide: deploymentKind,
+                guide: deploymentLabel,
                 kind: entry.case.kind,
                 replicas: spec.decode_replicas || spec.replicas,
                 tp: spec.decode_tensor_parallel_size || spec.tensor_parallel_size,
@@ -519,6 +521,8 @@ function ComparisonTable({ report }) {
                         <td className="p-3 align-top">
                             <p className="text-slate-200">{row.guide}</p>
                             {row.baseline_type && <p className="mt-0.5 text-[10px] text-emerald-300">vs {comparisonName(row.baseline_type)}</p>}
+                            {row.scenario_name && <p className="mt-1 text-[10px] font-semibold text-cyan-300">{row.scenario_name}</p>}
+                            {row.sla?.met != null && <p className={`mt-1 text-[10px] font-semibold ${row.sla.met ? "text-emerald-300" : "text-red-300"}`}>SLA {row.sla.met ? "passed" : "not met"}</p>}
                             <p className="mt-0.5 font-mono text-[10px] text-slate-500">{row.workload_id}</p>
                         </td>
                         {METRIC_FIELDS.filter((field) => field.key !== "benchmark_time_seconds").map((field) => {
@@ -677,6 +681,7 @@ export default function OptimizationEvaluationDetails({ onNavigate }) {
     const [caseStatusFilter, setCaseStatusFilter] = useState("all");
     const [showCaseHistory, setShowCaseHistory] = useState(false);
     const [casePage, setCasePage] = useState(1);
+    const [shareStatus, setShareStatus] = useState("");
 
     const refreshDeployments = async (currentDetails) => {
         const refreshes = deploymentCases(currentDetails)
@@ -762,6 +767,41 @@ export default function OptimizationEvaluationDetails({ onNavigate }) {
         sessionStorage.setItem("prism_simulate_benchmarks", JSON.stringify(benchmarks));
         onNavigate("optimization-simulate");
     };
+    const shareReport = async () => {
+        const shareData = { title: details?.workflow?.name || "llm-d Prism benchmark report", url: window.location.href };
+        try {
+            if (navigator.share) await navigator.share(shareData);
+            else if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(shareData.url);
+            else {
+                const input = document.createElement("textarea");
+                input.value = shareData.url;
+                input.style.position = "fixed";
+                input.style.opacity = "0";
+                document.body.appendChild(input);
+                input.select();
+                if (!document.execCommand("copy")) throw new Error("Clipboard access is unavailable");
+                input.remove();
+            }
+            setShareStatus(navigator.share ? "Shared" : "Link copied");
+            window.setTimeout(() => setShareStatus(""), 2500);
+        } catch (nextError) {
+            if (nextError?.name !== "AbortError") setError(`Unable to share report: ${nextError.message}`);
+        }
+    };
+    const downloadReport = () => {
+        if (!details) return;
+        const markdown = buildEvaluationMarkdown(details, window.location.href);
+        const url = URL.createObjectURL(new Blob([markdown], { type: "text/markdown;charset=utf-8" }));
+        const anchor = document.createElement("a");
+        anchor.href = url;
+        anchor.download = evaluationReportFilename(details);
+        document.body.appendChild(anchor);
+        anchor.click();
+        window.setTimeout(() => {
+            anchor.remove();
+            URL.revokeObjectURL(url);
+        }, 0);
+    };
     const toggleLogs = (item) => {
         const key = `${item.deploymentRunId}:${item.id}`;
         setExpandedLogs((current) => ({ ...current, [key]: !current[key] }));
@@ -804,6 +844,8 @@ export default function OptimizationEvaluationDetails({ onNavigate }) {
                 <div><p className="text-[9px] font-bold uppercase tracking-[0.2em] text-cyan-400">Optimization / Evaluation</p><h1 className="mt-1 text-2xl font-bold tracking-tight">Benchmark intelligence</h1><p className="mt-1 font-mono text-[10px] text-slate-600">{evaluationId || "No evaluation selected"}</p></div>
             </div>
             <div className="flex items-center gap-2">
+                <button title="Download a portable Markdown benchmark report" disabled={!details} onClick={downloadReport} className="inline-flex h-9 items-center gap-2 rounded-lg border border-cyan-500/40 bg-cyan-500/5 px-3 text-xs text-cyan-200 hover:border-cyan-400 disabled:opacity-40"><Download className="h-4 w-4" /> Download report</button>
+                <button title="Share this interactive benchmark report" disabled={!details} onClick={shareReport} className="inline-flex h-9 items-center gap-2 rounded-lg border border-violet-500/40 bg-violet-500/5 px-3 text-xs text-violet-200 hover:border-violet-400 disabled:opacity-40"><Share2 className="h-4 w-4" /> {shareStatus || "Share"}</button>
                 <button title="Send benchmark results to Simulate & TCO" disabled={!benchmarks.length} onClick={sendToSimulate} className="inline-flex h-9 items-center gap-2 rounded-lg border border-emerald-500/40 bg-emerald-500/5 px-3 text-xs text-emerald-200 hover:border-emerald-400 disabled:opacity-40"><Send className="h-4 w-4" /> Send to Simulate &amp; TCO</button>
                 <button title="Refresh deployment status and details" onClick={() => loadDetails({ refreshDeployments: true })} className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-slate-700 bg-slate-900 text-slate-300 hover:border-cyan-500 hover:text-cyan-200"><RefreshCw className={`h-4 w-4 ${loading ? "animate-spin" : ""}`} /></button>
             </div>

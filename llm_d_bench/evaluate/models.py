@@ -128,6 +128,27 @@ class ComparisonCoreParameters(BaseModel):
     max_num_batched_tokens: int | None = Field(default=None, ge=1, le=1_000_000)
 
 
+class BenchmarkSlaTargets(BaseModel):
+    """Optional pass targets attached to one benchmark scenario."""
+
+    ttft_ms: float | None = Field(default=None, gt=0, le=3_600_000)
+    ttft_percentile: Literal["p50", "p90", "p95", "p99"] = "p99"
+    tpot_ms: float | None = Field(default=None, gt=0, le=3_600_000)
+    tpot_percentile: Literal["p50", "p90", "p95", "p99"] = "p99"
+    throughput_min_tps: float | None = Field(default=None, ge=0)
+    success_rate_min_percent: float | None = Field(default=None, ge=0, le=100)
+
+
+class BenchmarkScenario(BaseModel):
+    """One reusable workload in a deployment's benchmark suite."""
+
+    id: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+    name: str = Field(min_length=1, max_length=200)
+    description: str = Field(default="", max_length=1000)
+    benchmark: BenchmarkSpec = Field(default_factory=BenchmarkSpec)
+    sla_targets: BenchmarkSlaTargets = Field(default_factory=BenchmarkSlaTargets)
+
+
 class BenchmarkPlan(BaseModel):
     id: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
     configuration_artifact_id: str = Field(min_length=36, max_length=36)
@@ -143,6 +164,7 @@ class BenchmarkPlan(BaseModel):
     )
     baseline_parameters: dict[str, ComparisonCoreParameters] = Field(default_factory=dict)
     preserve_deployment: bool = False
+    scenarios: list[BenchmarkScenario] = Field(default_factory=list, min_length=0, max_length=20)
 
     @model_validator(mode="after")
     def normalize_baseline_types(self) -> BenchmarkPlan:
@@ -153,6 +175,13 @@ class BenchmarkPlan(BaseModel):
         normalized = ["router-neutral" if item == "router-round-robin" else item for item in requested]
         self.baseline_types = list(dict.fromkeys(normalized))
         self.baseline_type = self.baseline_types[0]
+        return self
+
+    @model_validator(mode="after")
+    def unique_scenario_ids(self) -> BenchmarkPlan:
+        ids = [scenario.id for scenario in self.scenarios]
+        if len(ids) != len(set(ids)):
+            raise ValueError("benchmark scenario ids must be unique within a plan")
         return self
 
 
