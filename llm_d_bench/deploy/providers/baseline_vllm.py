@@ -66,6 +66,18 @@ class BaselineVllmAdapter:
         status, stdout, stderr = await self._runner(["kubectl", "create", "namespace", namespace])
         if status != 0 and "AlreadyExists" not in stderr:
             raise RuntimeError((stderr or stdout).strip())
+        policy = execution_context.get("deployment_policy") or {}
+        model_secret = policy.get("model_secret") or {}
+        if model_secret.get("mode") == "existing-secret":
+            await self._runner.copy_model_secret(
+                namespace, str(model_secret.get("sourceNamespace") or ""),
+                str(model_secret.get("sourceName") or ""),
+            )
+        elif self._parameters_from_artifact_path(artifact).get("needs_token", True):
+            token_file = Path.home() / ".cache" / "huggingface" / "token"
+            create_secret = getattr(self._runner, "create_model_secret", None)
+            if callable(create_secret) and token_file.is_file():
+                await create_secret(namespace, token_file)
         status, stdout, stderr = await self._runner(
             ["kubectl", "apply", "--namespace", namespace, "--filename", artifact.manifest_ref or ""]
         )
@@ -159,8 +171,27 @@ class BaselineVllmAdapter:
             "model": model["name"], "image": image, "replicas": replicas, "tensor_parallel_size": tensor_parallel,
             "image_mode": runtime.get("imageMode"), "build_source_url": runtime.get("buildSourceUrl") or "",
             "mount_path": runtime.get("mountPath") or "",
+            "model_source": runtime.get("modelSource") or ("shared-path" if runtime.get("mountPath") else "huggingface"),
             "environment": runtime.get("environment") or {}, "custom_parameters": overrides.get("customParameters") or [],
+            "max_model_len": decode.get("maxModelLen"),
         }
+
+    @staticmethod
+    def _parameters_from_artifact_path(artifact: GuideDeploymentArtifact) -> dict[str, Any]:
+        if not artifact.manifest_ref:
+            return {}
+        try:
+            documents = list(yaml.safe_load_all(Path(artifact.manifest_ref).read_text(encoding="utf-8")))
+            deployment = next(item for item in documents if isinstance(item, dict) and item.get("kind") == "Deployment")
+            container = deployment["spec"]["template"]["spec"]["containers"][0]
+            mounts = container.get("volumeMounts") or []
+            environment = container.get("env") or []
+            return {
+                "mount_path": next((item.get("mountPath") for item in mounts if item.get("name") == "model-cache"), ""),
+                "needs_token": any(item.get("name") == "HF_TOKEN" for item in environment),
+            }
+        except (OSError, KeyError, StopIteration, TypeError, yaml.YAMLError):
+            return {}
 
     async def _build_image(self, source: str, image: str) -> None:
         if self._docker_path is None or not self._docker_path.is_file():
@@ -175,8 +206,18 @@ class BaselineVllmAdapter:
 
     @staticmethod
     def _resources(parameters: dict[str, Any]) -> list[dict[str, Any]]:
-        args = [parameters["model"], "--port=8000", f'--tensor-parallel-size={parameters["tensor_parallel_size"]}']
+        served_model = "/model-cache" if parameters["model_source"] == "shared-path" and parameters["mount_path"] else parameters["model"]
+        args = [served_model, "--port=8000", f'--tensor-parallel-size={parameters["tensor_parallel_size"]}']
+        if isinstance(parameters.get("max_model_len"), int) and parameters["max_model_len"] > 0:
+            args.append(f'--max-model-len={parameters["max_model_len"]}')
         environment = [{"name": name, "value": str(value)} for name, value in sorted(parameters["environment"].items()) if value]
+        if parameters["model_source"] != "shared-path":
+            environment.append({
+                "name": "HF_TOKEN",
+                "valueFrom": {"secretKeyRef": {"name": "llm-d-hf-token", "key": "HF_TOKEN"}},
+            })
+        if parameters["model_source"] == "auto-cache":
+            environment.append({"name": "HF_HOME", "value": "/model-cache"})
         for item in parameters["custom_parameters"]:
             if item.get("target") not in {"decode", "both"}:
                 continue
@@ -191,14 +232,18 @@ class BaselineVllmAdapter:
                 "name": "modelserver", "image": parameters["image"], "command": ["vllm", "serve"], "args": args,
                 "env": environment, "ports": [{"containerPort": 8000}],
                 "resources": {"claims": [{"name": claim_name}]},
-                "readinessProbe": {"httpGet": {"path": "/health", "port": 8000}, "periodSeconds": 5, "failureThreshold": 120},
+                "readinessProbe": {"httpGet": {"path": "/health", "port": 8000}, "periodSeconds": 5, "failureThreshold": 360},
             }],
             "resourceClaims": [{"name": claim_name, "resourceClaimTemplateName": claim_name}],
         }
         if parameters["mount_path"]:
             pod_spec["volumes"] = [{"name": "model-cache", "hostPath": {"path": parameters["mount_path"], "type": "Directory"}}]
-            pod_spec["containers"][0]["volumeMounts"] = [{"name": "model-cache", "mountPath": "/model-cache", "readOnly": True}]
-            pod_spec["containers"][0]["args"][0] = "/model-cache"
+            pod_spec["containers"][0]["volumeMounts"] = [{
+                "name": "model-cache", "mountPath": "/model-cache",
+                "readOnly": parameters["model_source"] == "shared-path",
+            }]
+            if parameters["model_source"] == "shared-path":
+                pod_spec["containers"][0]["args"][0] = "/model-cache"
         labels = {"app": "vllm", "llm-d.ai/role": "decode", "prism.ai/evaluation-kind": "baseline"}
         gpu_request: dict[str, Any] = {"name": "intel", "exactly": {"deviceClassName": "gpu.intel.com", "count": parameters["tensor_parallel_size"]}}
         selectors = gpu_device_selectors()
@@ -206,6 +251,6 @@ class BaselineVllmAdapter:
             gpu_request["exactly"]["selectors"] = selectors
         return [
             {"apiVersion": "resource.k8s.io/v1", "kind": "ResourceClaimTemplate", "metadata": {"name": claim_name}, "spec": {"spec": {"devices": {"requests": [gpu_request]}}}},
-            {"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "vllm"}, "spec": {"replicas": parameters["replicas"], "selector": {"matchLabels": labels}, "template": {"metadata": {"labels": labels}, "spec": pod_spec}}},
+            {"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "vllm"}, "spec": {"replicas": parameters["replicas"], "progressDeadlineSeconds": 1800, "selector": {"matchLabels": labels}, "template": {"metadata": {"labels": labels}, "spec": pod_spec}}},
             {"apiVersion": "v1", "kind": "Service", "metadata": {"name": "vllm"}, "spec": {"selector": labels, "ports": [{"name": "http", "port": 8000, "targetPort": 8000}]}},
         ]

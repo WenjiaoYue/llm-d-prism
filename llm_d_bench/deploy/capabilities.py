@@ -6,16 +6,22 @@ _PROVIDER_CAPABILITIES = {
     "optimized-baseline": {
         "label": "Optimized baseline",
         "variants": [],
+        "accelerators": ["xpu"],
+        "model_servers": ["vllm"],
         "supports_pd": False,
     },
     "pd-disaggregation": {
         "label": "Prefill/decode disaggregation",
         "variants": ["vllm", "vllm-rdma"],
+        "accelerators": ["xpu"],
+        "model_servers": ["vllm", "vllm-rdma"],
         "supports_pd": True,
     },
     "tiered-prefix-cache": {
         "label": "Tiered prefix cache",
         "variants": ["base", "native/cpu/base"],
+        "accelerators": ["xpu"],
+        "model_servers": ["vllm"],
         "supports_pd": False,
     },
 }

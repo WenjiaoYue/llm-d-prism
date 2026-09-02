@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 from pydantic import ValidationError
 
-from llm_d_bench.evaluate.models import BenchmarkSource
+from llm_d_bench.evaluate.models import BenchmarkPlan, BenchmarkSource
 from llm_d_bench.evaluate.router import (
     _execution_accelerator_profile,
     _harness_proxy_override,
@@ -18,6 +18,28 @@ from llm_d_bench.evaluate.router import (
 )
 
 evaluate_router = importlib.import_module("llm_d_bench.evaluate.router")
+
+
+def test_benchmark_plan_normalizes_multiple_baselines_and_legacy_alias():
+    plan = BenchmarkPlan(
+        id="candidate",
+        configuration_artifact_id="00000000-0000-4000-8000-000000000001",
+        baseline_types=["direct-vllm", "router-round-robin", "optimized-baseline"],
+    )
+
+    assert plan.baseline_types == ["direct-vllm", "router-neutral", "optimized-baseline"]
+    assert plan.baseline_type == "direct-vllm"
+
+
+def test_benchmark_plan_disables_all_baselines_when_not_included():
+    plan = BenchmarkPlan(
+        id="candidate",
+        configuration_artifact_id="00000000-0000-4000-8000-000000000001",
+        include_baseline=False,
+        baseline_types=["direct-vllm", "optimized-baseline"],
+    )
+
+    assert plan.baseline_types == []
 
 
 def test_benchmark_source_accepts_https_repository_and_version():
@@ -79,7 +101,7 @@ def test_harness_proxy_override_injects_proxy_values_directly():
 
 
 def test_accelerator_profile_is_derived_from_deployment_manifest():
-    execution = SimpleNamespace(configuration_artifacts=[SimpleNamespace(content=json.dumps({
+    execution = SimpleNamespace(configuration_artifacts=[SimpleNamespace(provider_ref="optimized-baseline", content=json.dumps({
         "officialGuide": {
             "renderedManifest": "deviceClassName: gpu.intel.com\nnetworkDeviceClassName: dra.net\n"
         }
@@ -87,6 +109,15 @@ def test_accelerator_profile_is_derived_from_deployment_manifest():
 
     assert _execution_accelerator_profile(execution) == "intel-xpu"
     assert _execution_accelerator_profile(execution, "custom.xpu.example") == "custom.xpu.example"
+
+
+def test_accelerator_profile_is_derived_for_generated_xpu_baseline():
+    execution = SimpleNamespace(configuration_artifacts=[SimpleNamespace(
+        provider_ref="baseline-vllm",
+        content=json.dumps({"runtime": {"image": "ghcr.io/llm-d/llm-d-xpu:v0.8.0"}}),
+    )])
+
+    assert _execution_accelerator_profile(execution) == "intel-xpu"
 
 
 @pytest.mark.asyncio

@@ -104,6 +104,10 @@ def _component_content(component: dict[str, Any] | None) -> dict[str, Any] | Non
     content = {"replicaCount": replicas, "tensorParallelSize": tensor_parallel_size}
     if component.get("batch_size") is not None:
         content["batchSize"] = component["batch_size"]
+    if component.get("max_model_len") is not None:
+        content["maxModelLen"] = component["max_model_len"]
+    if component.get("max_num_seqs") is not None:
+        content["maxNumSeqs"] = component["max_num_seqs"]
     return content
 
 
@@ -138,6 +142,9 @@ def render_configuration(request: RenderRequest) -> RenderResponse:
         content["network"] = candidate.network
     if candidate.runtime:
         content["runtime"] = candidate.runtime
+    custom_parameters = getattr(candidate, "custom_parameters", None)
+    if isinstance(custom_parameters, list):
+        content["customParameters"] = custom_parameters
     rendered_manifest = request.render.rendered_manifest
     content["officialGuide"] = {
         "source": request.render.guide_source.model_dump(mode="json", by_alias=True),

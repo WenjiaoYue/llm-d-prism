@@ -46,6 +46,14 @@ class ConfigurationManifestAdapter:
             return self._delegate.validate_inputs(definition, cluster_snapshot, overrides)
         try:
             validate_configuration_manifest_content(overrides, definition.guide_id)
+            source = (overrides.get("officialGuide") or {}).get("source") or {}
+            if source.get("accelerator") != "xpu":
+                raise ValueError(f"{definition.guide_id} is currently supported only for the XPU accelerator")
+            allowed_servers = {"vllm", "vllm-rdma"} if definition.guide_id == "pd-disaggregation" else {"vllm"}
+            if source.get("modelServer") not in allowed_servers:
+                raise ValueError(
+                    f"{definition.guide_id} does not support model server {source.get('modelServer')} in this Prism release"
+                )
         except ValueError as error:
             return ValidationResult(False, [str(error)])
         return ValidationResult(True)
@@ -85,6 +93,11 @@ class ConfigurationManifestAdapter:
             return artifact
         if not artifact.manifest_ref:
             raise ValueError("target-node enforcement requires a rendered Kubernetes manifest")
+        if Path(artifact.manifest_ref).is_dir():
+            # Descriptor/Kustomize providers own directory overlays and must
+            # apply node pinning while rendering their generated patch. The
+            # generic pinning helper accepts a single rendered YAML file only.
+            return artifact
         manifest_ref, manifest_checksum, pinned_workloads = write_pinned_manifest(
             artifact.manifest_ref, self._output_root, target_node
         )
@@ -126,11 +139,13 @@ class ConfigurationManifestAdapter:
                         "deployment requires a model token; select an existing Kubernetes Secret or configure a host token"
                     )
                 await create_secret(namespace, token_file)
-        if artifact.guide_id == "pd-disaggregation":
-            # The published manifest contains the P/D model servers and decode
-            # sidecar, but the router is a Helm release. Preserve the exact
-            # manifest while delegating orchestration to the P/D adapter so
-            # requests enter through EPP instead of bypassing prefill on 8200.
+        install_router = getattr(self._delegate, "install_published_router", None) \
+            if callable(getattr(type(self._delegate), "install_published_router", None)) else None
+        if callable(install_router):
+            await install_router(artifact, execution_context)
+        elif self._uses_delegate_lifecycle(artifact):
+            # Published manifests contain model-server resources, while these
+            # providers also own Router or other Guide-specific components.
             return await self._delegate.deploy(artifact, execution_context)
         status, stdout, stderr = await self._runner([
             "kubectl", "apply", "--namespace", namespace, "--filename", artifact.manifest_ref or ""
@@ -143,7 +158,7 @@ class ConfigurationManifestAdapter:
         artifact = execution.get("_artifact")
         if not isinstance(artifact, GuideDeploymentArtifact) or not artifact.deployment_contract:
             return await self._delegate.readiness(execution)
-        if artifact.guide_id == "pd-disaggregation":
+        if self._uses_delegate_lifecycle(artifact):
             return await self._delegate.readiness(execution)
         namespace = self._namespace(execution)
         for name in artifact.deployment_contract["readinessDeployments"]:
@@ -163,7 +178,7 @@ class ConfigurationManifestAdapter:
         artifact = execution.get("_artifact")
         if not isinstance(artifact, GuideDeploymentArtifact) or not artifact.deployment_contract:
             return await self._delegate.diagnostics(execution)
-        if artifact.guide_id == "pd-disaggregation":
+        if self._uses_delegate_lifecycle(artifact):
             return await self._delegate.diagnostics(execution)
         namespace = self._namespace(execution)
         async def capture(arguments: list[str]) -> str:
@@ -182,7 +197,7 @@ class ConfigurationManifestAdapter:
     async def stop(self, execution, artifact):
         if not artifact.deployment_contract:
             return await self._delegate.stop(execution, artifact)
-        if artifact.guide_id == "pd-disaggregation":
+        if self._uses_delegate_lifecycle(artifact):
             return await self._delegate.stop(execution, artifact)
         namespace = self._namespace(execution)
         results = [await self._runner(["kubectl", "scale", f"deployment/{name}", "--namespace", namespace, "--replicas=0"])
@@ -195,7 +210,7 @@ class ConfigurationManifestAdapter:
     async def cleanup(self, execution, artifact, *, force: bool = False):
         if not artifact.deployment_contract:
             return await self._delegate.cleanup(execution, artifact, force=force)
-        if artifact.guide_id == "pd-disaggregation":
+        if self._uses_delegate_lifecycle(artifact):
             return await self._delegate.cleanup(execution, artifact, force=force)
         namespace = self._namespace(execution)
         status, stdout, stderr = await self._runner([
@@ -206,6 +221,11 @@ class ConfigurationManifestAdapter:
     @staticmethod
     def _is_exact(overrides: dict[str, Any]) -> bool:
         return isinstance(overrides.get("officialGuide"), dict)
+
+    def _uses_delegate_lifecycle(self, artifact: GuideDeploymentArtifact) -> bool:
+        return artifact.guide_id == "pd-disaggregation" or bool(
+            getattr(type(self._delegate), "published_manifest_lifecycle", False)
+        )
 
     def _namespace(self, context: dict[str, Any]) -> str:
         namespace = str(context.get("namespace") or "")

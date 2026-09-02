@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import BaseModel, Field, model_validator
 
 
@@ -34,7 +36,22 @@ class BenchmarkPlan(BaseModel):
     configuration_artifact_id: str = Field(min_length=36, max_length=36)
     benchmark: BenchmarkSpec = Field(default_factory=BenchmarkSpec)
     include_baseline: bool = True
+    baseline_type: Literal["direct-vllm", "router-neutral", "router-round-robin", "optimized-baseline"] = "direct-vllm"
+    baseline_types: list[Literal["direct-vllm", "router-neutral", "router-round-robin", "optimized-baseline"]] = Field(
+        default_factory=list, max_length=3
+    )
     preserve_deployment: bool = False
+
+    @model_validator(mode="after")
+    def normalize_baseline_types(self) -> BenchmarkPlan:
+        if not self.include_baseline:
+            self.baseline_types = []
+            return self
+        requested = self.baseline_types or [self.baseline_type]
+        normalized = ["router-neutral" if item == "router-round-robin" else item for item in requested]
+        self.baseline_types = list(dict.fromkeys(normalized))
+        self.baseline_type = self.baseline_types[0]
+        return self
 
 
 class EvaluationCreateRequest(BaseModel):

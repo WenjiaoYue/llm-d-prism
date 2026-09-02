@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import math
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -60,6 +61,46 @@ _BENCHMARK_VERSION_OVERRIDES = (
     "chartVersions.llmDModelservice=v0.4.9",
     "wva.image.tag=0.5.1",
 )
+
+
+def _validate_evaluation_capacity(configuration: DeployableConfiguration) -> None:
+    """Reject clearly impossible XPU topologies before any cluster mutation."""
+    content = configuration.content
+    runtime = content.get("runtime") or {}
+    source = (content.get("officialGuide") or {}).get("source") or {}
+    if source.get("accelerator") != "xpu" and "xpu" not in str(runtime.get("image") or "").lower():
+        return
+    match = re.search(r"(?:^|[-_/])(\d+(?:\.\d+)?)b(?:[-_/]|$)", str((content.get("model") or {}).get("name") or ""), re.IGNORECASE)
+    memory_gib = float(os.environ.get("PRISM_ACCELERATOR_MEMORY_GIB", "0") or 0)
+    if match and memory_gib > 0:
+        footprint_gib = float(match.group(1)) * 2 * 1.2 * 1e9 / 1024**3
+        recommended_tp = max(1, math.ceil(footprint_gib / (memory_gib * 0.9)))
+        components = [
+            (name, content.get(name))
+            for name in ("serving", "prefill", "decode")
+            if isinstance(content.get(name), dict)
+        ]
+        for name, component in components:
+            tp = component.get("tensorParallelSize")
+            if isinstance(tp, int) and tp < recommended_tp:
+                raise ValueError(
+                    f"{name} TP={tp} is too small for the estimated {footprint_gib:.1f} GiB model footprint "
+                    f"on {memory_gib:g} GiB XPU cards; use TP>={recommended_tp} or a smaller/quantized model"
+                )
+    allowed_devices = [item for item in os.environ.get("PRISM_GPU_PCI_ALLOWLIST", "").split(",") if item.strip()]
+    if allowed_devices:
+        components = [
+            component for name, component in (("prefill", content.get("prefill")), ("decode", content.get("decode") or content.get("serving")))
+            if isinstance(component, dict) and (name == "decode" or configuration.provider_ref == "pd-disaggregation")
+        ]
+        required = sum(
+            int(component.get("replicaCount") or 0) * int(component.get("tensorParallelSize") or 0)
+            for component in components
+        )
+        if required > len(allowed_devices):
+            raise ValueError(
+                f"configuration requires {required} XPU cards, but only {len(allowed_devices)} are available to Prism"
+            )
 
 
 @router.get("/benchmark-defaults")
@@ -117,38 +158,82 @@ def _baseline_key(configuration: DeployableConfiguration, benchmark: dict) -> st
     return configuration_checksum(payload)
 
 
+def _baseline_configuration(
+    source: DeployableConfiguration,
+    baseline_type: str,
+    workload_ids: list[str],
+    source_artifact_id: str,
+) -> DeployableConfiguration:
+    """Build an explicit XPU/vLLM comparison deployment from a candidate."""
+    source_content = source.content
+    baseline_content = {
+        "model": source_content.get("model"),
+        "decode": source_content.get("decode") or source_content.get("serving"),
+        **({"runtime": source_content["runtime"]} if isinstance(source_content.get("runtime"), dict) else {}),
+        **({"customParameters": source_content["customParameters"]} if isinstance(source_content.get("customParameters"), list) else {}),
+        **({"modelSecret": source_content["officialGuide"]["modelSecret"]}
+           if isinstance(source_content.get("officialGuide"), dict)
+           and isinstance(source_content["officialGuide"].get("modelSecret"), dict) else {}),
+    }
+    provider_ref = "baseline-vllm"
+    if baseline_type in {"router-neutral", "router-round-robin", "optimized-baseline"}:
+        provider_ref = "optimized-baseline"
+        baseline_content["routerProfile"] = (
+            "router-neutral" if baseline_type in {"router-neutral", "router-round-robin"} else baseline_type
+        )
+    return DeployableConfiguration(
+        type="baseline",
+        provider_ref=provider_ref,
+        format="helm",
+        content=baseline_content,
+        checksum=configuration_checksum(baseline_content),
+        provenance={
+            "system_generated": True,
+            "baseline_type": baseline_type,
+            "derived_from_benchmark_plans": workload_ids,
+            "derived_from_configuration_artifact_id": source_artifact_id,
+        },
+    )
+
+
 def _evaluation_cases(request: EvaluationCreateRequest, artifacts: dict) -> list[dict]:
     cases: list[dict] = []
     baseline_ids: dict[str, str] = {}
     for ordinal, plan in enumerate(request.benchmark_plans):
         artifact = artifacts[plan.configuration_artifact_id]
         benchmark = plan.benchmark.model_dump(mode="json")
-        baseline_id = None
-        if plan.include_baseline:
-            key = _baseline_key(artifact.deployable_configuration, benchmark)
+        plan_baseline_ids = []
+        for baseline_type in plan.baseline_types:
+            baseline_benchmark = {**benchmark, "baseline_type": baseline_type}
+            key = _baseline_key(artifact.deployable_configuration, baseline_benchmark)
             baseline_id = baseline_ids.get(key)
             if baseline_id is None:
                 baseline_id = f"baseline-{len(baseline_ids) + 1}"
                 baseline_ids[key] = baseline_id
                 cases.append({
                     "id": baseline_id, "kind": "baseline", "status": "queued", "workload_ids": [plan.id],
-                    "benchmark": benchmark, "deployment_run_id": None, "evaluation_run_id": None,
+                    "benchmark": baseline_benchmark, "deployment_run_id": None, "evaluation_run_id": None,
                     "configuration_artifact_id": None,
-                    "preserve_deployment": plan.preserve_deployment,
+                    "baseline_type": baseline_type,
+                    "preserve_deployment": False,
                 })
             else:
                 baseline_case = next(item for item in cases if item["id"] == baseline_id)
                 baseline_case["workload_ids"].append(plan.id)
-                baseline_case["preserve_deployment"] = baseline_case["preserve_deployment"] or plan.preserve_deployment
+            plan_baseline_ids.append(baseline_id)
         cases.append({
             "id": f"guide-{ordinal + 1}", "kind": "guide", "status": "queued", "workload_ids": [plan.id],
-            "baseline_case_id": baseline_id, "benchmark": benchmark,
+            "baseline_case_id": plan_baseline_ids[0] if plan_baseline_ids else None,
+            "baseline_case_ids": plan_baseline_ids, "benchmark": benchmark,
             "deployment_run_id": None, "evaluation_run_id": None,
             "configuration_artifact_id": plan.configuration_artifact_id,
             "preserve_deployment": plan.preserve_deployment,
             "deployment_configuration": artifact.deployable_configuration.model_dump(mode="json"),
         })
-    return cases
+    # Candidate correctness is the primary objective. Run user-selected Guide
+    # configurations before optional comparison references so an experimental
+    # control cannot prevent the actual Guide from being deployed and measured.
+    return sorted(cases, key=lambda case: 0 if case["kind"] == "guide" else 1)
 
 
 def _embedded_configuration(case: dict) -> DeployableConfiguration | None:
@@ -451,25 +536,30 @@ def _comparison_report(workflow: dict) -> dict:
     for case in workflow["cases"]:
         if case["kind"] != "guide":
             continue
-        baseline = by_id.get(case.get("baseline_case_id"))
         guide_metrics = case.get("metrics") or {}
-        baseline_metrics = baseline.get("metrics") if baseline else {}
-        comparisons.append({
-            "workload_id": case["workload_ids"][0],
-            "guide": _configuration_facts(case).get("guide"),
-            "guide_case_id": case["id"],
-            "baseline_case_id": case.get("baseline_case_id"),
-            "guide_metrics": guide_metrics,
-            "baseline_metrics": baseline_metrics or {},
-            "delta_percent": {
-                metric: round((guide_metrics[metric] - baseline_metrics[metric]) / baseline_metrics[metric] * 100, 2)
-                for metric in (
-                    "throughput_tps", "input_throughput_tps", "throughput_rps",
-                    "ttft_ms", "itl_ms", "tpot_ms", "request_latency_ms", "error_rate",
-                )
-                if isinstance(guide_metrics.get(metric), (int, float)) and isinstance((baseline_metrics or {}).get(metric), (int, float)) and baseline_metrics[metric]
-            },
-        })
+        baseline_case_ids = case.get("baseline_case_ids") or (
+            [case["baseline_case_id"]] if case.get("baseline_case_id") else []
+        )
+        baselines = [by_id[item] for item in baseline_case_ids if item in by_id] or [None]
+        for baseline in baselines:
+            baseline_metrics = baseline.get("metrics") if baseline else {}
+            comparisons.append({
+                "workload_id": case["workload_ids"][0],
+                "guide": _configuration_facts(case).get("guide"),
+                "guide_case_id": case["id"],
+                "baseline_case_id": baseline.get("id") if baseline else None,
+                "baseline_type": baseline.get("baseline_type", "direct-vllm") if baseline else None,
+                "guide_metrics": guide_metrics,
+                "baseline_metrics": baseline_metrics or {},
+                "delta_percent": {
+                    metric: round((guide_metrics[metric] - baseline_metrics[metric]) / baseline_metrics[metric] * 100, 2)
+                    for metric in (
+                        "throughput_tps", "input_throughput_tps", "throughput_rps",
+                        "ttft_ms", "itl_ms", "tpot_ms", "request_latency_ms", "error_rate",
+                    )
+                    if isinstance(guide_metrics.get(metric), (int, float)) and isinstance((baseline_metrics or {}).get(metric), (int, float)) and baseline_metrics[metric]
+                },
+            })
     return {"generated_at": _now(), "comparisons": comparisons}
 
 
@@ -485,7 +575,7 @@ async def _execute_evaluation(workflow_id: str) -> None:
     workflow["started_at"] = workflow.get("started_at") or _now()
     _save(workflow)
     try:
-        for case in workflow["cases"]:
+        for case in sorted(workflow["cases"], key=lambda item: 0 if item["kind"] == "guide" else 1):
             if case["status"] == "succeeded":
                 continue
             deployment = None
@@ -510,6 +600,7 @@ async def _execute_evaluation(workflow_id: str) -> None:
                             execution_id=ready_case.execution_id,
                             namespace=execution.namespace if execution else None,
                             endpoint=execution.endpoint.url if execution and execution.endpoint else None,
+                            endpoint_kind="direct" if ready_case.provider_ref == "baseline-vllm" else "routed",
                             error=None,
                         )
                     elif deployment.status.value not in {"failed", "cancelled", "cleaned"}:
@@ -524,6 +615,7 @@ async def _execute_evaluation(workflow_id: str) -> None:
                             execution_id=ready_case.execution_id,
                             namespace=execution.namespace if execution else None,
                             endpoint=execution.endpoint.url if execution and execution.endpoint else None,
+                            endpoint_kind="direct" if ready_case.provider_ref == "baseline-vllm" else "routed",
                         )
             if ready_case is None:
                 case.update(status="deploying", started_at=_now(), error=None)
@@ -554,6 +646,7 @@ async def _execute_evaluation(workflow_id: str) -> None:
                         execution_id=ready_case.execution_id,
                         namespace=execution.namespace if execution else None,
                         endpoint=execution.endpoint.url if execution and execution.endpoint else None,
+                        endpoint_kind="direct" if ready_case.provider_ref == "baseline-vllm" else "routed",
                     )
                 _save(workflow)
                 benchmark_spec = case.get("benchmark") or case["spec"]["benchmark"]
@@ -1091,17 +1184,27 @@ def _execution_accelerator_profile(execution, configured: str | None = None) -> 
         "gpu.intel.com": "intel-xpu",
     }
     candidates: set[str] = set()
+    xpu_runtime = False
     for artifact in execution.configuration_artifacts:
         try:
             content = json.loads(artifact.content or "{}")
         except json.JSONDecodeError:
             continue
         manifest = str((content.get("officialGuide") or {}).get("renderedManifest") or "")
-        candidates.update(re.findall(r"deviceClassName:\s*['\"]?([a-z0-9.-]+)", manifest, flags=re.IGNORECASE))
+        candidates.update(re.findall(
+            r"^\s*deviceClassName:\s*['\"]?([a-z0-9.-]+)",
+            manifest,
+            flags=re.IGNORECASE | re.MULTILINE,
+        ))
+        runtime = content.get("runtime") or {}
+        xpu_runtime = xpu_runtime or "xpu" in str(runtime.get("image") or "").lower()
+        xpu_runtime = xpu_runtime or getattr(artifact, "provider_ref", "") == "baseline-vllm"
     accelerator_drivers = sorted(
         candidate for candidate in candidates if re.search(r"gpu|xpu|gaudi|tpu", candidate, flags=re.IGNORECASE)
     )
-    return driver_profiles.get(accelerator_drivers[0]) if len(accelerator_drivers) == 1 else None
+    if len(accelerator_drivers) == 1:
+        return driver_profiles.get(accelerator_drivers[0])
+    return "intel-xpu" if xpu_runtime else None
 
 
 async def _terminate_process_group(process: asyncio.subprocess.Process) -> None:
@@ -1423,6 +1526,7 @@ async def create_evaluation(request: EvaluationCreateRequest) -> dict:
             artifact = get_configuration_artifact(artifact_id)
             if artifact is None:
                 raise ValueError(f"configuration artifact is not available for benchmark plan {plan.id}")
+            _validate_evaluation_capacity(artifact.deployable_configuration)
             artifacts[artifact_id] = artifact
     except ValueError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
@@ -1451,24 +1555,11 @@ async def create_evaluation(request: EvaluationCreateRequest) -> dict:
         )
         source_artifact_id = source_plan.configuration_artifact_id
         source_artifact = artifacts[source_artifact_id]
-        source_content = source_artifact.deployable_configuration.content
-        baseline_content = {
-            "model": source_content.get("model"),
-            "decode": source_content.get("decode") or source_content.get("serving"),
-            **({"runtime": source_content["runtime"]} if isinstance(source_content.get("runtime"), dict) else {}),
-            **({"customParameters": source_content["customParameters"]} if isinstance(source_content.get("customParameters"), list) else {}),
-        }
-        baseline = DeployableConfiguration(
-            type="baseline",
-            provider_ref="baseline-vllm",
-            format="helm",
-            content=baseline_content,
-            checksum=configuration_checksum(baseline_content),
-            provenance={
-                "system_generated": True,
-                "derived_from_benchmark_plans": case["workload_ids"],
-                "derived_from_configuration_artifact_id": source_artifact_id,
-            },
+        baseline = _baseline_configuration(
+            source_artifact.deployable_configuration,
+            case.get("baseline_type", "direct-vllm"),
+            case["workload_ids"],
+            source_artifact_id,
         )
         case["deployment_configuration"] = baseline.model_dump(mode="json")
     try:

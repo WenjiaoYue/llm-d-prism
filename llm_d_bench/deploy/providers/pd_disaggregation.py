@@ -19,6 +19,8 @@ from llm_d_bench.deploy.providers.gpu_selection import gpu_device_selectors
 
 
 class PdDisaggregationAdapter:
+    published_manifest_lifecycle = True
+
     def __init__(self, command_runner, guide_root: Path, namespace_prefix: str, timeout: int, helm_path: Path, kubeconfig: str | None) -> None:
         self._runner = command_runner
         self._sources = {
@@ -152,7 +154,16 @@ class PdDisaggregationAdapter:
         async def capture(command):
             status, stdout, stderr = await self._runner(command)
             return (stdout if status == 0 else stderr).strip()
-        return {"namespace": namespace, "pods": await capture(["kubectl", "get", "pods", "--namespace", namespace, "-o", "wide"]), "events": await capture(["kubectl", "get", "events", "--namespace", namespace, "--sort-by=.lastTimestamp"]), "modelserver_logs": await capture(["kubectl", "logs", "--namespace", namespace, "-l", "llm-d.ai/role=decode", "-c", "modelserver", "--tail=120"]), "captured_at": datetime.now(timezone.utc).isoformat()}
+        return {
+            "namespace": namespace,
+            "pods": await capture(["kubectl", "get", "pods", "--namespace", namespace, "-o", "wide"]),
+            "events": await capture(["kubectl", "get", "events", "--namespace", namespace, "--sort-by=.lastTimestamp"]),
+            "decode_modelserver_logs": await capture(["kubectl", "logs", "--namespace", namespace, "-l", "llm-d.ai/role=decode", "-c", "modelserver", "--tail=120", "--prefix=true"]),
+            "prefill_modelserver_logs": await capture(["kubectl", "logs", "--namespace", namespace, "-l", "llm-d.ai/role=prefill", "-c", "modelserver", "--tail=120", "--prefix=true"]),
+            "routing_proxy_logs": await capture(["kubectl", "logs", "--namespace", namespace, "-l", "llm-d.ai/role=decode", "-c", "routing-proxy", "--tail=120", "--prefix=true"]),
+            "routing_proxy_previous_logs": await capture(["kubectl", "logs", "--namespace", namespace, "-l", "llm-d.ai/role=decode", "-c", "routing-proxy", "--previous", "--tail=120", "--prefix=true"]),
+            "captured_at": datetime.now(timezone.utc).isoformat(),
+        }
 
     async def stop(self, execution, artifact):
         outputs = []

@@ -221,7 +221,7 @@ function clusterProfile(version: JsonRecord, nodes: JsonRecord, deviceClasses: J
             model: device.attributes?.model?.string || device.attributes?.family?.string || null,
             family: device.attributes?.family?.string || null,
             pciAddress: device.attributes?.pciAddress?.string || device.attributes?.['resource.kubernetes.io/pciBusID']?.string || null,
-            memoryGiB: quantityNumber(device.capacity?.memory?.value),
+            memoryGiB: quantityNumber(device.capacity?.memory?.value ?? device.capacity?.memory),
             health: device.attributes?.health?.string || null,
         })),
     );
@@ -331,6 +331,14 @@ function estimateModel(model: string): JsonRecord {
     };
 }
 
+function knownAcceleratorMemoryGiB(model: unknown): number {
+    const name = String(model || '').toLowerCase();
+    if (/\bb60\b/.test(name)) return 24;
+    if (/max\s*1550|max_1550/.test(name)) return 48;
+    if (/max\s*1100|max_1100/.test(name)) return 48;
+    return 0;
+}
+
 function acceleratorResource(resources: JsonRecord): [string, number] | null {
     for (const [name, value] of Object.entries(resources || {})) {
         if (/gpu|gaudi|xpu|tpu/i.test(name)) return [name, Number(value) || 0];
@@ -338,7 +346,21 @@ function acceleratorResource(resources: JsonRecord): [string, number] | null {
     return null;
 }
 
-function planDocuments(documents: any[], model: string, machine: JsonRecord, cluster: JsonRecord | null, requested: JsonRecord = {}) {
+function setArgument(args: any[], name: string, value: number): void {
+    const flag = `--${name}`;
+    const index = args.findIndex((item) => typeof item === 'string' && (item === flag || item.startsWith(`${flag}=`)));
+    if (index < 0) {
+        args.push(`${flag}=${value}`);
+    } else if (args[index] === flag && index + 1 < args.length) {
+        args[index + 1] = String(value);
+    } else {
+        args[index] = `${flag}=${value}`;
+    }
+}
+
+const PD_ROUTING_PROXY_IMAGE = 'ghcr.io/llm-d/llm-d-router-disagg-sidecar:v0.9.0';
+
+export function planDocuments(documents: any[], model: string, machine: JsonRecord, cluster: JsonRecord | null, requested: JsonRecord = {}) {
     const patches: JsonRecord[] = [];
     const warnings: string[] = [];
     const errors: string[] = [];
@@ -360,9 +382,18 @@ function planDocuments(documents: any[], model: string, machine: JsonRecord, clu
     let guideReplicas = 0;
     let plannedReplicas = 0;
     let tensorParallelSize = 1;
+    const tensorParallelSizeByRole: Record<string, number> = {};
+    const guideReplicasByRole: Record<string, number> = {};
+    const plannedReplicasByRole: Record<string, number> = {};
     let acceleratorsPerReplica = 0;
     let cpuPerReplica = 0;
     let memoryPerReplicaGiB = 0;
+    const modelSource = String(requested.modelSource || (requested.modelPath ? 'shared-path' : 'huggingface'));
+    const modelHostPath = String(requested.modelPath || '').trim();
+    if (modelHostPath && (!path.posix.isAbsolute(modelHostPath) || modelHostPath.split('/').includes('..') || /[\r\n]/.test(modelHostPath))) {
+        errors.push('Shared model path must be an absolute worker-node path without .. segments or newlines.');
+    }
+    const modelArgument = modelSource === 'shared-path' && modelHostPath ? '/model-cache' : model;
 
     const replace = (container: JsonRecord, key: string | number, value: any, pointer: string, reason: string) => {
         if (container[key] === value) return;
@@ -409,9 +440,12 @@ function planDocuments(documents: any[], model: string, machine: JsonRecord, clu
             value.forEach((item, index) => {
                 if (typeof item === 'string') {
                     let next = item;
-                    next = next.replace(/(--model(?:-path)?(?:=|\s+))[^\s]+/i, `$1${model}`);
+                    next = next.replace(/(--model(?:-path)?(?:=|\s+))[^\s]+/i, `$1${modelArgument}`);
                     const tpMatch = next.match(/--(?:tensor-parallel-size|tensor_parallel_size|tp_size)(?:=|\s+)(\d+)/i);
-                    if (tpMatch) tensorParallelSize = Number(tpMatch[1]);
+                    if (tpMatch) {
+                        tensorParallelSize = Number(tpMatch[1]);
+                        tensorParallelSizeByRole[inheritedRole] = tensorParallelSize;
+                    }
                     if (next !== item) replace(value, index, next, `${pointer}/${index}`, 'replace guide model');
                 } else walk(item, `${pointer}/${index}`, inheritedRole);
             });
@@ -421,12 +455,37 @@ function planDocuments(documents: any[], model: string, machine: JsonRecord, clu
         const currentRole = resourceRole(value, inheritedRole);
         if (value.kind === 'Deployment' && value.spec) {
             const role = currentRole;
-            guideReplicas += Number(value.spec.replicas || 1);
+            const guideCount = Number(value.spec.replicas || 1);
+            guideReplicas += guideCount;
+            guideReplicasByRole[role] = (guideReplicasByRole[role] || 0) + guideCount;
             const containers = value.spec.template?.spec?.containers || [];
             let perReplica = 0;
             let deploymentCpu = 0;
             let deploymentMemory = 0;
             for (const container of containers) {
+                if (container.name === 'modelserver' && requested.runtimeImage) {
+                    replace(container, 'image', String(requested.runtimeImage), `${pointer}/spec/template/spec/containers/${containers.indexOf(container)}/image`, 'apply selected runtime image');
+                }
+                if (container.name === 'modelserver' && modelHostPath) {
+                    const podSpec = value.spec.template?.spec || {};
+                    const volumes = Array.isArray(podSpec.volumes) ? podSpec.volumes : [];
+                    if (!Array.isArray(podSpec.volumes)) podSpec.volumes = volumes;
+                    const existingVolume = volumes.find((item: JsonRecord) => item?.name === 'model-cache');
+                    if (existingVolume) existingVolume.hostPath = { path: modelHostPath, type: 'Directory' };
+                    else volumes.push({ name: 'model-cache', hostPath: { path: modelHostPath, type: 'Directory' } });
+                    const mounts = Array.isArray(container.volumeMounts) ? container.volumeMounts : [];
+                    if (!Array.isArray(container.volumeMounts)) container.volumeMounts = mounts;
+                    if (!mounts.some((item: JsonRecord) => item?.name === 'model-cache')) mounts.push({ name: 'model-cache', mountPath: '/model-cache', readOnly: modelSource === 'shared-path' });
+                    if (modelSource === 'auto-cache') {
+                        const environment = Array.isArray(container.env) ? container.env : [];
+                        if (!Array.isArray(container.env)) container.env = environment;
+                        const hfHome = environment.find((item: JsonRecord) => item?.name === 'HF_HOME');
+                        if (hfHome) hfHome.value = '/model-cache';
+                        else environment.push({ name: 'HF_HOME', value: '/model-cache' });
+                    } else if (Array.isArray(container.env)) {
+                        container.env = container.env.filter((item: JsonRecord) => item?.valueFrom?.secretKeyRef?.name !== 'llm-d-hf-token');
+                    }
+                }
                 const proxyVariables = [
                     ['HTTP_PROXY', process.env.HTTP_PROXY || process.env.http_proxy],
                     ['HTTPS_PROXY', process.env.HTTPS_PROXY || process.env.https_proxy],
@@ -450,11 +509,20 @@ function planDocuments(documents: any[], model: string, machine: JsonRecord, clu
                 deploymentCpu += quantityNumber(limits.cpu);
                 deploymentMemory += quantityNumber(limits.memory);
             }
+            const initContainers = value.spec.template?.spec?.initContainers || [];
+            for (const container of initContainers) {
+                if (container.name === 'routing-proxy' && requested.guide === 'pd-disaggregation') {
+                    replace(container, 'image', PD_ROUTING_PROXY_IMAGE, `${pointer}/spec/template/spec/initContainers/${initContainers.indexOf(container)}/image`, 'pin routing proxy to the Guide release');
+                    if (container.imagePullPolicy === 'Always') {
+                        replace(container, 'imagePullPolicy', 'IfNotPresent', `${pointer}/spec/template/spec/initContainers/${initContainers.indexOf(container)}/imagePullPolicy`, 'avoid mutable nightly proxy pulls');
+                    }
+                    if (Array.isArray(container.args)) setArgument(container.args, 'vllm-port', 8200);
+                }
+            }
             perReplica = Math.max(perReplica, claimCountByRole[role] || claimCountByRole.serving || 0);
             acceleratorsPerReplica = Math.max(acceleratorsPerReplica, perReplica);
             cpuPerReplica = Math.max(cpuPerReplica, deploymentCpu);
             memoryPerReplicaGiB = Math.max(memoryPerReplicaGiB, deploymentMemory);
-            const guideCount = Number(value.spec.replicas || 1);
             const requestedReplicas = Number(requested[`${role}Replicas`] || (role === 'serving' ? requested.replicas : 0));
             let capacity = Number.POSITIVE_INFINITY;
             if (availableAccelerators > 0 && perReplica > 0) capacity = Math.min(capacity, Math.floor(availableAccelerators / perReplica));
@@ -468,14 +536,15 @@ function planDocuments(documents: any[], model: string, machine: JsonRecord, clu
             if (requestedReplicas > capacity) warnings.push(`${role} replicas were reduced from ${requestedReplicas} to ${plannedCount} to fit selected cluster capacity.`);
             if (plannedCount !== guideCount) replace(value.spec, 'replicas', plannedCount, `${pointer}/spec/replicas`, requestedReplicas > 0 ? 'apply requested topology within cluster capacity' : 'fit detected machine or cluster capacity');
             plannedReplicas += plannedCount;
+            plannedReplicasByRole[role] = (plannedReplicasByRole[role] || 0) + plannedCount;
         }
         for (const [key, child] of Object.entries(value)) {
-            if (key === 'model' && typeof child === 'string') replace(value, key, model, `${pointer}/${key}`, 'replace guide model');
+            if (key === 'model' && typeof child === 'string') replace(value, key, modelArgument, `${pointer}/${key}`, modelHostPath ? 'serve selected shared model directory' : 'replace guide model');
             else if (key === 'llm-d.ai/model' && typeof child === 'string') replace(value, key, model.split('/').pop(), `${pointer}/${key}`, 'update model label');
             else {
                 if (key === 'args' && Array.isArray(child)) {
                     const modelIndex = child.findIndex((item) => typeof item === 'string' && !item.startsWith('-') && !item.startsWith('.') && /^[\w.-]+\/[\w./-]+$/.test(item));
-                    if (modelIndex >= 0) replace(child, modelIndex, model, `${pointer}/args/${modelIndex}`, 'replace guide model');
+                    if (modelIndex >= 0) replace(child, modelIndex, modelArgument, `${pointer}/args/${modelIndex}`, modelHostPath ? 'serve selected shared model directory' : 'replace guide model');
                     const role = currentRole;
                     const requestedTp = Number(requested[`${role}TensorParallelSize`] || (role === 'serving' ? requested.tensorParallelSize : 0));
                     if (requestedTp > 0) {
@@ -486,6 +555,12 @@ function planDocuments(documents: any[], model: string, machine: JsonRecord, clu
                             patches.push({ op: 'add', path: `${pointer}/args/-`, value: `--tensor-parallel-size=${requestedTp}`, reason: 'apply requested tensor parallel size' });
                         }
                         tensorParallelSize = requestedTp;
+                        tensorParallelSizeByRole[role] = requestedTp;
+                    }
+                    if (Number(requested.maxModelLen) > 0) setArgument(child, 'max-model-len', Number(requested.maxModelLen));
+                    if (Number(requested.maxNumSeqs) > 0) setArgument(child, 'max-num-seqs', Number(requested.maxNumSeqs));
+                    if (Number(requested.gpuMemoryUtilization) > 0 && Number(requested.gpuMemoryUtilization) <= 1) {
+                        setArgument(child, 'gpu-memory-utilization', Number(requested.gpuMemoryUtilization));
                     }
                 }
                 walk(child, `${pointer}/${key.replace(/~/g, '~0').replace(/\//g, '~1')}`, currentRole);
@@ -495,13 +570,41 @@ function planDocuments(documents: any[], model: string, machine: JsonRecord, clu
     documents.forEach((document, index) => walk(document, `/documents/${index}`));
     if (!guideReplicas) warnings.push('No Deployment replica field was found; replica capacity was inherited from the guide unchanged.');
     if (!availableAccelerators) warnings.push('No local or Kubernetes accelerator was detected; accelerator requests were inherited from the guide and replicas were limited only by CPU/RAM.');
-    if (acceleratorsPerReplica && tensorParallelSize !== acceleratorsPerReplica) warnings.push(`Guide TP=${tensorParallelSize}, while the manifest requests ${acceleratorsPerReplica} accelerator(s) per replica.`);
+    for (const [role, claimCount] of Object.entries(claimCountByRole)) {
+        const roleTp = tensorParallelSizeByRole[role];
+        if (roleTp && claimCount && roleTp !== claimCount) warnings.push(`${role} TP=${roleTp}, while the manifest requests ${claimCount} accelerator(s) per replica.`);
+    }
     if (tensorParallelSize > 1 && !Object.keys(claimCountByRole).length) errors.push(`Requested TP=${tensorParallelSize}, but the selected Guide has no usable DRA ResourceClaimTemplate.`);
-    if (modelEstimate.estimatedWeightMemoryGiB && (cluster?.accelerator?.memoryGiB || machine.accelerator?.memoryGiB)) {
-        const acceleratorMemory = Number(cluster?.accelerator?.memoryGiB || machine.accelerator.memoryGiB);
-        const availableMemory = acceleratorMemory * tensorParallelSize;
-        if (modelEstimate.estimatedWeightMemoryGiB > availableMemory) errors.push(`Estimated model weight memory ${modelEstimate.estimatedWeightMemoryGiB} GiB exceeds TP=${tensorParallelSize} accelerator memory ${availableMemory} GiB.`);
+    const reportedAcceleratorMemory = Number(cluster?.accelerator?.memoryGiB || machine.accelerator?.memoryGiB || 0);
+    const acceleratorMemory = reportedAcceleratorMemory || knownAcceleratorMemoryGiB(
+        cluster?.accelerator?.model || machine.accelerator?.model
+    );
+    const acceleratorMemorySource = reportedAcceleratorMemory ? 'cluster-reported' : acceleratorMemory ? 'known-model-fallback' : null;
+    if (acceleratorMemorySource === 'known-model-fallback') {
+        warnings.push(`Accelerator memory was not reported by DRA; using the known ${acceleratorMemory} GiB capacity for ${cluster?.accelerator?.model || machine.accelerator?.model}.`);
+    }
+    const recommendedTensorParallelSize = modelEstimate.estimatedWeightMemoryGiB && acceleratorMemory
+        ? Math.max(1, Math.ceil(modelEstimate.estimatedWeightMemoryGiB / (acceleratorMemory * 0.9)))
+        : null;
+    const hasDisaggregatedRequest = requested.guide === 'pd-disaggregation';
+    if (recommendedTensorParallelSize) {
+        const requestedRoles = hasDisaggregatedRequest
+            ? [['prefill', Number(requested.prefillTensorParallelSize || tensorParallelSizeByRole.prefill || 1)], ['decode', Number(requested.decodeTensorParallelSize || tensorParallelSizeByRole.decode || 1)]] as const
+            : [['serving', Number(requested.tensorParallelSize || tensorParallelSize)]] as const;
+        for (const [role, roleTp] of requestedRoles) {
+            const label = hasDisaggregatedRequest ? `${role[0].toUpperCase()}${role.slice(1)} TP` : 'TP';
+            const availableMemory = acceleratorMemory * roleTp;
+            if (roleTp < recommendedTensorParallelSize) errors.push(`${label}=${roleTp} is too small for the estimated ${modelEstimate.estimatedWeightMemoryGiB} GiB model footprint on ${acceleratorMemory} GiB accelerators. Recommended TP is at least ${recommendedTensorParallelSize}.`);
+            else if (modelEstimate.estimatedWeightMemoryGiB > availableMemory) errors.push(`Estimated model weight memory ${modelEstimate.estimatedWeightMemoryGiB} GiB exceeds ${label}=${roleTp} accelerator memory ${availableMemory} GiB.`);
+        }
     } else warnings.push(modelEstimate.assumption);
+    const requestedAccelerators = hasDisaggregatedRequest
+        ? Number(requested.prefillReplicas || 0) * Number(requested.prefillTensorParallelSize || 0)
+            + Number(requested.decodeReplicas || 0) * Number(requested.decodeTensorParallelSize || 0)
+        : Number(requested.replicas || 0) * Number(requested.tensorParallelSize || 0);
+    if (availableAccelerators && requestedAccelerators > availableAccelerators) {
+        errors.push(`Requested topology needs ${requestedAccelerators} accelerators, but only ${availableAccelerators} are available to Prism.`);
+    }
     if (cluster && !cluster.preflightPassed) errors.push('Kubernetes preflight did not pass.');
     return {
         documents,
@@ -511,6 +614,9 @@ function planDocuments(documents: any[], model: string, machine: JsonRecord, clu
             guideReplicas,
             plannedReplicas: plannedReplicas || guideReplicas || null,
             tensorParallelSize,
+            tensorParallelSizeByRole,
+            guideReplicasByRole,
+            plannedReplicasByRole,
             acceleratorsPerReplica,
             cpuPerReplica,
             memoryPerReplicaGiB,
@@ -518,6 +624,14 @@ function planDocuments(documents: any[], model: string, machine: JsonRecord, clu
             acceleratorSource: validConfiguredDevices.length ? 'validated-pci-allowlist' : cluster?.accelerator?.source || 'machine-discovery',
             selectedDevicePciAddresses: validConfiguredDevices,
             modelEstimate,
+            modelSource: modelHostPath ? { mode: modelSource, path: modelHostPath, id: model } : { mode: 'huggingface', id: model },
+            acceleratorMemoryGiB: acceleratorMemory || null,
+            acceleratorMemorySource,
+            recommendedTensorParallelSize,
+            maxRecommendedReplicas: availableAccelerators && (recommendedTensorParallelSize || tensorParallelSize)
+                ? Math.floor(availableAccelerators / (recommendedTensorParallelSize || tensorParallelSize))
+                : null,
+            requestedAccelerators,
         },
     };
 }

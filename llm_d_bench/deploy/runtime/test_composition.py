@@ -6,7 +6,13 @@ import pytest
 from pydantic import ValidationError
 
 from llm_d_bench.configuration.models import ModelSecretConfiguration
-from llm_d_bench.deploy.runtime.composition import RuntimeConfigurationError, RuntimeEnvironment
+from llm_d_bench.deploy.runtime.composition import (
+    RegisteredGuideCommandRunner,
+    RegisteredGuideRuntime,
+    RestrictedKubectlRunner,
+    RuntimeConfigurationError,
+    RuntimeEnvironment,
+)
 
 
 def _executable(directory: Path, name: str) -> Path:
@@ -60,3 +66,42 @@ def test_existing_model_secret_requires_namespace_and_name():
         mode="existing-secret", sourceNamespace="model-secrets", sourceName="huggingface"
     )
     assert configured.source_namespace == "model-secrets"
+
+
+def test_registered_guide_allows_idempotent_namespace_cleanup(tmp_path: Path):
+    namespace = "llm-d-bench-optimized-baseline-test"
+    runner = RegisteredGuideCommandRunner(
+        kubectl_path=tmp_path / "kubectl",
+        helm_path=tmp_path / "helm",
+        namespace_prefix="llm-d-bench-",
+        guide=RegisteredGuideRuntime(
+            guide_id="optimized-baseline",
+            source_ref="main",
+            content_hash="test",
+            maturity="supported",
+            manifest_path=tmp_path / "kustomization.yaml",
+            readiness_deployment_name="optimized-baseline-xpu-vllm-decode",
+        ),
+        timeout_seconds=30,
+        rendered_overlay_root=tmp_path,
+    )
+    runner._kubectl.register_restored_namespace(namespace)
+
+    runner._validate_kustomize([
+        "kubectl", "delete", "namespace", namespace,
+        "--wait=false", "--ignore-not-found=true",
+    ])
+
+
+@pytest.mark.parametrize("command_tail", [
+    ["-l", "llm-d.ai/role=decode", "-c", "modelserver", "--tail=120", "--prefix=true"],
+    ["-l", "llm-d.ai/role=prefill", "-c", "modelserver", "--tail=120", "--prefix=true"],
+    ["-l", "llm-d.ai/role=decode", "-c", "routing-proxy", "--tail=120", "--prefix=true"],
+    ["-l", "llm-d.ai/role=decode", "-c", "routing-proxy", "--previous", "--tail=120", "--prefix=true"],
+])
+def test_restricted_kubectl_allows_pd_diagnostic_logs(tmp_path: Path, command_tail: list[str]):
+    runner = RestrictedKubectlRunner(tmp_path / "kubectl", "llm-d-bench-")
+
+    runner._validate([
+        "kubectl", "logs", "--namespace", "llm-d-bench-pd-test", *command_tail,
+    ])

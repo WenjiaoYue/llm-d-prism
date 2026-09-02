@@ -39,6 +39,8 @@ class HelmKustomizeGuideDescriptor:
 class HelmKustomizeGuideAdapter:
     """Deploy only descriptor-registered overlays and fixed Helm plans."""
 
+    published_manifest_lifecycle = True
+
     def __init__(
         self,
         descriptor: HelmKustomizeGuideDescriptor,

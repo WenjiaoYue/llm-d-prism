@@ -21,6 +21,14 @@ function tone(status) {
     return "border-amber-500/30 bg-amber-500/10 text-amber-200";
 }
 
+function comparisonName(type) {
+    return {
+        'direct-vllm': 'Prism plain vLLM reference',
+        'router-neutral': 'Prism neutral-router reference',
+        'optimized-baseline': 'llm-d optimized-baseline Guide',
+    }[type] || type;
+}
+
 function DiagnosticBlock({ title, value }) {
     if (!value) return null;
     return <div className="border-t border-slate-800 pt-3"><h3 className="mb-2 flex items-center gap-2 text-xs font-semibold text-slate-300"><Terminal className="h-3.5 w-3.5 text-cyan-300" />{title}</h3><pre className="max-h-64 overflow-auto bg-black/30 p-3 text-[11px] leading-5 text-slate-400">{typeof value === "string" ? value : JSON.stringify(value, null, 2)}</pre></div>;
@@ -65,7 +73,7 @@ function extractBenchmarks(details) {
             if (!metrics) continue;
             const spec = entry.case.configuration || entry.case.spec || {};
             const isBaseline = entry.case.kind === "baseline";
-            const deploymentKind = isBaseline ? "baseline-vllm" : spec.guide;
+            const deploymentKind = isBaseline ? comparisonName(entry.case.baseline_type || "direct-vllm") : spec.guide;
             const usedDeployment = (entry.deployment_cases || []).find((candidate) => candidate.id === entry.case.deployment_case_id)
                 || entry.deployment_cases?.[0];
             items.push({
@@ -80,6 +88,7 @@ function extractBenchmarks(details) {
                 decodeReplicas: spec.decode_replicas,
                 parallelism: spec.benchmark?.parallelism,
                 workload: spec.benchmark?.workload,
+                endpointKind: entry.case.endpoint_kind || (isBaseline && entry.case.baseline_type === "direct-vllm" ? "direct" : "routed"),
                 resources: usedDeployment?.resource_snapshot,
                 metrics,
             });
@@ -387,7 +396,7 @@ function ComparisonTable({ report }) {
     const comparisons = report?.comparisons || [];
     if (!comparisons.length) return null;
     return <section className="space-y-3">
-        <div><h2 className="flex items-center gap-2 text-sm font-semibold"><FileText className="h-4 w-4 text-emerald-300" />Baseline comparison</h2><p className="mt-1 text-[11px] text-slate-500">Each Guide is compared with its linked plain <span className="text-slate-300">baseline-vllm</span> deployment using the same model, topology and benchmark profile. “base” is that baseline-vLLM result; delta is (Guide − baseline) / baseline.</p></div>
+        <div><h2 className="flex items-center gap-2 text-sm font-semibold"><FileText className="h-4 w-4 text-emerald-300" />Baseline comparison</h2><p className="mt-1 text-[11px] text-slate-500">Each Guide is compared with its explicitly selected baseline using the same model, decode topology and benchmark profile. Direct vLLM bypasses Router; Router-neutral keeps EPP/Envoy with a random endpoint picker; optimized-baseline enables the official prefix-cache/load-aware profile. Delta is (Guide − baseline) / baseline.</p></div>
         <div className="overflow-auto border border-slate-800 bg-slate-950/40">
             <table className="w-full min-w-[720px] border-collapse text-xs">
                 <thead>
@@ -400,6 +409,7 @@ function ComparisonTable({ report }) {
                     {comparisons.map((row) => <tr key={row.guide_case_id} className="border-b border-slate-900 last:border-0">
                         <td className="p-3 align-top">
                             <p className="text-slate-200">{row.guide}</p>
+                            {row.baseline_type && <p className="mt-0.5 text-[10px] text-emerald-300">vs {comparisonName(row.baseline_type)}</p>}
                             <p className="mt-0.5 font-mono text-[10px] text-slate-500">{row.workload_id}</p>
                         </td>
                         {METRIC_FIELDS.filter((field) => field.key !== "benchmark_time_seconds").map((field) => {
@@ -428,6 +438,19 @@ function PerformanceRanking({ benchmarks }) {
 function ComparisonEmptyState({ benchmarks }) {
     if (benchmarks.length > 1) return null;
     return <div className="rounded-2xl border border-amber-500/20 bg-amber-500/5 p-5"><p className="text-sm font-semibold text-amber-200">Comparison is incomplete</p><p className="mt-2 text-xs leading-5 text-slate-400">Only {benchmarks.length} case has benchmark metrics. Queued or failed cases are not ranked, and baseline-versus-Guide deltas appear only after both linked cases succeed.</p></div>;
+}
+
+function RequestPathSummary({ benchmarks }) {
+    if (!benchmarks.length) return null;
+    return <section className="rounded-xl border border-slate-800 bg-[#090e18] p-4">
+        <h2 className="flex items-center gap-2 text-sm font-semibold"><Network className="h-4 w-4 text-cyan-300" />Benchmark request path</h2>
+        <div className="mt-3 grid gap-2 md:grid-cols-2 xl:grid-cols-3">
+            {benchmarks.map((item) => <div key={item.id} className="rounded-lg border border-slate-800 bg-slate-950/60 p-3">
+                <div className="flex items-center justify-between gap-2"><span className="truncate text-xs text-slate-200">{item.guide || item.name}</span><span className={`rounded border px-2 py-0.5 text-[9px] ${item.endpointKind === "routed" ? "border-cyan-500/30 bg-cyan-500/10 text-cyan-200" : "border-amber-500/30 bg-amber-500/10 text-amber-200"}`}>{item.endpointKind === "routed" ? "EPP / Envoy routed" : "Direct model server"}</span></div>
+                <p className="mt-2 text-[10px] text-slate-500">{item.endpointKind === "routed" ? "Benchmark traffic enters through the llm-d Router." : "Benchmark traffic bypasses Router and targets vLLM directly."}</p>
+            </div>)}
+        </div>
+    </section>;
 }
 
 function DeploymentTopology({ cases, benchmarks }) {
@@ -639,6 +662,7 @@ export default function OptimizationEvaluationDetails({ onNavigate }) {
             {activeSection === "comparison" && <div className="space-y-5"><ComparisonEmptyState benchmarks={benchmarks} /><div className="grid gap-5 2xl:grid-cols-2"><PerformanceRanking benchmarks={benchmarks} /><FrontierChart benchmarks={benchmarks} /></div><ComparisonTable report={details.report} /></div>}
             {activeSection === "system" && <div className="space-y-5"><ResourceSnapshotCharts benchmarks={benchmarks} /><SystemIntelligence benchmarks={benchmarks} /></div>}
             {activeSection === "deployments" && <section className="space-y-4">
+                <RequestPathSummary benchmarks={benchmarks} />
                 <DeploymentTopology cases={cases} benchmarks={benchmarks} />
                 <div className="rounded-2xl border border-slate-800/80 bg-[#090e18] p-4 shadow-xl"><div className="flex flex-col gap-4 xl:flex-row xl:items-center xl:justify-between"><div><h2 className="flex items-center gap-2 text-sm font-semibold"><Server className="h-4 w-4 text-emerald-300" />Deployment cases</h2><p className="mt-1 text-[10px] text-slate-500">Latest attempt per case is shown by default. Retry history means older attempts of the same deployment case.</p></div><div className="flex flex-wrap items-center gap-2">{[["all", "All", cases.length, "text-slate-300"], ["failed", "Failed", caseSummary.failed, "text-red-300"], ["active", "Active", caseSummary.active, "text-cyan-300"], ["ready", "Ready", caseSummary.ready, "text-emerald-300"]].map(([key, label, count, color]) => <button key={key} onClick={() => setCaseStatusFilter(key)} className={`inline-flex h-8 items-center gap-2 rounded-lg border px-3 text-[10px] font-semibold transition ${caseStatusFilter === key ? "border-cyan-500/35 bg-cyan-500/10" : "border-slate-800 bg-slate-950 hover:border-slate-700"} ${color}`}>{label}<span className="rounded bg-black/25 px-1.5 py-0.5">{count}</span></button>)}<button title={showCaseHistory ? "Hide older retry attempts and keep only the latest attempt" : "Include older retry attempts for each deployment case"} onClick={() => setShowCaseHistory((current) => !current)} className={`h-8 rounded-lg border px-3 text-[10px] ${showCaseHistory ? "border-violet-500/35 bg-violet-500/10 text-violet-200" : "border-slate-800 bg-slate-950 text-slate-400"}`}>{showCaseHistory ? "Hide older retry attempts" : "Show retry history"}</button></div></div>{caseSummary.failed > 0 && <button onClick={() => setCaseStatusFilter("failed")} className="mt-4 flex w-full items-center gap-3 rounded-xl border border-red-500/35 bg-gradient-to-r from-red-950/40 to-red-500/5 p-3 text-left"><span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-red-500/15 text-red-300"><AlertTriangle className="h-5 w-5" /></span><span className="min-w-0 flex-1"><span className="block text-xs font-bold text-red-200">{caseSummary.failed} deployment case{caseSummary.failed === 1 ? " requires" : "s require"} attention</span><span className="mt-0.5 block text-[10px] text-red-300/65">Filter failed cases to inspect errors, logs, and retry actions.</span></span><ChevronRight className="h-4 w-4 text-red-300" /></button>}</div>
                 {visibleCases.length ? pagedCases.map((item) => {

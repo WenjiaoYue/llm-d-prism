@@ -6,7 +6,8 @@ from unittest.mock import AsyncMock
 import pytest
 
 from llm_d_bench.deploy.providers.configuration_manifest import ConfigurationManifestAdapter
-from llm_d_bench.deploy.providers.guide_adapter import GuideDeploymentArtifact
+from llm_d_bench.deploy.providers.guide_adapter import GuideDefinition, GuideDeploymentArtifact
+import llm_d_bench.deploy.providers.configuration_manifest as configuration_manifest
 
 
 class _Runner:
@@ -17,6 +18,33 @@ class _Runner:
     async def __call__(self, command: list[str]) -> tuple[int, str, str]:
         self.commands.append(command)
         return 0, "ok", ""
+
+
+class _RoutedDelegate:
+    published_manifest_lifecycle = True
+
+    def __init__(self) -> None:
+        self.router_installs: list[str] = []
+
+    async def install_published_router(self, artifact, context) -> None:
+        self.router_installs.append(context["namespace"])
+
+
+@pytest.mark.asyncio
+async def test_target_node_does_not_read_kustomize_directory_as_manifest(monkeypatch, tmp_path: Path):
+    overlay = tmp_path / "overlay"
+    overlay.mkdir()
+    delegate = AsyncMock()
+    delegate.render.return_value = GuideDeploymentArtifact(
+        guide_id="optimized-baseline", artifact_hash="hash", manifest_ref=str(overlay)
+    )
+    adapter = ConfigurationManifestAdapter(delegate, _Runner(), "llm-d-bench-", 30, tmp_path)
+    definition = GuideDefinition("optimized-baseline", "source", "hash", "supported")
+    monkeypatch.setattr(configuration_manifest, "configured_target_node", lambda: "smc-19")
+
+    artifact = await adapter.render(definition, {})
+
+    assert artifact.manifest_ref == str(overlay)
 
 
 @pytest.mark.asyncio
@@ -85,3 +113,29 @@ async def test_pd_manifest_uses_delegate_for_router_lifecycle(tmp_path: Path):
     delegate.stop.assert_awaited_once_with(context, artifact)
     delegate.cleanup.assert_awaited_once_with(context, artifact, force=True)
     assert all(command[:2] != ["kubectl", "apply"] for command in runner.commands)
+
+
+@pytest.mark.asyncio
+async def test_optimized_manifest_installs_router_then_applies_exact_model_manifest(tmp_path: Path):
+    manifest = tmp_path / "manifest.yaml"
+    manifest.write_text("kind: Deployment\n", encoding="utf-8")
+    artifact = GuideDeploymentArtifact(
+        guide_id="optimized-baseline",
+        artifact_hash="hash",
+        manifest_ref=str(manifest),
+        deployment_contract={
+            "readinessDeployments": ["optimized-baseline-xpu-vllm-decode"],
+            "endpoint": {"protocol": "http", "serviceName": "optimized-baseline-modelserver", "port": 8000},
+        },
+    )
+    runner = _Runner()
+    delegate = _RoutedDelegate()
+    adapter = ConfigurationManifestAdapter(delegate, runner, "llm-d-bench-", 30, tmp_path)
+
+    result = await adapter.deploy(artifact, {"namespace": "llm-d-bench-run"})
+
+    assert delegate.router_installs == ["llm-d-bench-run"]
+    assert runner.commands[-1] == [
+        "kubectl", "apply", "--namespace", "llm-d-bench-run", "--filename", str(manifest)
+    ]
+    assert result["namespace"] == "llm-d-bench-run"

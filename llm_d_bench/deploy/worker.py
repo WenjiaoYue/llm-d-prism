@@ -128,8 +128,6 @@ class DeploymentRunWorker:
             if not isinstance(result, Exception)
         }
         refreshed = {**preserved, **refreshed}
-        for execution in refreshed.values():
-            self._store.save_execution(execution)
         async with self._refresh_locks.setdefault(run_id, asyncio.Lock()):
             current_run = self._store.get_run(run_id)
             if current_run is None:
@@ -138,6 +136,15 @@ class DeploymentRunWorker:
                 execution = refreshed.get(case.id)
                 if execution is None:
                     continue
+                latest_execution = self._store.get_execution(execution.execution_id)
+                if (
+                    latest_execution is not None
+                    and latest_execution.status in {DeploymentStatus.CLEANED, DeploymentStatus.CLEANED_UP}
+                    and execution.status not in {DeploymentStatus.CLEANED, DeploymentStatus.CLEANED_UP}
+                ):
+                    execution = latest_execution
+                    refreshed[case.id] = execution
+                self._store.save_execution(execution)
                 self._apply_refreshed_status(case, execution.status)
             self._aggregate(current_run)
             self._store.save_run(current_run)
@@ -186,6 +193,7 @@ class DeploymentRunWorker:
         elif cleaned.status == DeploymentStatus.CLEANED_UP:
             case.status = DeploymentCaseStatus.CLEANED_UP
         self._aggregate(run)
+        self._store.save_run(run)
         return case, cleaned
 
     async def restart_case(self, run_id: str, case_id: str):
@@ -228,7 +236,7 @@ class DeploymentRunWorker:
 
     def _case_execution(self, run_id: str, case_id: str):
         run = self._store.get_run(run_id)
-        case = self._store.get_case(run_id, case_id)
+        case = next((item for item in run.cases if item.id == case_id), None) if run is not None else None
         if run is None or case is None:
             raise ValueError("deployment case not found")
         if case.execution_id is None:

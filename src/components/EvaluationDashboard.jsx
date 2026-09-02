@@ -124,6 +124,14 @@ function artifactDetails(artifact) {
     };
 }
 
+function comparisonName(type) {
+    return {
+        'direct-vllm': 'Prism plain vLLM reference',
+        'router-neutral': 'Prism neutral-router reference',
+        'optimized-baseline': 'llm-d optimized-baseline Guide',
+    }[type] || type;
+}
+
 function caseDetails(item) {
     const configuration = item?.configuration || item?.spec || {};
     const embedded = item?.deployment_configuration || {};
@@ -131,7 +139,7 @@ function caseDetails(item) {
     const decode = content.decode || content.serving || {};
     const prefill = content.prefill || {};
     const guide = item?.kind === "baseline"
-        ? "baseline-vllm"
+        ? comparisonName(item.baseline_type || "direct-vllm")
         : configuration.guide || embedded.provider_ref || "Guide";
     const model = configuration.model || content.model?.name || "Unknown model";
     const decodeReplicas = configuration.decode_replicas ?? configuration.replicas ?? decode.replicaCount;
@@ -228,6 +236,7 @@ export default function EvaluationDashboard({ onNavigate }) {
     const [mode, setMode] = useState("deploy");
     const [name, setName] = useState("Evaluation");
     const [benchmark, setBenchmark] = useState({ harness: "inference-perf", workload: "sanity_random.yaml", parallelism: 1, wait_timeout_seconds: 7200 });
+    const [baselineTypes, setBaselineTypes] = useState([]);
     const [targetId, setTargetId] = useState("");
     const [endpointSource, setEndpointSource] = useState("discovered");
     const [customEndpoint, setCustomEndpoint] = useState("");
@@ -247,6 +256,20 @@ export default function EvaluationDashboard({ onNavigate }) {
     const selectedArtifactObjects = artifacts.filter((artifact) => selectedArtifacts.includes(artifact.artifact_id));
     const selectedClusterSessions = [...new Set(selectedArtifactObjects.map((artifact) => artifact.deployable_configuration?.provenance?.cluster_ref?.session_id).filter(Boolean))];
     const selectedClusterNames = [...new Set(selectedArtifactObjects.map((artifact) => artifactDetails(artifact).cluster).filter(Boolean))];
+    const selectedGuides = [...new Set(selectedArtifactObjects.map((artifact) => artifact.deployable_configuration?.provider_ref).filter(Boolean))];
+    const selectedReplicaCounts = selectedArtifactObjects.map((artifact) => Number(
+        artifact.deployable_configuration?.content?.decode?.replicaCount
+        ?? artifact.deployable_configuration?.content?.serving?.replicaCount
+        ?? 0
+    ));
+    const needsOfficialComparison = selectedGuides.some((guide) => ['pd-disaggregation', 'tiered-prefix-cache'].includes(guide));
+    const onlyOptimizedBaseline = selectedGuides.length === 1 && selectedGuides[0] === 'optimized-baseline';
+    const neutralReferenceApplicable = onlyOptimizedBaseline && selectedReplicaCounts.some((count) => count >= 2);
+    const effectiveBaselineTypes = baselineTypes.filter((baseline) => (
+        baseline === 'direct-vllm'
+        || (baseline === 'optimized-baseline' && needsOfficialComparison)
+        || (baseline === 'router-neutral' && neutralReferenceApplicable)
+    ));
 
     const loadAll = async ({ quiet = false } = {}) => {
         if (!quiet) setLoading(true);
@@ -315,6 +338,8 @@ export default function EvaluationDashboard({ onNavigate }) {
                     configuration_artifact_id: plan.configuration_artifact_id || artifact.artifact_id,
                     benchmark: { ...plan.benchmark, parallelism: Number(plan.benchmark?.parallelism || 1) },
                     include_baseline: plan.include_baseline !== false,
+                    baseline_type: plan.baseline_type || "direct-vllm",
+                    baseline_types: plan.baseline_types || (plan.include_baseline === false ? [] : [plan.baseline_type || "direct-vllm"]),
                     preserve_deployment: plan.preserve_deployment === true,
                 })),
             }),
@@ -384,6 +409,10 @@ export default function EvaluationDashboard({ onNavigate }) {
     const clearFilters = () => { setStatusFilter(""); setSearchInput(""); setModeFilters(new Set()); setWorkloadFilters(new Set()); };
 
     const toggleArtifact = (artifactId) => setSelectedArtifacts((current) => current.includes(artifactId) ? current.filter((id) => id !== artifactId) : [...current, artifactId]);
+    const toggleBaseline = (baseline) => setBaselineTypes((current) => current.includes(baseline)
+        ? current.filter((item) => item !== baseline)
+        : [...current, baseline]);
+    const applyRecommendedComparison = () => setBaselineTypes(needsOfficialComparison ? ['optimized-baseline'] : []);
 
     const inspectArtifact = async (artifactId) => {
         if (!artifactId) return;
@@ -445,6 +474,7 @@ export default function EvaluationDashboard({ onNavigate }) {
             name,
             runtime: defaultRuntime,
             workloads: [],
+            baseline_types: effectiveBaselineTypes,
             preserve_deployment: preserveDeployment,
             created_at: new Date().toISOString(),
         }));
@@ -469,7 +499,9 @@ export default function EvaluationDashboard({ onNavigate }) {
                             id: `configuration-${index + 1}`,
                             configuration_artifact_id: artifactId,
                             benchmark: { ...benchmark, parallelism: Number(benchmark.parallelism) },
-                            include_baseline: false,
+                            include_baseline: effectiveBaselineTypes.length > 0,
+                            baseline_type: effectiveBaselineTypes[0] || "direct-vllm",
+                            baseline_types: effectiveBaselineTypes,
                             preserve_deployment: preserveDeployment,
                         })),
                     }),
@@ -562,6 +594,7 @@ export default function EvaluationDashboard({ onNavigate }) {
                     <section className="rounded-xl border border-slate-800/80 bg-[#0a0f1b]/80 p-3">
                         <div className="mb-3 flex items-center gap-2.5"><span className="flex h-6 w-6 items-center justify-center rounded-md border border-emerald-500/25 bg-emerald-500/10 text-[9px] font-black text-emerald-300">02</span><div><h3 className="text-xs font-bold">Benchmark traffic</h3><p className="text-[9px] text-slate-500">These settings define only the traffic sent to each configuration.</p></div></div>
                         <div className="grid gap-3 md:grid-cols-2 lg:grid-cols-4"><label className="text-xs text-slate-400">Task name<input className={inputClass} value={name} onChange={(event) => setName(event.target.value)} /></label><label className="text-xs text-slate-400">Benchmark runner<select className={inputClass} value={benchmark.harness} onChange={(event) => setBenchmark((current) => ({ ...current, harness: event.target.value }))}><option>inference-perf</option><option>guidellm</option><option>vllm-benchmark</option></select></label><div><label className="text-xs text-slate-400">Traffic profile<input className={inputClass} value={benchmark.workload} onChange={(event) => setBenchmark((current) => ({ ...current, workload: event.target.value }))} /></label><button onClick={() => setWorkloadExpanded((current) => !current)} className="mt-1 inline-flex items-center gap-1 text-[9px] text-cyan-300"><FileCode2 className="h-3 w-3" />{workloadExpanded ? "Hide traffic details" : "View traffic details"}</button></div><label className="text-xs text-slate-400">Traffic workers<input type="number" min="1" max="32" className={inputClass} value={benchmark.parallelism} onChange={(event) => setBenchmark((current) => ({ ...current, parallelism: event.target.value }))} /></label></div>{workloadExpanded && <div className="mt-3 grid gap-3 rounded-xl border border-slate-700 bg-black/20 p-3 lg:grid-cols-[260px_1fr]"><div><h4 className="text-xs font-semibold text-slate-200">Traffic generation profile</h4><p className="mt-2 text-[10px] leading-5 text-slate-500">This server-side YAML tells the benchmark runner how to generate traffic: request rate and duration, prompt/output token distributions, streaming behavior, timeouts, and report detail. It never changes the deployed model service.</p><p className="mt-2 text-[10px] text-amber-300">The filename must already exist in the benchmark environment. Editing this preview does not upload a new traffic profile.</p></div><pre className="max-h-52 overflow-auto rounded-lg border border-slate-800 bg-slate-950 p-3 font-mono text-[9px] leading-4 text-slate-400">{benchmark.workload === "sanity_random.yaml" ? DEFAULT_WORKLOAD_YAML : `# Preview is unavailable for ${benchmark.workload}.\n# The selected file is resolved by llm-d-benchmark at run time.`}</pre></div>}
+                        {mode === "deploy" && <div className="mt-3 rounded-lg border border-slate-800 bg-slate-950/45 p-3"><div className="flex items-center justify-between gap-3"><div><p className="text-xs font-semibold text-slate-300">Comparison plan</p><p className="mt-0.5 text-[9px] text-slate-600">Based on the selected Guide configuration{selectedGuides.length === 1 ? `: ${selectedGuides[0]}` : 's'}.</p></div><button type="button" disabled={!selectedArtifacts.length} onClick={applyRecommendedComparison} className="border border-emerald-500/30 px-2 py-1 text-[9px] text-emerald-300 disabled:opacity-30">Use recommended</button></div>{needsOfficialComparison ? <label className={`mt-2 flex cursor-pointer items-start gap-2 rounded-lg border p-3 ${baselineTypes.includes('optimized-baseline') ? "border-emerald-500/40 bg-emerald-500/10" : "border-slate-800"}`}><input type="checkbox" checked={baselineTypes.includes('optimized-baseline')} onChange={() => toggleBaseline('optimized-baseline')} className="mt-0.5 accent-emerald-400" /><span><span className="flex items-center gap-2 text-[11px] font-semibold text-slate-200">llm-d optimized-baseline Guide <span className="border border-emerald-500/30 px-1 py-0.5 text-[8px] uppercase text-emerald-300">Recommended official comparison</span></span><span className="mt-1 block text-[9px] text-slate-500">Both candidate and comparison use llm-d Router. Recommended for P/D and tiered-cache evaluations.</span></span></label> : selectedArtifacts.length ? <div className="mt-2 rounded-lg border border-cyan-500/20 bg-cyan-500/5 p-3 text-[10px] text-slate-400">{onlyOptimizedBaseline ? 'The selected candidate is already the llm-d optimized-baseline Guide. No separate official baseline is required.' : 'No single official comparison is defined for this mixed selection. Absolute candidate results will still be compared.'}</div> : <div className="mt-2 rounded-lg border border-slate-800 p-3 text-[10px] text-slate-500">Select one or more deployment configurations to receive a comparison recommendation.</div>}<details className="mt-2 rounded-lg border border-amber-500/20 bg-amber-500/5 p-2.5"><summary className="cursor-pointer text-[10px] font-semibold text-amber-200">Optional Prism experimental references</summary><p className="mt-2 text-[9px] leading-4 text-slate-500">Not official llm-d Guides. Use for exploratory context only; they may change more than one architectural variable.</p><div className="mt-2 grid gap-2 md:grid-cols-2"><label className={`flex cursor-pointer items-start gap-2 rounded border p-2 ${baselineTypes.includes('direct-vllm') ? "border-amber-500/40 bg-amber-500/10" : "border-slate-800"}`}><input type="checkbox" checked={baselineTypes.includes('direct-vllm')} onChange={() => toggleBaseline('direct-vllm')} className="mt-0.5 accent-amber-400" /><span><span className="block text-[10px] text-slate-200">Prism plain vLLM reference</span><span className="text-[9px] text-slate-500">Prism-generated, no Router; broad end-to-end reference.</span></span></label>{onlyOptimizedBaseline && <label className={`flex items-start gap-2 rounded border p-2 ${!neutralReferenceApplicable ? "cursor-not-allowed border-slate-800 opacity-45" : baselineTypes.includes('router-neutral') ? "cursor-pointer border-amber-500/40 bg-amber-500/10" : "cursor-pointer border-slate-800"}`}><input type="checkbox" disabled={!neutralReferenceApplicable} checked={baselineTypes.includes('router-neutral')} onChange={() => toggleBaseline('router-neutral')} className="mt-0.5 accent-amber-400" /><span><span className="block text-[10px] text-slate-200">Prism neutral-router reference</span><span className="text-[9px] text-slate-500">EPP/Envoy + random-picker; {!neutralReferenceApplicable ? 'requires a selected optimized-baseline configuration with at least 2 replicas.' : 'isolates routing-policy effects.'}</span></span></label>}</div></details>{!baselineTypes.length && <p className="mt-2 text-[9px] text-slate-500">No comparison selected — absolute candidate metrics only.</p>}</div>}
                     </section>
 
                     <div className="sticky -bottom-4 z-20 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-700/70 bg-[#090e18]/95 p-2.5 shadow-[0_-10px_30px_rgba(2,6,23,.6)] backdrop-blur-xl"><div className="flex items-center gap-2"><span className={`h-2 w-2 rounded-full ${mode === "deploy" ? selectedArtifacts.length && selectedClusterSessions.length === 1 ? "bg-emerald-400 shadow-[0_0_8px_#34d399]" : "bg-amber-400" : targetId || customEndpoint ? "bg-emerald-400 shadow-[0_0_8px_#34d399]" : "bg-amber-400"}`} /><p className="text-[10px] text-slate-400">{mode === "deploy" ? `${selectedArtifacts.length} configuration${selectedArtifacts.length === 1 ? "" : "s"} selected` : endpointSource === "url" ? customEndpoint || "Enter an endpoint URL" : targetId ? "Endpoint ready" : "Select an endpoint"}</p></div><div className="flex gap-2"><button onClick={() => setIsNewTaskOpen(false)} className="h-8 rounded-md border border-slate-700 px-3 text-[10px] text-slate-300 hover:bg-slate-800">Cancel</button><button disabled={busy || (mode === "deploy" ? !selectedArtifacts.length || selectedClusterSessions.length !== 1 : endpointSource === "url" ? !customEndpoint : !targetId)} onClick={createTask} className="inline-flex h-8 items-center gap-1.5 rounded-md bg-gradient-to-r from-cyan-400 to-blue-500 px-4 text-[10px] font-bold text-slate-950 shadow-[0_6px_18px_rgba(34,211,238,.16)] hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-40">{busy ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}Launch evaluation</button></div></div>
