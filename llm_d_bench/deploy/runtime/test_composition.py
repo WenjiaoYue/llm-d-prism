@@ -12,6 +12,8 @@ from llm_d_bench.deploy.runtime.composition import (
     RestrictedKubectlRunner,
     RuntimeConfigurationError,
     RuntimeEnvironment,
+    _build_precise_prefix_cache_routing_provider,
+    _build_tiered_prefix_cache_provider,
 )
 
 
@@ -58,9 +60,46 @@ def test_runtime_rejects_relative_executable_override(tmp_path: Path):
         RuntimeEnvironment.from_environment(environment)
 
 
+def test_tiered_prefix_cache_provider_registers_all_upstream_xpu_variants(tmp_path: Path):
+    environment, _ = _environment(tmp_path)
+    runtime = RuntimeEnvironment.from_environment(environment)
+
+    adapter = _build_tiered_prefix_cache_provider(runtime)
+
+    assert set(adapter._descriptor.variants) == {
+        "base", "native/cpu/base", "lmcache-connector/cpu/base",
+    }
+    assert adapter._descriptor.variants["lmcache-connector/cpu/base"].name == "base"
+    assert adapter._descriptor.variants["lmcache-connector/cpu/base"].parent.name == "cpu"
+    # Native OffloadingConnector stays the recommended default; LMCache is opt-in.
+    assert adapter._descriptor.default_variant == "native/cpu/base"
+
+
 def test_existing_model_secret_requires_namespace_and_name():
     with pytest.raises(ValidationError, match="sourceNamespace and sourceName"):
         ModelSecretConfiguration(mode="existing-secret")
+
+
+def test_model_secret_defaults_to_no_credential():
+    assert ModelSecretConfiguration().mode == "none"
+
+
+def test_precise_prefix_cache_routing_provider_registers_modelserver_render_and_baseline(tmp_path: Path):
+    environment, _ = _environment(tmp_path)
+    runtime = RuntimeEnvironment.from_environment(environment)
+
+    adapter = _build_precise_prefix_cache_routing_provider(runtime)
+
+    # _environment()'s fixture guides/ tree has no nested llm-d/ subdirectory, so the
+    # provider's guide_root fallback resolves directly to manifest_root (same fallback
+    # tiered-prefix-cache's builder uses).
+    guide_root = runtime.manifest_root
+    assert adapter._modelserver_source == guide_root / "guides/precise-prefix-cache-routing/modelserver/xpu/vllm"
+    assert adapter._render_source == guide_root / "guides/precise-prefix-cache-routing/render"
+    assert adapter._baseline_source.name == "baseline"
+    assert adapter._baseline_source.is_dir()
+    assert adapter._router_values == guide_root / "guides/precise-prefix-cache-routing/router/precise-prefix-cache-routing.values.yaml"
+    assert adapter.discover().guide_id == "precise-prefix-cache-routing"
 
     configured = ModelSecretConfiguration(
         mode="existing-secret", sourceNamespace="model-secrets", sourceName="huggingface"

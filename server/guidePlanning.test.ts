@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { planDocuments } from './guidePlanning.ts';
+import { applyCustomPatches, planDocuments } from './guidePlanning.ts';
 
 function deployment(role: 'prefill' | 'decode', replicas: number, tp: number) {
     return {
@@ -74,4 +74,133 @@ test('PD planning reports prefill and decode tensor parallel sizes independently
     assert.equal(decode.spec.template.spec.initContainers[0].image, 'ghcr.io/llm-d/llm-d-router-disagg-sidecar:v0.9.0');
     assert.equal(decode.spec.template.spec.initContainers[0].imagePullPolicy, 'IfNotPresent');
     assert.ok(decode.spec.template.spec.initContainers[0].args.includes('--vllm-port=8200'));
+});
+
+test('planning makes the Hugging Face token optional for public models', () => {
+    const modelDeployment: any = deployment('decode', 1, 1);
+    modelDeployment.spec.template.spec.containers[0].env = [{
+        name: 'HF_TOKEN',
+        valueFrom: { secretKeyRef: { name: 'llm-d-hf-token', key: 'HF_TOKEN' } },
+    }];
+
+    const result = planDocuments(
+        [modelDeployment, claim('decode', 1)],
+        'Qwen/Qwen3-0.6B',
+        { cpu: { logicalCores: 128 }, memoryGiB: 512, accelerator: { model: 'B60', count: 1 } },
+        {
+            accelerator: { model: 'B60', count: 1, devices: [] },
+            allocatable: { cpu: 128, memoryGiB: 512, accelerators: {} },
+            deviceClasses: ['gpu.intel.com'],
+            preflightPassed: true,
+        },
+        { guide: 'optimized-baseline', replicas: 1, tensorParallelSize: 1 },
+    );
+
+    const secretKeyRef = result.documents[0].spec.template.spec.containers[0].env[0].valueFrom.secretKeyRef;
+    assert.equal(secretKeyRef.optional, true);
+});
+
+function claimWithNamedRequests(name: string, requests: Array<{ name: string; count: number }>) {
+    return {
+        apiVersion: 'resource.k8s.io/v1',
+        kind: 'ResourceClaimTemplate',
+        metadata: { name },
+        spec: { spec: { devices: { requests: requests.map((request) => ({ name: request.name, exactly: { deviceClassName: 'gpu.intel.com', count: request.count } })) } } },
+    };
+}
+
+test('applyCustomPatches merges an uploaded patch into the matching resource by kind+name', () => {
+    const documents = [claimWithNamedRequests('pd-decode-claim', [{ name: 'xpu', count: 4 }])];
+    const errors: string[] = [];
+    const warnings: string[] = [];
+
+    const patchYaml = `
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaimTemplate
+metadata:
+  name: pd-decode-claim
+spec:
+  spec:
+    devices:
+      requests:
+        - name: rdma-nic
+          exactly:
+            deviceClassName: rdma.intel.com
+            count: 2
+`;
+    const applied = applyCustomPatches(documents, [{ path: 'patch-rdma.yaml', content: patchYaml }], errors, warnings);
+
+    assert.deepEqual(errors, []);
+    assert.equal(applied.length, 1);
+    assert.equal(applied[0].action, 'merged');
+    const requests = documents[0].spec.spec.devices.requests;
+    assert.equal(requests.length, 2);
+    assert.deepEqual(requests.find((request) => request.name === 'xpu')?.exactly, { deviceClassName: 'gpu.intel.com', count: 4 });
+    assert.deepEqual(requests.find((request) => request.name === 'rdma-nic')?.exactly, { deviceClassName: 'rdma.intel.com', count: 2 });
+});
+
+test('applyCustomPatches appends a new resource with a warning when nothing matches', () => {
+    const documents: unknown[] = [claimWithNamedRequests('pd-decode-claim', [{ name: 'xpu', count: 4 }])];
+    const errors: string[] = [];
+    const warnings: string[] = [];
+
+    const patchYaml = `
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: extra-config
+data:
+  foo: bar
+`;
+    const applied = applyCustomPatches(documents, [{ path: 'extra.yaml', content: patchYaml }], errors, warnings);
+
+    assert.deepEqual(errors, []);
+    assert.equal(applied.length, 1);
+    assert.equal(applied[0].action, 'appended');
+    assert.ok(warnings.some((message) => message.includes('did not match an existing resource')));
+    assert.equal(documents.length, 2);
+    assert.equal((documents[1] as { metadata: { name: string } }).metadata.name, 'extra-config');
+});
+
+test('applyCustomPatches reports a clear error for an ambiguous unnamed patch target', () => {
+    const documents = [
+        claimWithNamedRequests('pd-decode-claim', [{ name: 'xpu', count: 4 }]),
+        claimWithNamedRequests('pd-prefill-claim', [{ name: 'xpu', count: 4 }]),
+    ];
+    const errors: string[] = [];
+    const warnings: string[] = [];
+
+    const patchYaml = `
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaimTemplate
+spec:
+  spec:
+    devices:
+      requests:
+        - name: rdma-nic
+          exactly:
+            deviceClassName: rdma.intel.com
+            count: 2
+`;
+    const applied = applyCustomPatches(documents, [{ path: 'ambiguous.yaml', content: patchYaml }], errors, warnings);
+
+    assert.equal(applied.length, 0);
+    assert.ok(errors.some((message) => message.includes('without metadata.name')));
+    // Neither claim was mutated.
+    assert.equal(documents[0].spec.spec.devices.requests.length, 1);
+    assert.equal(documents[1].spec.spec.devices.requests.length, 1);
+});
+
+test('applyCustomPatches is a no-op that changes nothing when no patches are provided', () => {
+    const documents = [claimWithNamedRequests('pd-decode-claim', [{ name: 'xpu', count: 4 }])];
+    const snapshot = JSON.stringify(documents);
+    const errors: string[] = [];
+    const warnings: string[] = [];
+
+    const applied = applyCustomPatches(documents, [], errors, warnings);
+
+    assert.deepEqual(applied, []);
+    assert.deepEqual(errors, []);
+    assert.deepEqual(warnings, []);
+    assert.equal(JSON.stringify(documents), snapshot);
 });

@@ -71,6 +71,16 @@ function githubContentUrl(repository: string, manifestPath: string, ref: string)
 }
 
 async function loadGuidePaths(): Promise<{ paths: string[]; commit: string; localRoot?: string }> {
+    const configuredRoot = process.env.LLM_D_ROOT ? path.resolve(process.env.LLM_D_ROOT) : '';
+    if (configuredRoot && fs.existsSync(path.join(configuredRoot, 'guides'))) {
+        const commit = commandOutput('git', ['-C', configuredRoot, 'rev-parse', 'HEAD']);
+        const paths = commandOutput('git', ['-C', configuredRoot, 'ls-files', 'guides'])
+            .split('\n')
+            .filter((item) => /^guides\/[^/]+\/modelserver\/.+\.ya?ml$/i.test(item));
+        if (/^[0-9a-f]{40}$/.test(commit) && paths.length) {
+            return { paths, commit, localRoot: configuredRoot };
+        }
+    }
     try {
         const url = `${GITHUB_API}/repos/${GITHUB_REPOSITORY}/git/trees/${encodeURIComponent(GITHUB_REF)}?recursive=1`;
         let payload: JsonRecord;
@@ -360,6 +370,133 @@ function setArgument(args: any[], name: string, value: number): void {
 
 const PD_ROUTING_PROXY_IMAGE = 'ghcr.io/llm-d/llm-d-router-disagg-sidecar:v0.9.0';
 
+// --- User-supplied custom patches -------------------------------------------------
+//
+// Some topologies (e.g. a hand-built RDMA dual-rail overlay) are not expressed by any
+// override this planner already understands, and are not published as a checked-in Guide
+// overlay either. Rather than growing planDocuments' override surface indefinitely, a user
+// can attach one or more small Kubernetes-style YAML patch documents to a single plan
+// request. Patches are applied only to the in-memory `documents` array produced for that
+// one request/response, are never written to disk or cached, and are never merged into the
+// Guide catalog. Other guides, other plan requests, and Evaluation runs that do not
+// themselves attach customPatches are therefore completely unaffected by this feature.
+const MAX_CUSTOM_PATCH_FILES = 20;
+const MAX_CUSTOM_PATCH_BYTES = 262_144; // 256 KiB per file, generous for a hand-written overlay
+
+type CustomPatchInput = { path?: unknown; content?: unknown };
+export type AppliedCustomPatch = { path: string; kind: string; name: string | null; action: 'merged' | 'appended' };
+
+function isPlainObject(value: unknown): value is JsonRecord {
+    return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function mergeArrayByName(target: any[], patch: any[]): any[] {
+    const targetHasNames = target.every((item) => isPlainObject(item) && typeof item.name === 'string');
+    const patchHasNames = patch.every((item) => isPlainObject(item) && typeof item.name === 'string');
+    // Without a shared "name" merge key on both sides (the convention Kubernetes strategic
+    // merge patch itself uses for containers/env/volumes/ports/device requests/...) there is
+    // no safe way to align entries positionally, so the patch's array simply replaces the
+    // guide's array — the same fallback JSON merge patch (RFC 7386) uses for arrays.
+    if (!targetHasNames || !patchHasNames) return patch;
+    const merged = target.map((item) => ({ ...item }));
+    for (const patchItem of patch) {
+        const index = merged.findIndex((item) => item.name === patchItem.name);
+        if (index >= 0) merged[index] = deepMergePatch(merged[index], patchItem);
+        else merged.push(patchItem);
+    }
+    return merged;
+}
+
+function deepMergePatch(target: any, patch: any): any {
+    if (Array.isArray(patch)) return Array.isArray(target) ? mergeArrayByName(target, patch) : patch;
+    if (isPlainObject(patch)) {
+        const base: JsonRecord = isPlainObject(target) ? { ...target } : {};
+        for (const [key, value] of Object.entries(patch)) {
+            base[key] = key in base ? deepMergePatch(base[key], value) : value;
+        }
+        return base;
+    }
+    return patch;
+}
+
+function findPatchTargetIndex(documents: any[], patchDocument: JsonRecord, fileLabel: string): number {
+    const kind = String(patchDocument.kind || '');
+    const name = patchDocument.metadata?.name ? String(patchDocument.metadata.name) : null;
+    const candidates = documents
+        .map((document, index) => ({ document, index }))
+        .filter(({ document }) => isPlainObject(document) && document.kind === kind && (!name || document.metadata?.name === name));
+    if (name) return candidates[0]?.index ?? -1;
+    if (candidates.length > 1) {
+        throw Object.assign(new Error(`Custom patch ${fileLabel} targets kind "${kind}" without metadata.name, and the base manifest has ${candidates.length} matching resources. Add metadata.name to disambiguate.`), { status: 400 });
+    }
+    return candidates[0]?.index ?? -1;
+}
+
+/**
+ * Merge user-uploaded patch YAML onto the planned documents for a single plan request.
+ * Mutates `documents` in place and returns what was applied so it can be surfaced back to
+ * the caller (and, downstream, recorded in the resulting configuration artifact's
+ * provenance) for audit/reproducibility. Never touches the shared guide catalog cache or
+ * any file on disk, so it cannot leak into other guides or other Evaluation runs.
+ */
+export function applyCustomPatches(documents: any[], customPatches: CustomPatchInput[], errors: string[], warnings: string[]): AppliedCustomPatch[] {
+    const applied: AppliedCustomPatch[] = [];
+    const files = Array.isArray(customPatches) ? customPatches : [];
+    if (files.length > MAX_CUSTOM_PATCH_FILES) {
+        errors.push(`Too many custom patch files (${files.length}); at most ${MAX_CUSTOM_PATCH_FILES} are allowed per plan request.`);
+        return applied;
+    }
+    for (const patchFile of files) {
+        const fileLabel = String(patchFile?.path || 'uploaded-patch.yaml').trim() || 'uploaded-patch.yaml';
+        const content = String(patchFile?.content || '');
+        if (!content.trim()) continue;
+        if (Buffer.byteLength(content, 'utf8') > MAX_CUSTOM_PATCH_BYTES) {
+            errors.push(`Custom patch ${fileLabel} is larger than the ${MAX_CUSTOM_PATCH_BYTES / 1024} KiB per-file limit.`);
+            continue;
+        }
+        let patchDocuments: any[];
+        try {
+            patchDocuments = [];
+            yaml.loadAll(content, (document) => { if (document) patchDocuments.push(document); });
+        } catch (error) {
+            errors.push(`Custom patch ${fileLabel} could not be parsed as YAML: ${error instanceof Error ? error.message : String(error)}`);
+            continue;
+        }
+        if (!patchDocuments.length) {
+            warnings.push(`Custom patch ${fileLabel} did not contain any YAML documents.`);
+            continue;
+        }
+        for (const patchDocument of patchDocuments) {
+            if (!isPlainObject(patchDocument)) {
+                errors.push(`Custom patch ${fileLabel} contains a document that is not a YAML mapping.`);
+                continue;
+            }
+            if (!patchDocument.kind) {
+                errors.push(`Custom patch ${fileLabel} has a document with no "kind"; it cannot be matched to a base manifest resource.`);
+                continue;
+            }
+            let targetIndex: number;
+            try {
+                targetIndex = findPatchTargetIndex(documents, patchDocument, fileLabel);
+            } catch (error) {
+                errors.push(error instanceof Error ? error.message : String(error));
+                continue;
+            }
+            const kind = String(patchDocument.kind);
+            const name = patchDocument.metadata?.name ? String(patchDocument.metadata.name) : null;
+            if (targetIndex >= 0) {
+                documents[targetIndex] = deepMergePatch(documents[targetIndex], patchDocument);
+                applied.push({ path: fileLabel, kind, name, action: 'merged' });
+            } else {
+                documents.push(patchDocument);
+                warnings.push(`Custom patch ${fileLabel} (${kind}${name ? `/${name}` : ''}) did not match an existing resource in the base manifest; it was added as a new resource.`);
+                applied.push({ path: fileLabel, kind, name, action: 'appended' });
+            }
+        }
+    }
+    return applied;
+}
+
 export function planDocuments(documents: any[], model: string, machine: JsonRecord, cluster: JsonRecord | null, requested: JsonRecord = {}) {
     const patches: JsonRecord[] = [];
     const warnings: string[] = [];
@@ -394,6 +531,12 @@ export function planDocuments(documents: any[], model: string, machine: JsonReco
         errors.push('Shared model path must be an absolute worker-node path without .. segments or newlines.');
     }
     const modelArgument = modelSource === 'shared-path' && modelHostPath ? '/model-cache' : model;
+    // Only genuinely dual-role guides (prefill AND decode as independent workloads) send
+    // role-specific overrides (prefillReplicas/decodeTensorParallelSize/...). Single-role guides
+    // that happen to label their sole Deployment/ResourceClaimTemplate 'decode' or 'prefill' for
+    // other reasons (e.g. tiered-prefix-cache) must still honor the flat replicas/tensorParallelSize
+    // the user actually requested instead of silently falling back to the guide's hardcoded defaults.
+    const isDualRoleGuide = requested.guide === 'pd-disaggregation';
 
     const replace = (container: JsonRecord, key: string | number, value: any, pointer: string, reason: string) => {
         if (container[key] === value) return;
@@ -410,7 +553,7 @@ export function planDocuments(documents: any[], model: string, machine: JsonReco
     documents.forEach((document, documentIndex) => {
         if (document?.kind !== 'ResourceClaimTemplate') return;
         const role = resourceRole(document);
-        const requestedTp = Number(requested[`${role}TensorParallelSize`] || (role === 'serving' ? requested.tensorParallelSize : 0));
+        const requestedTp = Number(requested[`${role}TensorParallelSize`] || ((role === 'serving' || !isDualRoleGuide) ? requested.tensorParallelSize : 0));
         const requests = document.spec?.spec?.devices?.requests || [];
         if (!requests.length) errors.push(`ResourceClaimTemplate ${document.metadata?.name || documentIndex} has no DRA device requests.`);
         for (let requestIndex = 0; requestIndex < requests.length; requestIndex += 1) {
@@ -440,13 +583,38 @@ export function planDocuments(documents: any[], model: string, machine: JsonReco
             value.forEach((item, index) => {
                 if (typeof item === 'string') {
                     let next = item;
+                    // Discrete "--model=X" / "--model-path=X" flag style.
                     next = next.replace(/(--model(?:-path)?(?:=|\s+))[^\s]+/i, `$1${modelArgument}`);
-                    const tpMatch = next.match(/--(?:tensor-parallel-size|tensor_parallel_size|tp_size)(?:=|\s+)(\d+)/i);
-                    if (tpMatch) {
+                    // Heredoc / inline-script style (e.g. `command: [bash, -c]` with a single
+                    // multi-line "exec vllm serve \\\n  <model> \\\n  --flag ..." string): the
+                    // model is a bare positional argument right after "serve", not a --model flag,
+                    // so the regex above never matches it and the guide's hardcoded model/flags
+                    // silently survive even when the user picked a different model/topology.
+                    next = next.replace(/(\bserve\b\s*(?:\\\s*\r?\n\s*)?)([^\s\\]+)/, (match, prefix, token) => (
+                        /^[\w.-]+\/[\w./-]+$/.test(token) ? `${prefix}${modelArgument}` : match
+                    ));
+                    const requestedTp = Number(requested[`${inheritedRole}TensorParallelSize`] || ((inheritedRole === 'serving' || !isDualRoleGuide) ? requested.tensorParallelSize : 0));
+                    const tpPattern = /(--(?:tensor-parallel-size|tensor_parallel_size|tp_size)(?:=|\s+))(\d+)/i;
+                    const tpMatch = next.match(tpPattern);
+                    if (requestedTp > 0) {
+                        if (tpMatch) next = next.replace(tpPattern, `$1${requestedTp}`);
+                        tensorParallelSize = requestedTp;
+                        tensorParallelSizeByRole[inheritedRole] = requestedTp;
+                    } else if (tpMatch) {
                         tensorParallelSize = Number(tpMatch[1]);
                         tensorParallelSizeByRole[inheritedRole] = tensorParallelSize;
                     }
-                    if (next !== item) replace(value, index, next, `${pointer}/${index}`, 'replace guide model');
+                    if (Number(requested.maxModelLen) > 0 && /--max-model-len(?:=|\s+)\d+/i.test(next)) {
+                        next = next.replace(/(--max-model-len(?:=|\s+))\d+/i, `$1${Number(requested.maxModelLen)}`);
+                    }
+                    if (Number(requested.maxNumSeqs) > 0 && /--max-num-seqs?(?:=|\s+)\d+/i.test(next)) {
+                        next = next.replace(/(--max-num-seqs?(?:=|\s+))\d+/i, `$1${Number(requested.maxNumSeqs)}`);
+                    }
+                    if (Number(requested.gpuMemoryUtilization) > 0 && Number(requested.gpuMemoryUtilization) <= 1
+                        && /--gpu-memory-utilization(?:=|\s+)[\d.]+/i.test(next)) {
+                        next = next.replace(/(--gpu-memory-utilization(?:=|\s+))[\d.]+/i, `$1${Number(requested.gpuMemoryUtilization)}`);
+                    }
+                    if (next !== item) replace(value, index, next, `${pointer}/${index}`, 'replace guide model/runtime parameters');
                 } else walk(item, `${pointer}/${index}`, inheritedRole);
             });
             return;
@@ -466,13 +634,18 @@ export function planDocuments(documents: any[], model: string, machine: JsonReco
                 if (container.name === 'modelserver' && requested.runtimeImage) {
                     replace(container, 'image', String(requested.runtimeImage), `${pointer}/spec/template/spec/containers/${containers.indexOf(container)}/image`, 'apply selected runtime image');
                 }
+                if (container.name === 'modelserver' && Array.isArray(container.env)) {
+                    for (const item of container.env) {
+                        if (item?.valueFrom?.secretKeyRef?.name === 'llm-d-hf-token') item.valueFrom.secretKeyRef.optional = true;
+                    }
+                }
                 if (container.name === 'modelserver' && modelHostPath) {
                     const podSpec = value.spec.template?.spec || {};
                     const volumes = Array.isArray(podSpec.volumes) ? podSpec.volumes : [];
                     if (!Array.isArray(podSpec.volumes)) podSpec.volumes = volumes;
                     const existingVolume = volumes.find((item: JsonRecord) => item?.name === 'model-cache');
-                    if (existingVolume) existingVolume.hostPath = { path: modelHostPath, type: 'Directory' };
-                    else volumes.push({ name: 'model-cache', hostPath: { path: modelHostPath, type: 'Directory' } });
+                    if (existingVolume) existingVolume.hostPath = { path: modelHostPath, type: 'DirectoryOrCreate' };
+                    else volumes.push({ name: 'model-cache', hostPath: { path: modelHostPath, type: 'DirectoryOrCreate' } });
                     const mounts = Array.isArray(container.volumeMounts) ? container.volumeMounts : [];
                     if (!Array.isArray(container.volumeMounts)) container.volumeMounts = mounts;
                     if (!mounts.some((item: JsonRecord) => item?.name === 'model-cache')) mounts.push({ name: 'model-cache', mountPath: '/model-cache', readOnly: modelSource === 'shared-path' });
@@ -523,7 +696,7 @@ export function planDocuments(documents: any[], model: string, machine: JsonReco
             acceleratorsPerReplica = Math.max(acceleratorsPerReplica, perReplica);
             cpuPerReplica = Math.max(cpuPerReplica, deploymentCpu);
             memoryPerReplicaGiB = Math.max(memoryPerReplicaGiB, deploymentMemory);
-            const requestedReplicas = Number(requested[`${role}Replicas`] || (role === 'serving' ? requested.replicas : 0));
+            const requestedReplicas = Number(requested[`${role}Replicas`] || ((role === 'serving' || !isDualRoleGuide) ? requested.replicas : 0));
             let capacity = Number.POSITIVE_INFINITY;
             if (availableAccelerators > 0 && perReplica > 0) capacity = Math.min(capacity, Math.floor(availableAccelerators / perReplica));
             const availableCpu = cluster?.allocatable?.cpu || machine.cpu?.logicalCores;
@@ -542,12 +715,19 @@ export function planDocuments(documents: any[], model: string, machine: JsonReco
             if (key === 'model' && typeof child === 'string') replace(value, key, modelArgument, `${pointer}/${key}`, modelHostPath ? 'serve selected shared model directory' : 'replace guide model');
             else if (key === 'llm-d.ai/model' && typeof child === 'string') replace(value, key, model.split('/').pop(), `${pointer}/${key}`, 'update model label');
             else {
-                if (key === 'args' && Array.isArray(child)) {
+                if (key === 'args' && Array.isArray(child) && value.name === 'modelserver') {
+                    // Guides that run the model server via `command: [bash, -c]` pack the whole
+                    // invocation into a single multi-line script string instead of discrete args
+                    // (e.g. tiered-prefix-cache). Model/TP/etc are rewritten in-place inside that
+                    // string by the array-string-item branch below (via the recursive walk(child,
+                    // ...) call), so appending extra flags here would just add inert bash
+                    // positional arguments that vLLM never sees.
+                    const isHeredocScript = child.some((item) => typeof item === 'string' && item.includes('\n'));
                     const modelIndex = child.findIndex((item) => typeof item === 'string' && !item.startsWith('-') && !item.startsWith('.') && /^[\w.-]+\/[\w./-]+$/.test(item));
                     if (modelIndex >= 0) replace(child, modelIndex, modelArgument, `${pointer}/args/${modelIndex}`, modelHostPath ? 'serve selected shared model directory' : 'replace guide model');
                     const role = currentRole;
-                    const requestedTp = Number(requested[`${role}TensorParallelSize`] || (role === 'serving' ? requested.tensorParallelSize : 0));
-                    if (requestedTp > 0) {
+                    const requestedTp = Number(requested[`${role}TensorParallelSize`] || ((role === 'serving' || !isDualRoleGuide) ? requested.tensorParallelSize : 0));
+                    if (requestedTp > 0 && !isHeredocScript) {
                         const tpIndex = child.findIndex((item) => typeof item === 'string' && /^--(?:tensor-parallel-size|tensor_parallel_size)(?:=|$)/.test(item));
                         if (tpIndex >= 0) replace(child, tpIndex, `--tensor-parallel-size=${requestedTp}`, `${pointer}/args/${tpIndex}`, 'apply requested tensor parallel size');
                         else if (requestedTp > 1) {
@@ -557,10 +737,12 @@ export function planDocuments(documents: any[], model: string, machine: JsonReco
                         tensorParallelSize = requestedTp;
                         tensorParallelSizeByRole[role] = requestedTp;
                     }
-                    if (Number(requested.maxModelLen) > 0) setArgument(child, 'max-model-len', Number(requested.maxModelLen));
-                    if (Number(requested.maxNumSeqs) > 0) setArgument(child, 'max-num-seqs', Number(requested.maxNumSeqs));
-                    if (Number(requested.gpuMemoryUtilization) > 0 && Number(requested.gpuMemoryUtilization) <= 1) {
-                        setArgument(child, 'gpu-memory-utilization', Number(requested.gpuMemoryUtilization));
+                    if (!isHeredocScript) {
+                        if (Number(requested.maxModelLen) > 0) setArgument(child, 'max-model-len', Number(requested.maxModelLen));
+                        if (Number(requested.maxNumSeqs) > 0) setArgument(child, 'max-num-seqs', Number(requested.maxNumSeqs));
+                        if (Number(requested.gpuMemoryUtilization) > 0 && Number(requested.gpuMemoryUtilization) <= 1) {
+                            setArgument(child, 'gpu-memory-utilization', Number(requested.gpuMemoryUtilization));
+                        }
                     }
                 }
                 walk(child, `${pointer}/${key.replace(/~/g, '~0').replace(/\//g, '~1')}`, currentRole);
@@ -664,15 +846,20 @@ function deploymentContract(documents: any[], guide: string): JsonRecord {
     };
 }
 
-async function loadManifests(guide: string, accelerator: string, modelServer: string) {
+export async function loadManifests(guide: string, accelerator: string, modelServer: string, requestedVariant = '') {
     const cache = await getCatalog();
     const prefix = `guides/${guide}/modelserver/${accelerator}/${modelServer}/`;
     const matching = cache.paths.filter((item) => item.startsWith(prefix));
     if (!matching.length) throw Object.assign(new Error('No official YAML manifests match the selected guide, accelerator, and model server'), { status: 404 });
     const relative = matching.map((item) => item.slice(prefix.length));
     const roots = relative.filter((item) => !item.includes('/'));
-    const variant = roots.length ? '.' : relative.some((item) => item.startsWith('base/')) ? 'base' : relative[0].split('/')[0];
+    const normalizedVariant = requestedVariant.trim().replace(/^\/+|\/+$/g, '');
+    if (normalizedVariant && (normalizedVariant.split('/').includes('..') || !/^[A-Za-z0-9._/-]+$/.test(normalizedVariant))) {
+        throw Object.assign(new Error('Guide variant path is invalid'), { status: 400 });
+    }
+    const variant = normalizedVariant || (roots.length ? '.' : relative.some((item) => item.startsWith('base/')) ? 'base' : relative[0].split('/')[0]);
     const selected = matching.filter((item) => variant === '.' ? !item.slice(prefix.length).includes('/') : item.startsWith(`${prefix}${variant}/`));
+    if (!selected.length) throw Object.assign(new Error(`No official YAML manifests match Guide variant ${variant}`), { status: 404 });
     const guidePath = variant === '.' ? prefix.slice(0, -1) : `${prefix}${variant}`;
     const files = cache.localRoot
         ? selected.map((manifestPath) => ({
@@ -781,12 +968,12 @@ function loadLocalManifest(source: JsonRecord): ManifestSet {
     };
 }
 
-async function loadSelectedManifests(guide: string, accelerator: string, modelServer: string, source: JsonRecord): Promise<ManifestSet> {
+async function loadSelectedManifests(guide: string, accelerator: string, modelServer: string, source: JsonRecord, variant = ''): Promise<ManifestSet> {
     const mode = String(source.mode || 'official');
     if (mode === 'local') return loadLocalManifest(source);
     if (mode === 'remote') return loadRemoteManifest(source);
     if (mode !== 'official') throw Object.assign(new Error('Guide source mode must be official, local, or remote'), { status: 400 });
-    return loadManifests(guide, accelerator, modelServer);
+    return loadManifests(guide, accelerator, modelServer, variant);
 }
 
 guidePlanningRouter.get('/api/guide-planning/catalog', async (_req, res) => {
@@ -820,7 +1007,8 @@ guidePlanningRouter.post('/api/guide-planning/plan', async (req, res) => {
             throw Object.assign(new Error('The selected cluster session is no longer active'), { status: 409 });
         }
         const guideSource = req.body?.source && typeof req.body.source === 'object' ? req.body.source : { mode: 'official' };
-        const [manifestSet, localMachine] = await Promise.all([loadSelectedManifests(guide, accelerator, modelServer, guideSource), Promise.resolve(remote ? null : machineProfile())]);
+        const guideVariant = String(req.body?.guideVariant || '').trim();
+        const [manifestSet, localMachine] = await Promise.all([loadSelectedManifests(guide, accelerator, modelServer, guideSource, guideVariant), Promise.resolve(remote ? null : machineProfile())]);
         const detectedMachine = remote?.machine || localMachine!;
         const detectedCluster = kubernetesMode === 'disabled' ? null : remote ? remote.cluster : discoverLocalCluster(sessionKubeconfig);
         if (kubernetesMode === 'required' && !detectedCluster?.preflightPassed) {
@@ -833,6 +1021,17 @@ guidePlanningRouter.post('/api/guide-planning/plan', async (req, res) => {
         const documents: any[] = [];
         yaml.loadAll(manifestSet.rendered, (document) => { if (document) documents.push(document); });
         const planned = planDocuments(documents, model, machine, cluster, req.body || {});
+        // Custom patches are applied only to this request's in-memory documents, strictly
+        // after the standard planning pass, and are never written to the guide catalog or
+        // any file on disk — so guides/plans that don't attach customPatches (including
+        // Evaluation runs of other guides) are completely unaffected.
+        const customPatches = Array.isArray(req.body?.customPatches) ? req.body.customPatches : [];
+        const appliedCustomPatches = customPatches.length
+            ? applyCustomPatches(planned.documents, customPatches, planned.validation.errors, planned.validation.warnings)
+            : [];
+        if (customPatches.length) {
+            planned.validation.status = planned.validation.errors.length ? 'invalid' : planned.validation.warnings.length ? 'warnings' : 'valid';
+        }
         const deployment = deploymentContract(planned.documents, guide);
         const plannedYaml = planned.documents.map((document) => yaml.dump(document, { noRefs: true, lineWidth: 120 })).join('---\n');
         const status = cluster?.preflightPassed && !planned.validation.errors.length ? 'VERIFIED' : 'PLANNED';
@@ -845,6 +1044,7 @@ guidePlanningRouter.post('/api/guide-planning/plan', async (req, res) => {
             clusterProfile: cluster,
             modelConfig: planned.summary.modelEstimate,
             planningPatch: planned.planningPatch,
+            appliedCustomPatches,
             plannedDeployment: { format: 'yaml', content: plannedYaml },
             deployment,
             validation: planned.validation,

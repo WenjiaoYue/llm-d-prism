@@ -219,6 +219,15 @@ class DeploymentEndpoint(BaseModel):
     protocol: str = Field(default="http", min_length=1)
     service_ref: str | None = None
     model_ref: str | None = None
+    baseline_url: str | None = Field(
+        default=None,
+        description=(
+            "Optional second endpoint on the same deployment execution that bypasses the "
+            "Guide's routing layer entirely (e.g. a plain Kubernetes Service round-robining "
+            "across the same pods). Lets Evaluate compare routed-vs-unrouted traffic on "
+            "identical, already-warmed pods without provisioning a second deployment."
+        ),
+    )
 
 
 class BenchmarkDeploymentInput(BaseModel):

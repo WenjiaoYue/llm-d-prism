@@ -26,6 +26,7 @@ function comparisonName(type) {
         'direct-vllm': 'Prism plain vLLM reference',
         'router-neutral': 'Prism neutral-router reference',
         'optimized-baseline': 'llm-d optimized-baseline Guide',
+        'kubernetes-service': 'Kubernetes Service round-robin',
     }[type] || type;
 }
 
@@ -392,6 +393,90 @@ function FrontierChart({ benchmarks }) {
     </section>;
 }
 
+function MatrixStatisticsPanel({ statistics }) {
+    if (!statistics) return null;
+    const ratioLabels = { throughput_tps: "Output throughput", ttft_ms: "TTFT", tpot_ms: "TPOT", request_latency_ms: "End-to-end" };
+    const formatRatio = (value) => typeof value === "number" ? `${value >= 1 ? "+" : ""}${((value - 1) * 100).toFixed(1)}%` : "-";
+    const formatPair = (row, key) => typeof row.guide?.[key] === "number" && typeof row.baseline?.[key] === "number"
+        ? `${formatMetric(row.guide[key])} / ${formatMetric(row.baseline[key])}` : "-";
+    const ratioTone = (value, betterHigher) => {
+        if (typeof value !== "number") return "text-slate-400";
+        const improved = betterHigher ? value > 1 : value < 1;
+        return improved ? "text-emerald-300" : value === 1 ? "text-slate-400" : "text-red-300";
+    };
+    return <details className="mt-2 rounded-lg border border-cyan-500/20 bg-cyan-500/5 p-3 text-[11px]">
+        <summary className="cursor-pointer text-cyan-200">ISL × OSL × concurrency matrix — {statistics.case_count} matched case{statistics.case_count === 1 ? "" : "s"} (Guide ÷ baseline)</summary>
+        <div className="mt-3 grid grid-cols-2 gap-3 lg:grid-cols-5">
+            {Object.entries(ratioLabels).map(([key, label]) => <div key={key}>
+                <p className="text-[9px] uppercase text-slate-500">{label} geo-mean</p>
+                <p className={`mt-0.5 text-sm ${ratioTone(statistics.geometric_mean_ratio?.[key], key === "throughput_tps")}`}>{formatRatio(statistics.geometric_mean_ratio?.[key])}</p>
+                <p className="text-[9px] text-slate-600">p99 {formatRatio(statistics.geometric_mean_ratio_p99?.[key])}</p>
+            </div>)}
+            <div>
+                <p className="text-[9px] uppercase text-slate-500">Suite-normalized throughput</p>
+                <p className={`mt-0.5 text-sm ${ratioTone(statistics.suite_normalized_throughput_ratio, true)}`}>{formatRatio(statistics.suite_normalized_throughput_ratio)}</p>
+                <p className="text-[9px] text-slate-600">total output tokens ÷ total duration</p>
+            </div>
+        </div>
+        <div className="mt-3 overflow-auto">
+            <table className="w-full min-w-[560px] border-collapse text-[10px]">
+                <thead><tr className="border-b border-slate-800 text-left uppercase text-slate-500">
+                    <th className="p-1.5 font-medium">ISL</th><th className="p-1.5 font-medium">OSL</th><th className="p-1.5 font-medium">Concurrency</th>
+                    {Object.values(ratioLabels).map((label) => <th key={label} className="p-1.5 font-medium">{label}<span className="block normal-case text-slate-600">Guide / baseline</span></th>)}
+                </tr></thead>
+                <tbody>
+                    {(statistics.rows || []).map((row, index) => <tr key={index} className="border-b border-slate-900/60 last:border-0">
+                        <td className="p-1.5 text-slate-300">{row.isl}</td><td className="p-1.5 text-slate-300">{row.osl}</td><td className="p-1.5 text-slate-300">{row.concurrency}</td>
+                        {Object.keys(ratioLabels).map((key) => <td key={key} className={ratioTone(row.ratio?.[key], key === "throughput_tps")}><span className="block text-slate-300">{formatPair(row, key)}</span><span className="block">mean {formatRatio(row.ratio?.[key])}</span>{key !== "throughput_tps" && <span className="block text-[9px] opacity-70">p99 {formatRatio(row.ratio_p99?.[key])}</span>}</td>)}
+                    </tr>)}
+                </tbody>
+            </table>
+        </div>
+    </details>;
+}
+
+function RateStageStatisticsPanel({ statistics }) {
+    if (!statistics) return null;
+    const ratioLabels = { throughput_tps: "Output throughput", ttft_ms: "TTFT", tpot_ms: "TPOT", request_latency_ms: "End-to-end" };
+    const formatRatio = (value) => typeof value === "number" ? `${value >= 1 ? "+" : ""}${((value - 1) * 100).toFixed(1)}%` : "-";
+    const formatPair = (row, key) => typeof row.guide?.[key] === "number" && typeof row.baseline?.[key] === "number"
+        ? `${formatMetric(row.guide[key])} / ${formatMetric(row.baseline[key])}` : "-";
+    const ratioTone = (value, betterHigher) => {
+        if (typeof value !== "number") return "text-slate-400";
+        const improved = betterHigher ? value > 1 : value < 1;
+        return improved ? "text-emerald-300" : value === 1 ? "text-slate-400" : "text-red-300";
+    };
+    return <details className="mt-2 rounded-lg border border-violet-500/20 bg-violet-500/5 p-3 text-[11px]">
+        <summary className="cursor-pointer text-violet-200">Shared-prefix rate ramp — {statistics.stage_count} matched stage{statistics.stage_count === 1 ? "" : "s"} (Guide ÷ baseline)</summary>
+        <div className="mt-3 grid grid-cols-2 gap-3 lg:grid-cols-5">
+            {Object.entries(ratioLabels).map(([key, label]) => <div key={key}>
+                <p className="text-[9px] uppercase text-slate-500">{label} geo-mean</p>
+                <p className={`mt-0.5 text-sm ${ratioTone(statistics.geometric_mean_ratio?.[key], key === "throughput_tps")}`}>{formatRatio(statistics.geometric_mean_ratio?.[key])}</p>
+                <p className="text-[9px] text-slate-600">p90 {formatRatio(statistics.geometric_mean_ratio_p90?.[key])} · p99 {formatRatio(statistics.geometric_mean_ratio_p99?.[key])}</p>
+            </div>)}
+            <div>
+                <p className="text-[9px] uppercase text-slate-500">Suite-normalized throughput</p>
+                <p className={`mt-0.5 text-sm ${ratioTone(statistics.suite_normalized_throughput_ratio, true)}`}>{formatRatio(statistics.suite_normalized_throughput_ratio)}</p>
+                <p className="text-[9px] text-slate-600">total output tokens ÷ total duration</p>
+            </div>
+        </div>
+        <div className="mt-3 overflow-auto">
+            <table className="w-full min-w-[480px] border-collapse text-[10px]">
+                <thead><tr className="border-b border-slate-800 text-left uppercase text-slate-500">
+                    <th className="p-1.5 font-medium">Rate (req/s)</th><th className="p-1.5 font-medium">Duration (s)</th>
+                    {Object.values(ratioLabels).map((label) => <th key={label} className="p-1.5 font-medium">{label}<span className="block normal-case text-slate-600">Guide / baseline</span></th>)}
+                </tr></thead>
+                <tbody>
+                    {(statistics.rows || []).map((row, index) => <tr key={index} className="border-b border-slate-900/60 last:border-0">
+                        <td className="p-1.5 text-slate-300">{row.rate}</td><td className="p-1.5 text-slate-300">{row.duration}</td>
+                        {Object.keys(ratioLabels).map((key) => <td key={key} className={ratioTone(row.ratio?.[key], key === "throughput_tps")}><span className="block text-slate-300">{formatPair(row, key)}</span><span className="block">mean {formatRatio(row.ratio?.[key])}</span>{key !== "throughput_tps" && <span className="block text-[9px] opacity-70">p90 {formatRatio(row.ratio_p90?.[key])} · p99 {formatRatio(row.ratio_p99?.[key])}</span>}</td>)}
+                    </tr>)}
+                </tbody>
+            </table>
+        </div>
+    </details>;
+}
+
 function ComparisonTable({ report }) {
     const comparisons = report?.comparisons || [];
     if (!comparisons.length) return null;
@@ -423,11 +508,55 @@ function ComparisonTable({ report }) {
                             </td>;
                         })}
                     </tr>)}
+                    {comparisons.filter((row) => row.matrix_statistics).map((row) => <tr key={`${row.guide_case_id}-matrix`} className="border-b border-slate-900 last:border-0">
+                        <td colSpan={METRIC_FIELDS.filter((field) => field.key !== "benchmark_time_seconds").length + 1} className="p-3 pt-0">
+                            <MatrixStatisticsPanel statistics={row.matrix_statistics} />
+                        </td>
+                    </tr>)}
+                    {comparisons.filter((row) => row.rate_stage_statistics).map((row) => <tr key={`${row.guide_case_id}-rate-stage`} className="border-b border-slate-900 last:border-0">
+                        <td colSpan={METRIC_FIELDS.filter((field) => field.key !== "benchmark_time_seconds").length + 1} className="p-3 pt-0">
+                            <RateStageStatisticsPanel statistics={row.rate_stage_statistics} />
+                        </td>
+                    </tr>)}
                 </tbody>
             </table>
         </div>
     </section>;
 }
+
+function topologyLabel(configuration) {
+    if (!configuration) return "configuration";
+    if (configuration.prefill_replicas != null) {
+        return `${configuration.prefill_replicas}P${configuration.decode_replicas}D · P-TP${configuration.prefill_tensor_parallel_size} · D-TP${configuration.decode_tensor_parallel_size}`;
+    }
+    return `Aggregate-${configuration.decode_replicas || configuration.replicas || 1} · TP${configuration.decode_tensor_parallel_size || configuration.tensor_parallel_size || 1}`;
+}
+
+function TopologyComparisonPanel({ report }) {
+    const comparisons = report?.topology_comparisons || [];
+    if (!comparisons.length) return null;
+    const fields = [
+        ["throughput_tps", "Output throughput", true],
+        ["ttft_ms", "TTFT", false],
+        ["tpot_ms", "TPOT", false],
+        ["request_latency_ms", "End-to-end", false],
+    ];
+    const formatRatio = (value) => typeof value === "number" ? `${value >= 1 ? "+" : ""}${((value - 1) * 100).toFixed(1)}%` : "-";
+    return <section className="space-y-3">
+        <div><h2 className="flex items-center gap-2 text-sm font-semibold"><Boxes className="h-4 w-4 text-violet-300" />Configuration topology comparisons</h2><p className="mt-1 text-[11px] text-slate-500">Every selected configuration is compared pairwise inside this Evaluation. Ratios are left configuration ÷ right configuration; expand a row for the full ISL/OSL/concurrency matrix.</p></div>
+        <div className="space-y-2">
+            {comparisons.map((row) => <article key={`${row.left_case_id}-${row.right_case_id}`} className="border border-slate-800 bg-slate-950/40 p-3">
+                <div className="grid gap-3 md:grid-cols-[minmax(170px,1fr)_auto_minmax(170px,1fr)_repeat(4,minmax(90px,auto))] md:items-center">
+                    <span className="text-xs text-cyan-200">{topologyLabel(row.left)}</span><span className="text-[10px] text-slate-600">÷</span><span className="text-xs text-slate-300">{topologyLabel(row.right)}</span>
+                    {fields.map(([key, label, betterHigher]) => { const value = row.ratio?.[key]; const improved = typeof value === "number" && (betterHigher ? value > 1 : value < 1); return <div key={key}><p className="text-[9px] uppercase text-slate-600">{label}</p><p className={`text-xs ${typeof value !== "number" ? "text-slate-500" : improved ? "text-emerald-300" : value === 1 ? "text-slate-300" : "text-red-300"}`}>{formatRatio(value)}</p></div>; })}
+                </div>
+                <MatrixStatisticsPanel statistics={row.matrix_statistics} />
+                <RateStageStatisticsPanel statistics={row.rate_stage_statistics} />
+            </article>)}
+        </div>
+    </section>;
+}
+
 
 function PerformanceRanking({ benchmarks }) {
     const data = benchmarks.filter((item) => typeof item.metrics?.throughput_tps === "number").map((item) => ({ name: `${item.guide || item.kind}${item.parallelism ? ` · load ${item.parallelism}` : ""}`, throughput: item.metrics.throughput_tps })).sort((a, b) => b.throughput - a.throughput);
@@ -514,6 +643,7 @@ export default function OptimizationEvaluationDetails({ onNavigate }) {
     const [expandedLogs, setExpandedLogs] = useState({});
     const [caseActions, setCaseActions] = useState({});
     const [caseActionErrors, setCaseActionErrors] = useState({});
+    const [retryTokens, setRetryTokens] = useState({});
     const [activeSection, setActiveSection] = useState("overview");
     const [caseStatusFilter, setCaseStatusFilter] = useState("all");
     const [showCaseHistory, setShowCaseHistory] = useState(false);
@@ -623,10 +753,14 @@ export default function OptimizationEvaluationDetails({ onNavigate }) {
                 });
             }
             const endpoint = `/api/v1/deployments/runs/${encodeURIComponent(item.deploymentRunId)}/cases/${encodeURIComponent(item.id)}/${action === "delete" ? "clean" : action}`;
+            const modelToken = action === "restart" ? (retryTokens[key] || "").trim() : "";
             await api(endpoint, {
                 method: "POST",
-                body: action === "delete" ? JSON.stringify({ preserve_rendered_overlay: false }) : undefined,
+                body: action === "delete"
+                    ? JSON.stringify({ preserve_rendered_overlay: false })
+                    : action === "restart" ? JSON.stringify({ model_token: modelToken || null }) : undefined,
             });
+            if (modelToken) setRetryTokens((current) => ({ ...current, [key]: "" }));
             await loadDetails();
         } catch (nextError) {
             setCaseActionErrors((current) => ({ ...current, [key]: nextError.message }));
@@ -659,7 +793,7 @@ export default function OptimizationEvaluationDetails({ onNavigate }) {
             {details.workflow.error && <div className="border border-red-500/30 bg-red-500/10 p-3 text-sm text-red-200">{details.workflow.error}</div>}
             {activeSection === "overview" && <div className="space-y-5"><div className="grid gap-4 xl:grid-cols-[minmax(0,1.6fr)_minmax(320px,.7fr)]"><DeploymentScorecard benchmarks={benchmarks} workflow={details.workflow} /><PrismAdvisor benchmarks={benchmarks} report={details.report} /></div><div className="grid gap-5 xl:grid-cols-[1fr_1fr_.65fr]"><BenchmarkRadar benchmarks={benchmarks} /><TokenDistribution benchmarks={benchmarks} /><WorkloadSummary benchmarks={benchmarks} /></div></div>}
             {activeSection === "performance" && <div className="space-y-5">{SHOW_LLM_PERFORMANCE_UNDER_LOAD && <ScalingCharts benchmarks={benchmarks} />}<div className="grid gap-5 2xl:grid-cols-2"><ThroughputProfile benchmarks={benchmarks} /><LatencyBreakdown benchmarks={benchmarks} /><LatencyDistribution benchmarks={benchmarks} /><TokenEfficiency benchmarks={benchmarks} /></div><BenchmarkPanel benchmarks={benchmarks} /></div>}
-            {activeSection === "comparison" && <div className="space-y-5"><ComparisonEmptyState benchmarks={benchmarks} /><div className="grid gap-5 2xl:grid-cols-2"><PerformanceRanking benchmarks={benchmarks} /><FrontierChart benchmarks={benchmarks} /></div><ComparisonTable report={details.report} /></div>}
+            {activeSection === "comparison" && <div className="space-y-5"><ComparisonEmptyState benchmarks={benchmarks} /><div className="grid gap-5 2xl:grid-cols-2"><PerformanceRanking benchmarks={benchmarks} /><FrontierChart benchmarks={benchmarks} /></div><TopologyComparisonPanel report={details.report} /><ComparisonTable report={details.report} /></div>}
             {activeSection === "system" && <div className="space-y-5"><ResourceSnapshotCharts benchmarks={benchmarks} /><SystemIntelligence benchmarks={benchmarks} /></div>}
             {activeSection === "deployments" && <section className="space-y-4">
                 <RequestPathSummary benchmarks={benchmarks} />
@@ -684,6 +818,7 @@ export default function OptimizationEvaluationDetails({ onNavigate }) {
                         <div className="flex flex-wrap items-center gap-2">{isFailed && <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-red-500/15 text-red-300"><AlertTriangle className="h-4 w-4" /></span>}<b className="min-w-0 flex-1 truncate text-sm">{item.guide || item.id}</b>{Number.isInteger(item.attempt) && <span className="rounded border border-slate-600 bg-slate-900 px-2 py-0.5 text-[10px] text-slate-300">Attempt {item.attempt}</span>}{item.usedByEvaluation && <span className="rounded border border-cyan-500/40 bg-cyan-500/10 px-2 py-0.5 text-[10px] text-cyan-200">Used by this evaluation</span>}<span className={`rounded border px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide ${tone(item.status)}`}>{item.status}</span>{item.deploymentStatus && item.deploymentStatus !== item.status && <span className="rounded border border-slate-700 px-2 py-0.5 text-[10px] text-slate-400">Lifecycle {item.deploymentStatus}</span>}</div>
                         <div className="mt-3 grid gap-3 text-xs text-slate-400 md:grid-cols-3"><div><span className="text-slate-600">Namespace</span><p className="mt-1 break-all font-mono text-slate-300">{item.namespace || "-"}</p></div><div><span className="text-slate-600">Endpoint</span><p className="mt-1 break-all font-mono text-slate-300">{item.endpoint || "-"}</p></div><div><span className="text-slate-600">Execution</span><p className="mt-1 font-mono text-slate-300">{item.execution_status || "-"}</p></div></div>
                         {item.failure?.detail && <div className="mt-3 rounded-lg border border-red-500/25 bg-red-500/10 p-3"><p className="text-[9px] font-bold uppercase tracking-wider text-red-400">Failure reason</p><p className="mt-1 break-all text-xs leading-5 text-red-200">{item.failure.detail}</p></div>}
+                        {item.status === "failed" && item.failure?.code === "model_access_failed" && <div className="mt-3 rounded-lg border border-amber-500/30 bg-amber-500/10 p-3"><label className="text-[9px] font-bold uppercase tracking-wider text-amber-300" htmlFor={`model-token-${key}`}>Hugging Face token for this retry</label><input id={`model-token-${key}`} type="password" autoComplete="off" value={retryTokens[key] || ""} onChange={(event) => setRetryTokens((current) => ({ ...current, [key]: event.target.value }))} placeholder="hf_…" className="mt-2 h-9 w-full border border-amber-500/30 bg-slate-950 px-3 text-xs text-slate-100 outline-none focus:border-amber-400" /><p className="mt-2 text-[10px] leading-4 text-amber-100/70">Optional. Use only for a private or gated model. The token is sent to this deployment namespace for the next attempt and is not saved in the configuration artifact or retry history.</p></div>}
                         {item.pendingDeployment ? <p className="mt-4 border-t border-slate-800 pt-3 text-xs text-amber-200">This deployment has not started because the preceding baseline case did not complete successfully.</p> : <div className="mt-4 flex flex-wrap gap-2 border-t border-slate-800 pt-3">{item.execution_id ? <button onClick={() => toggleLogs(item)} className="inline-flex h-8 items-center gap-2 border border-cyan-500/40 px-3 text-xs text-cyan-200"><FileText className="h-3.5 w-3.5" />{log?.loading ? "Loading logs..." : "Deploy logs"}{logsExpanded ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}</button> : <span className="inline-flex h-8 items-center border border-slate-700 px-3 text-xs text-slate-500">Starting deployment...</span>}{hasQueuedRetry && <span className="inline-flex h-8 items-center border border-cyan-500/40 px-3 text-xs text-cyan-200">Retry attempt is pending</span>}{item.status === "failed" && !hasQueuedRetry && <button title="Retry deployment" disabled={actionInProgress} onClick={() => runCaseAction(item, "restart")} className="inline-flex h-8 items-center gap-2 border border-emerald-500/40 px-3 text-xs text-emerald-200"><RotateCcw className="h-3.5 w-3.5" />Retry</button>}{item.status === "stopped" && !hasQueuedRetry && <button title="Redeploy this paused service" disabled={actionInProgress} onClick={() => runCaseAction(item, "restart")} className="inline-flex h-8 items-center gap-2 border border-emerald-500/40 px-3 text-xs text-emerald-200"><RotateCcw className="h-3.5 w-3.5" />Resume</button>}{item.status === "ready" && <button title="Pause service and release its XPU cards" disabled={actionInProgress} onClick={() => runCaseAction(item, "stop")} className="inline-flex h-8 items-center gap-2 border border-amber-500/40 px-3 text-xs text-amber-100"><Pause className="h-3.5 w-3.5" />Pause</button>}{item.status === "deploying" && <button title="Stop deployment" disabled={actionInProgress} onClick={() => runCaseAction(item, "stop")} className="inline-flex h-8 items-center gap-2 border border-amber-500/40 px-3 text-xs text-amber-100"><Square className="h-3.5 w-3.5" />Stop</button>}{["failed", "stopped", "cleaned", "cleaned_up"].includes(item.status) && <button title="Delete deployment and namespace" disabled={actionInProgress} onClick={() => runCaseAction(item, "delete")} className="inline-flex h-8 items-center gap-2 border border-red-500/40 px-3 text-xs text-red-200"><Trash2 className="h-3.5 w-3.5" />Delete</button>}</div>}{actionError && <p className="mt-3 border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-200">Deployment action failed: {actionError}</p>}
                         {logsExpanded && <><>{log?.error && <div className="mt-3 flex items-center justify-between gap-3 border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-100"><span>Log retrieval failed: {log.error}</span><button onClick={() => loadLogs(item)} className="border border-amber-400/40 px-2 py-1 text-amber-100">Retry</button></div>}</>{log && !log.error && <DiagnosticBlock title="Deploy and Kubernetes logs" value={log.entries?.map((entry) => entry.message).join("\n") || "No deployment log entries are available yet."} />}<div className="mt-4 grid gap-4 xl:grid-cols-3"><DiagnosticBlock title="Kubernetes pods" value={snapshot.pods} /><DiagnosticBlock title="Kubernetes events" value={snapshot.events} /><DiagnosticBlock title="Modelserver logs" value={snapshot.modelserver_logs} /></div>{readiness && <DiagnosticBlock title="Latest readiness check" value={readiness} />}</>}
                     </article>;

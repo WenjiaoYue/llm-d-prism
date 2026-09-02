@@ -19,7 +19,14 @@ _PROVIDER_CAPABILITIES = {
     },
     "tiered-prefix-cache": {
         "label": "Tiered prefix cache",
-        "variants": ["base", "native/cpu/base"],
+        "variants": ["base", "native/cpu/base", "lmcache-connector/cpu/base"],
+        "accelerators": ["xpu"],
+        "model_servers": ["vllm"],
+        "supports_pd": False,
+    },
+    "precise-prefix-cache-routing": {
+        "label": "Precise prefix-cache routing",
+        "variants": [],
         "accelerators": ["xpu"],
         "model_servers": ["vllm"],
         "supports_pd": False,

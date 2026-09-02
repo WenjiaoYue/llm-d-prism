@@ -88,7 +88,7 @@ class PdDisaggregationAdapter:
             container["env"] = environment
             if parameters["mount_path"]:
                 pod_spec = deployment["spec"]["template"]["spec"]
-                pod_spec.setdefault("volumes", []).append({"name": "model-cache", "hostPath": {"path": parameters["mount_path"], "type": "Directory"}})
+                pod_spec.setdefault("volumes", []).append({"name": "model-cache", "hostPath": {"path": parameters["mount_path"], "type": "DirectoryOrCreate"}})
                 container.setdefault("volumeMounts", []).append({"name": "model-cache", "mountPath": "/model-cache", "readOnly": True})
         claim_documents = [item for item in documents if item.get("kind") == "ResourceClaimTemplate"]
         selectors = gpu_device_selectors()

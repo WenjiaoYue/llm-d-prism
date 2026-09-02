@@ -121,9 +121,15 @@ class ConfigurationManifestAdapter:
         if status != 0 and "alreadyexists" not in (stdout + stderr).lower():
             raise RuntimeError((stderr or stdout or "namespace creation failed").strip())
         manifest = Path(artifact.manifest_ref or "").read_text(encoding="utf-8")
-        if "name: llm-d-hf-token" in manifest:
+        model_token = execution_context.get("model_token")
+        if "name: llm-d-hf-token" in manifest and model_token:
+            create_secret = getattr(self._runner, "create_model_secret_from_token", None)
+            if not callable(create_secret):
+                raise RuntimeError("deployment runner cannot provision the supplied model token")
+            await create_secret(namespace, model_token)
+        elif "name: llm-d-hf-token" in manifest:
             policy = execution_context.get("deployment_policy") or {}
-            model_secret = policy.get("model_secret") or {"mode": "host"}
+            model_secret = policy.get("model_secret") or {"mode": "none"}
             if model_secret.get("mode") == "existing-secret":
                 copy_secret = getattr(self._runner, "copy_model_secret", None)
                 source_namespace = str(model_secret.get("sourceNamespace") or "")
@@ -131,7 +137,7 @@ class ConfigurationManifestAdapter:
                 if not callable(copy_secret) or not source_namespace or not source_name:
                     raise RuntimeError("existing model Secret source is not configured")
                 await copy_secret(namespace, source_namespace, source_name)
-            else:
+            elif model_secret.get("mode") == "host":
                 create_secret = getattr(self._runner, "create_model_secret", None)
                 token_file = Path.home() / ".cache" / "huggingface" / "token"
                 if not callable(create_secret) or not token_file.is_file():

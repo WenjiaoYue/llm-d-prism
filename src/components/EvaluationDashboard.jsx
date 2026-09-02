@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
     Activity,
     AlertTriangle,
@@ -21,7 +21,7 @@ import {
     Upload,
     Workflow,
 } from "lucide-react";
-import { loadConfigurationArtifacts, saveConfiguration } from "./OptimizationWorkspace/configurationBackend";
+import { deleteConfigurationArtifact, loadConfigurationArtifacts, saveConfiguration } from "./OptimizationWorkspace/configurationBackend";
 import { getDeploymentExecutions } from "./OptimizationWorkspace/remoteDeployBackend";
 import { MultiSelectDropdown } from "./common/MultiSelectDropdown";
 import { Modal } from "./ui/Modal";
@@ -32,6 +32,18 @@ const INTENT_KEY = "prism_evaluate_pending_intent";
 const PREFILL_KEY = "prism_evaluate_prefill_workloads";
 const ARTIFACT_KEY = "prism_evaluate_configuration_artifact";
 const inputClass = "mt-1 h-10 w-full rounded-lg border border-slate-700 bg-slate-950/80 px-3 text-xs text-slate-100 outline-none transition focus:border-cyan-400 focus:ring-2 focus:ring-cyan-500/10";
+// Defaults mirror the shared-prefix workload shape published alongside the tiered-prefix-cache
+// Guide's own CPU-offload benchmark reports (60 groups, 3K-token system prompt) -- a starting
+// point for any Guide, not something specific to that one provider.
+const DEFAULT_SHARED_PREFIX_CONFIG = {
+    num_groups: 60,
+    num_prompts_per_group: 5,
+    system_prompt_len: 3000,
+    question_len: 256,
+    output_len: 256,
+    enable_multi_turn_chat: false,
+    interval: 60,
+};
 const defaultRuntime = {
     http_proxy: "http://proxy.ims.intel.com:911",
     https_proxy: "http://proxy.ims.intel.com:911",
@@ -129,6 +141,7 @@ function comparisonName(type) {
         'direct-vllm': 'Prism plain vLLM reference',
         'router-neutral': 'Prism neutral-router reference',
         'optimized-baseline': 'llm-d optimized-baseline Guide',
+        'kubernetes-service': 'Kubernetes Service round-robin',
     }[type] || type;
 }
 
@@ -233,6 +246,8 @@ export default function EvaluationDashboard({ onNavigate }) {
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState("");
     const [isNewTaskOpen, setIsNewTaskOpen] = useState(false);
+    const [wizardStep, setWizardStep] = useState(0);
+    const wizardTopRef = useRef(null);
     const [mode, setMode] = useState("deploy");
     const [name, setName] = useState("Evaluation");
     const [benchmark, setBenchmark] = useState({ harness: "inference-perf", workload: "sanity_random.yaml", parallelism: 1, wait_timeout_seconds: 7200 });
@@ -247,6 +262,14 @@ export default function EvaluationDashboard({ onNavigate }) {
     const [yamlLoading, setYamlLoading] = useState(false);
     const [yamlSaving, setYamlSaving] = useState(false);
     const [workloadExpanded, setWorkloadExpanded] = useState(false);
+    const [workloadYaml, setWorkloadYaml] = useState(DEFAULT_WORKLOAD_YAML);
+    const [matrixExpanded, setMatrixExpanded] = useState(false);
+    const [matrixPoints, setMatrixPoints] = useState([]);
+    const [concurrencyStages, setConcurrencyStages] = useState([]);
+    const [warmupRequests, setWarmupRequests] = useState(2);
+    const [sharedPrefixExpanded, setSharedPrefixExpanded] = useState(false);
+    const [sharedPrefixConfig, setSharedPrefixConfig] = useState(DEFAULT_SHARED_PREFIX_CONFIG);
+    const [rateStages, setRateStages] = useState([]);
     const [statusFilter, setStatusFilter] = useState("");
     const [searchInput, setSearchInput] = useState("");
     const [modeFilters, setModeFilters] = useState(new Set());
@@ -263,13 +286,25 @@ export default function EvaluationDashboard({ onNavigate }) {
         ?? 0
     ));
     const needsOfficialComparison = selectedGuides.some((guide) => ['pd-disaggregation', 'tiered-prefix-cache'].includes(guide));
+    const needsKubernetesServiceComparison = selectedGuides.length === 1
+        && selectedGuides[0] === 'precise-prefix-cache-routing';
     const onlyOptimizedBaseline = selectedGuides.length === 1 && selectedGuides[0] === 'optimized-baseline';
     const neutralReferenceApplicable = onlyOptimizedBaseline && selectedReplicaCounts.some((count) => count >= 2);
     const effectiveBaselineTypes = baselineTypes.filter((baseline) => (
         baseline === 'direct-vllm'
         || (baseline === 'optimized-baseline' && needsOfficialComparison)
+        || (baseline === 'kubernetes-service' && needsKubernetesServiceComparison)
         || (baseline === 'router-neutral' && neutralReferenceApplicable)
     ));
+    const launchBaselineTypes = needsKubernetesServiceComparison
+        ? ['kubernetes-service']
+        : effectiveBaselineTypes;
+    const successfulArtifactIds = useMemo(() => new Set(runs.flatMap((run) => (run.cases || [])
+        .filter((item) => item.kind === "guide" && item.status === "succeeded" && item.configuration_artifact_id)
+        .map((item) => item.configuration_artifact_id))), [runs]);
+    const visibleArtifacts = useMemo(() => artifacts.filter((artifact) => (
+        selectedArtifacts.includes(artifact.artifact_id) || successfulArtifactIds.has(artifact.artifact_id)
+    )), [artifacts, selectedArtifacts, successfulArtifactIds]);
 
     const loadAll = async ({ quiet = false } = {}) => {
         if (!quiet) setLoading(true);
@@ -293,8 +328,9 @@ export default function EvaluationDashboard({ onNavigate }) {
         }
     };
 
-    // A configuration published from Generate is a launch request, not merely a modal prefill.
-    // Show it immediately, create the real workflow, then let normal polling track deployment.
+    // Configuration publishes immutable artifacts, then returns here so the user can review
+    // and edit Benchmark traffic before explicitly launching. Creation must never deploy by
+    // itself: deployment is owned only by the New Task "Launch evaluation" action below.
     useEffect(() => {
         const readOnce = (key) => {
             const raw = sessionStorage.getItem(key);
@@ -302,54 +338,35 @@ export default function EvaluationDashboard({ onNavigate }) {
             if (!raw) return null;
             try { return JSON.parse(raw); } catch { return null; }
         };
+        const intent = readOnce(INTENT_KEY);
         const plans = readOnce(PREFILL_KEY);
         const artifact = readOnce(ARTIFACT_KEY);
-        const clusterSessionId = artifact?.deployable_configuration?.provenance?.cluster_ref?.session_id;
-        if (!Array.isArray(plans) || !plans.length || !artifact?.artifact_id || !clusterSessionId) {
+        if (!Array.isArray(plans) || !plans.length || !artifact?.artifact_id) {
             loadAll();
             return;
         }
-
-        const createdAt = new Date().toISOString();
-        const optimisticId = `launching-${artifact.artifact_id}`;
-        const details = artifactDetails(artifact);
-        const optimisticTask = {
-            kind: "workflow",
-            id: optimisticId,
-            name: `Deploy ${details.guide}`,
-            status: "queued",
-            created_at: createdAt,
-            configuration_artifacts: { [artifact.artifact_id]: artifact.deployable_configuration?.checksum || "pending" },
-            benchmark_plans: plans,
-            cases: plans.map((plan, index) => ({ id: `configuration-${index + 1}`, kind: "guide", status: "queued", benchmark: plan.benchmark })),
-        };
-        setRuns((current) => [optimisticTask, ...current]);
-        setLoading(false);
-        setTaskPage(1);
-
-        api("/api/v1/evaluate/evaluations", {
-            method: "POST",
-            body: JSON.stringify({
-                name: `Deploy ${details.guide}`,
-                cluster_session_id: clusterSessionId,
-                runtime: defaultRuntime,
-                benchmark_plans: plans.map((plan, index) => ({
-                    id: plan.id || `configuration-${index + 1}`,
-                    configuration_artifact_id: plan.configuration_artifact_id || artifact.artifact_id,
-                    benchmark: { ...plan.benchmark, parallelism: Number(plan.benchmark?.parallelism || 1) },
-                    include_baseline: plan.include_baseline !== false,
-                    baseline_type: plan.baseline_type || "direct-vllm",
-                    baseline_types: plan.baseline_types || (plan.include_baseline === false ? [] : [plan.baseline_type || "direct-vllm"]),
-                    preserve_deployment: plan.preserve_deployment === true,
-                })),
-            }),
-        }).then((workflow) => {
-            setRuns((current) => [workflow, ...current.filter((run) => run.id !== optimisticId && run.id !== workflow.id)]);
-            loadAll({ quiet: true });
-        }).catch((nextError) => {
-            setRuns((current) => current.map((run) => run.id === optimisticId ? { ...run, status: "failed", error: nextError.message } : run));
-            setError(`Could not start the generated YAML deployment: ${nextError.message}`);
-        });
+        const artifactIds = [...new Set([
+            ...(intent?.selected_artifact_ids || []),
+            ...plans.map((plan) => plan.configuration_artifact_id || artifact.artifact_id),
+        ])];
+        setArtifacts((current) => [artifact, ...current.filter((item) => item.artifact_id !== artifact.artifact_id)]);
+        setSelectedArtifacts(artifactIds);
+        setMode("deploy");
+        setName(`Evaluate ${artifactDetails(artifact).guide}`);
+        const generatedBenchmark = plans[0]?.benchmark;
+        if (generatedBenchmark) {
+            setBenchmark((current) => ({ ...current, ...generatedBenchmark }));
+            setMatrixPoints(generatedBenchmark.matrix || []);
+            setConcurrencyStages(generatedBenchmark.concurrency_stages || []);
+            setWarmupRequests(generatedBenchmark.warmup_requests ?? 2);
+            setRateStages(generatedBenchmark.shared_prefix?.stages || []);
+            if (generatedBenchmark.shared_prefix) setSharedPrefixConfig(generatedBenchmark.shared_prefix);
+        }
+        setBaselineTypes(plans[0]?.baseline_types || []);
+        setPreserveDeployment(plans.some((plan) => plan.preserve_deployment));
+        setWizardStep(0);
+        setIsNewTaskOpen(true);
+        loadAll({ quiet: true });
     }, []);
     useEffect(() => {
         if (![...runs, ...benchmarkRuns].some((run) => !terminalStatuses.has(run.status))) return undefined;
@@ -409,10 +426,32 @@ export default function EvaluationDashboard({ onNavigate }) {
     const clearFilters = () => { setStatusFilter(""); setSearchInput(""); setModeFilters(new Set()); setWorkloadFilters(new Set()); };
 
     const toggleArtifact = (artifactId) => setSelectedArtifacts((current) => current.includes(artifactId) ? current.filter((id) => id !== artifactId) : [...current, artifactId]);
+    const deleteArtifact = async (artifactId) => {
+        if (!window.confirm("Delete this saved deployment YAML? Historical Evaluation evidence is retained.")) return;
+        try {
+            await deleteConfigurationArtifact(artifactId);
+            setArtifacts((current) => current.filter((item) => item.artifact_id !== artifactId));
+            setSelectedArtifacts((current) => current.filter((id) => id !== artifactId));
+            if (inspectedArtifactId === artifactId) {
+                setInspectedArtifactId("");
+                setConfigurationTab("select");
+                setYamlText("");
+            }
+        } catch (nextError) {
+            setError(nextError.message);
+        }
+    };
     const toggleBaseline = (baseline) => setBaselineTypes((current) => current.includes(baseline)
         ? current.filter((item) => item !== baseline)
         : [...current, baseline]);
-    const applyRecommendedComparison = () => setBaselineTypes(needsOfficialComparison ? ['optimized-baseline'] : []);
+    const applyRecommendedComparison = () => setBaselineTypes(
+        needsKubernetesServiceComparison ? ['kubernetes-service']
+            : needsOfficialComparison ? ['optimized-baseline'] : [],
+    );
+    const goToWizardStep = (step) => {
+        setWizardStep(step);
+        window.requestAnimationFrame(() => wizardTopRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }));
+    };
 
     const inspectArtifact = async (artifactId) => {
         if (!artifactId) return;
@@ -474,7 +513,8 @@ export default function EvaluationDashboard({ onNavigate }) {
             name,
             runtime: defaultRuntime,
             workloads: [],
-            baseline_types: effectiveBaselineTypes,
+            selected_artifact_ids: selectedArtifacts,
+            baseline_types: launchBaselineTypes,
             preserve_deployment: preserveDeployment,
             created_at: new Date().toISOString(),
         }));
@@ -485,6 +525,16 @@ export default function EvaluationDashboard({ onNavigate }) {
     const createTask = async () => {
         setBusy(true);
         setError("");
+        const sharedPrefixPayload = rateStages.length ? {
+            num_groups: Number(sharedPrefixConfig.num_groups),
+            num_prompts_per_group: Number(sharedPrefixConfig.num_prompts_per_group),
+            system_prompt_len: Number(sharedPrefixConfig.system_prompt_len),
+            question_len: Number(sharedPrefixConfig.question_len),
+            output_len: Number(sharedPrefixConfig.output_len),
+            enable_multi_turn_chat: Boolean(sharedPrefixConfig.enable_multi_turn_chat),
+            interval: Number(sharedPrefixConfig.interval),
+            stages: rateStages.map((stage) => ({ rate: Number(stage.rate), duration: Number(stage.duration) })),
+        } : undefined;
         try {
             if (mode === "deploy") {
                 if (!selectedArtifacts.length) throw new Error("Select at least one deployment configuration.");
@@ -495,13 +545,22 @@ export default function EvaluationDashboard({ onNavigate }) {
                         name,
                         cluster_session_id: selectedClusterSessions[0],
                         runtime: defaultRuntime,
+                        compare_configurations: true,
                         benchmark_plans: selectedArtifacts.map((artifactId, index) => ({
                             id: `configuration-${index + 1}`,
                             configuration_artifact_id: artifactId,
-                            benchmark: { ...benchmark, parallelism: Number(benchmark.parallelism) },
-                            include_baseline: effectiveBaselineTypes.length > 0,
-                            baseline_type: effectiveBaselineTypes[0] || "direct-vllm",
-                            baseline_types: effectiveBaselineTypes,
+                            benchmark: {
+                                ...benchmark,
+                                parallelism: Number(benchmark.parallelism),
+                                matrix: matrixPoints.map((point) => ({ isl: Number(point.isl), osl: Number(point.osl) })),
+                                concurrency_stages: concurrencyStages.map((stage) => ({ concurrency: Number(stage.concurrency), num_requests: Number(stage.num_requests) })),
+                                warmup_requests: Number(warmupRequests),
+                                shared_prefix: sharedPrefixPayload,
+                                workload_yaml: !matrixPoints.length && !sharedPrefixPayload ? workloadYaml : null,
+                            },
+                            include_baseline: launchBaselineTypes.length > 0,
+                            baseline_type: launchBaselineTypes[0] || "direct-vllm",
+                            baseline_types: launchBaselineTypes,
                             preserve_deployment: preserveDeployment,
                         })),
                     }),
@@ -528,6 +587,11 @@ export default function EvaluationDashboard({ onNavigate }) {
                         harness: benchmark.harness,
                         workload: benchmark.workload,
                         parallelism: Number(benchmark.parallelism),
+                        matrix: matrixPoints.map((point) => ({ isl: Number(point.isl), osl: Number(point.osl) })),
+                        concurrency_stages: concurrencyStages.map((stage) => ({ concurrency: Number(stage.concurrency), num_requests: Number(stage.num_requests) })),
+                        warmup_requests: Number(warmupRequests),
+                        shared_prefix: sharedPrefixPayload,
+                        workload_yaml: !matrixPoints.length && !sharedPrefixPayload ? workloadYaml : null,
                     }),
                 });
             }
@@ -556,7 +620,7 @@ export default function EvaluationDashboard({ onNavigate }) {
         <section className="mx-auto w-full max-w-[1560px] space-y-5 px-6 py-6 text-slate-100 lg:px-8">
             <header className="flex flex-col gap-4 border-b border-slate-800/70 pb-5 sm:flex-row sm:items-end sm:justify-between">
                 <div><div className="mb-2 inline-flex items-center gap-1.5 rounded-md border border-cyan-500/20 bg-cyan-500/5 px-2 py-1 text-[9px] font-bold uppercase tracking-[0.18em] text-cyan-400"><BarChart3 className="h-3 w-3" />Optimization</div><h1 className="text-2xl font-bold tracking-tight text-white">Evaluation</h1><p className="mt-1.5 text-xs text-slate-400">Deploy, benchmark, and compare serving configurations with reproducible evidence.</p></div>
-                <div className="flex items-center gap-2"><button onClick={() => loadAll()} disabled={loading} className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 text-[10px] font-semibold text-slate-300 hover:border-slate-600"><RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />Refresh</button><button onClick={() => setIsNewTaskOpen(true)} className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-cyan-500 px-3 text-[10px] font-bold text-slate-950 hover:bg-cyan-400"><Plus className="h-3.5 w-3.5" />New Task</button></div>
+                <div className="flex items-center gap-2"><button onClick={() => loadAll()} disabled={loading} className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 text-[10px] font-semibold text-slate-300 hover:border-slate-600"><RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />Refresh</button><button onClick={() => { setWizardStep(0); setIsNewTaskOpen(true); }} className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-cyan-500 px-3 text-[10px] font-bold text-slate-950 hover:bg-cyan-400"><Plus className="h-3.5 w-3.5" />New Task</button></div>
             </header>
 
             {error && <div className="relative flex items-center gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-sm text-rose-200"><AlertTriangle className="h-4 w-4 shrink-0" />{error}<button onClick={() => setError("")} className="ml-auto text-xs text-rose-300">Dismiss</button></div>}
@@ -578,8 +642,9 @@ export default function EvaluationDashboard({ onNavigate }) {
             </section>
 
             <Modal isOpen={isNewTaskOpen} onClose={() => setIsNewTaskOpen(false)} size="xl" className="!max-w-4xl !border-cyan-500/20 !bg-[#070b13] shadow-[0_24px_80px_rgba(2,6,23,.72)]" title={<div><p className="text-[8px] font-bold uppercase tracking-[0.22em] text-cyan-400">Evaluation workflow</p><h2 className="mt-0.5 text-lg font-bold text-slate-100">Create a new task</h2></div>} subtitle="Choose a target, configure traffic, then launch a reproducible benchmark.">
-                <div className="relative mx-auto min-w-0 max-w-4xl space-y-4 overflow-x-hidden"><div className="pointer-events-none absolute -right-20 -top-20 h-52 w-52 rounded-full bg-cyan-500/[0.05] blur-3xl" />
-                    <ol className="relative grid grid-cols-3 gap-2" aria-label="Task creation progress">{[["Target", true], ["Benchmark", mode === "existing" ? Boolean(endpointSource === "url" ? customEndpoint : targetId) : selectedArtifacts.length > 0], ["Launch", false]].map(([label, complete], index) => <li key={label} className="min-w-0"><div className={`h-1.5 rounded-full transition-colors ${complete || index === 0 ? "bg-gradient-to-r from-cyan-400 to-blue-500 shadow-[0_0_12px_rgba(34,211,238,.3)]" : "bg-slate-800"}`} /><div className={`mt-2 text-[9px] font-bold uppercase tracking-wider ${complete ? "text-cyan-300" : "text-slate-600"}`}>{index + 1}. {label}</div></li>)}</ol>
+                <div ref={wizardTopRef} className="relative mx-auto min-w-0 max-w-4xl scroll-mt-4 space-y-4 overflow-x-hidden"><div className="pointer-events-none absolute -right-20 -top-20 h-52 w-52 rounded-full bg-cyan-500/[0.05] blur-3xl" />
+                    <ol className="relative grid grid-cols-2 gap-2" aria-label="Task creation progress">{["Configuration", "Benchmark & comparison"].map((label, index) => <li key={label} className="min-w-0"><button type="button" disabled={index > wizardStep} onClick={() => goToWizardStep(index)} className="w-full text-left disabled:cursor-not-allowed"><div className={`h-1.5 rounded-full transition-colors ${index <= wizardStep ? "bg-gradient-to-r from-cyan-400 to-blue-500 shadow-[0_0_12px_rgba(34,211,238,.3)]" : "bg-slate-800"}`} /><div className={`mt-2 text-[9px] font-bold uppercase tracking-wider ${index === wizardStep ? "text-cyan-300" : index < wizardStep ? "text-slate-400 hover:text-cyan-200" : "text-slate-600"}`}>{index + 1}. {label}</div></button></li>)}</ol>
+                    {wizardStep === 0 && <>
                     <section className="relative rounded-xl border border-slate-800/80 bg-[#0a0f1b]/80 p-3"><div className="mb-3 flex items-center gap-2.5"><span className="flex h-6 w-6 items-center justify-center rounded-md border border-cyan-500/25 bg-cyan-500/10 text-[9px] font-black text-cyan-300">01</span><div><h3 className="text-xs font-bold text-slate-100">Choose evaluation target</h3><p className="text-[9px] text-slate-500">Deploy configurations for comparison or benchmark a live endpoint.</p></div></div><div className="grid gap-2 md:grid-cols-2">
                         <button type="button" onClick={() => setMode("deploy")} className={`group rounded-lg border p-3 text-left transition-all ${mode === "deploy" ? "border-cyan-400/60 bg-gradient-to-r from-cyan-500/12 to-blue-500/5 shadow-[0_8px_24px_rgba(34,211,238,.08)]" : "border-slate-800 bg-slate-950/40 hover:border-slate-700"}`}><div className="flex items-center gap-2"><div className="rounded-md border border-cyan-500/20 bg-cyan-400/10 p-1.5 text-cyan-300"><Workflow className="h-4 w-4" /></div><h3 className="flex-1 text-xs font-semibold text-slate-100">Deploy configurations</h3>{mode === "deploy" && <CheckCircle2 className="h-4 w-4 text-cyan-300" />}</div><p className="mt-2 text-[9px] leading-4 text-slate-500">Compare immutable configurations on their bound cluster.</p></button>
                         <button type="button" onClick={() => setMode("existing")} className={`group rounded-lg border p-3 text-left transition-all ${mode === "existing" ? "border-cyan-400/60 bg-gradient-to-r from-cyan-500/12 to-blue-500/5 shadow-[0_8px_24px_rgba(34,211,238,.08)]" : "border-slate-800 bg-slate-950/40 hover:border-slate-700"}`}><div className="flex items-center gap-2"><div className="rounded-md border border-cyan-500/20 bg-cyan-400/10 p-1.5 text-cyan-300"><Server className="h-4 w-4" /></div><h3 className="flex-1 text-xs font-semibold text-slate-100">Use existing endpoint</h3>{mode === "existing" && <CheckCircle2 className="h-4 w-4 text-cyan-300" />}</div><p className="mt-2 text-[9px] leading-4 text-slate-500">Benchmark a discovered live service without deploying.</p></button>
@@ -587,17 +652,78 @@ export default function EvaluationDashboard({ onNavigate }) {
 
                     {mode === "deploy" ? <section className="space-y-3">
                         <div className="flex items-center justify-between border-b border-slate-800"><div className="flex gap-1"><button onClick={() => setConfigurationTab("select")} className={`border-b-2 px-3 py-2 text-[10px] font-semibold uppercase tracking-wide ${configurationTab === "select" ? "border-cyan-400 text-cyan-200" : "border-transparent text-slate-500"}`}>Select</button><button onClick={() => setConfigurationTab("yaml")} disabled={!inspectedArtifactId} className={`border-b-2 px-3 py-2 text-[10px] font-semibold uppercase tracking-wide disabled:opacity-30 ${configurationTab === "yaml" ? "border-cyan-400 text-cyan-200" : "border-transparent text-slate-500"}`}>YAML</button></div><button onClick={goToConfiguration} className="inline-flex items-center gap-1 rounded-lg border border-cyan-500/30 px-3 py-1.5 text-[10px] text-cyan-200"><Plus className="h-3 w-3" />Create configuration</button></div>
-                        {configurationTab === "select" ? <><div><h3 className="text-sm font-semibold">Deployment configurations</h3><p className="mt-1 text-[10px] text-slate-500">Cluster is immutable here and comes from each Configuration. Select multiple items only when they target the same cluster.</p></div><div className="max-h-56 space-y-2 overflow-y-auto pr-1">{artifacts.length ? artifacts.map((artifact) => { const details = artifactDetails(artifact); const selected = selectedArtifacts.includes(artifact.artifact_id); return <div key={artifact.artifact_id} className={`flex items-center gap-2 rounded-xl border p-2.5 ${selected ? "border-cyan-400/50 bg-cyan-400/[0.08]" : "border-slate-800 bg-slate-900/30"}`}><button type="button" onClick={() => toggleArtifact(artifact.artifact_id)} className="flex min-w-0 flex-1 items-center gap-3 text-left"><span className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-md border ${selected ? "border-cyan-400 bg-cyan-400 text-slate-950" : "border-slate-600"}`}>{selected && <CheckCircle2 className="h-3.5 w-3.5" />}</span><span className="min-w-0 flex-1"><span className="block truncate text-xs font-semibold text-slate-200">{details.model}</span><span className="mt-0.5 block truncate text-[10px] text-slate-500">{details.guide} · {details.topology} · cluster {details.cluster}</span></span></button><button onClick={() => inspectArtifact(artifact.artifact_id)} className="inline-flex items-center gap-1 rounded-lg border border-slate-700 px-2 py-1.5 text-[9px] text-slate-400 hover:text-cyan-200"><Code2 className="h-3 w-3" />View YAML</button></div>; }) : <div className="rounded-xl border border-dashed border-slate-700 p-6 text-center text-xs text-slate-500">No saved configurations. Create one with the existing Configuration workflow.</div>}</div>{selectedArtifacts.length > 0 && <div className={`flex items-center gap-2 rounded-lg border px-3 py-2 text-[10px] ${selectedClusterSessions.length === 1 ? "border-emerald-500/25 bg-emerald-500/[0.06] text-emerald-200" : "border-amber-500/25 bg-amber-500/[0.06] text-amber-200"}`}><Server className="h-3.5 w-3.5" />Deploy target: {selectedClusterNames.join(", ") || "No bound cluster"}{selectedClusterSessions.length > 1 && " · configurations must use the same cluster"}</div>}</> : <div className="space-y-3"><div className="flex flex-wrap items-center justify-between gap-2"><div><h3 className="text-sm font-semibold">Configuration manifest</h3><p className="mt-1 text-[10px] text-slate-500">Edit the manifest and save it as a new immutable Configuration. The original remains unchanged.</p></div><div className="flex gap-2"><label className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-slate-700 px-2 py-1.5 text-[9px] text-slate-400"><Upload className="h-3 w-3" />Load YAML<input type="file" accept=".yaml,.yml,text/yaml" className="hidden" onChange={(event) => { const file = event.target.files?.[0]; if (file) file.text().then(setYamlText); }} /></label><button onClick={saveYamlVariant} disabled={yamlSaving || yamlLoading || !yamlText.trim()} className="rounded-lg bg-cyan-400 px-3 py-1.5 text-[9px] font-semibold text-slate-950 disabled:opacity-40">{yamlSaving ? "Saving…" : "Save as new configuration"}</button></div></div>{yamlLoading ? <div className="h-56 animate-pulse rounded-xl bg-slate-900/60" /> : <textarea value={yamlText} onChange={(event) => setYamlText(event.target.value)} spellCheck={false} className="h-64 w-full resize-y rounded-xl border border-slate-700 bg-black/30 p-3 font-mono text-[10px] leading-5 text-slate-300 outline-none focus:border-cyan-500" />}</div>}
-                        <label className={`flex cursor-pointer items-start gap-3 rounded-xl border p-3 ${preserveDeployment ? "border-cyan-400/40 bg-cyan-400/[0.07]" : "border-slate-800 bg-slate-950/40"}`}><input type="checkbox" checked={preserveDeployment} onChange={(event) => setPreserveDeployment(event.target.checked)} className="mt-0.5 accent-cyan-400" /><span><span className="block text-xs font-semibold text-slate-200">Keep deployment namespace after evaluation</span><span className="mt-1 block text-[10px] leading-4 text-slate-500">Preserve the generated Kubernetes namespace and ready endpoint for Monitoring. The deployment will remain visible through the deployments API and must be cleaned manually later.</span></span></label>
+                        {configurationTab === "select" ? <><div><h3 className="text-sm font-semibold">Deployment configurations</h3><p className="mt-1 text-[10px] text-slate-500">Shows configurations selected for this task and YAMLs from successful deployments. Draft artifacts do not accumulate here.</p></div><div className="max-h-56 space-y-2 overflow-y-auto pr-1">{visibleArtifacts.length ? visibleArtifacts.map((artifact) => { const details = artifactDetails(artifact); const selected = selectedArtifacts.includes(artifact.artifact_id); return <div key={artifact.artifact_id} className={`flex items-center gap-2 rounded-xl border p-2.5 ${selected ? "border-cyan-400/50 bg-cyan-400/[0.08]" : "border-slate-800 bg-slate-900/30"}`}><button type="button" onClick={() => toggleArtifact(artifact.artifact_id)} className="flex min-w-0 flex-1 items-center gap-3 text-left"><span className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-md border ${selected ? "border-cyan-400 bg-cyan-400 text-slate-950" : "border-slate-600"}`}>{selected && <CheckCircle2 className="h-3.5 w-3.5" />}</span><span className="min-w-0 flex-1"><span className="block truncate text-xs font-semibold text-slate-200">{details.model}</span><span className="mt-0.5 block truncate text-[10px] text-slate-500">{details.guide} · {details.topology} · cluster {details.cluster}</span></span></button><button onClick={() => inspectArtifact(artifact.artifact_id)} className="inline-flex items-center gap-1 rounded-lg border border-slate-700 px-2 py-1.5 text-[9px] text-slate-400 hover:text-cyan-200"><Code2 className="h-3 w-3" />View YAML</button><button title="Delete saved YAML" onClick={() => deleteArtifact(artifact.artifact_id)} className="rounded-lg border border-red-500/25 p-1.5 text-red-300 hover:bg-red-500/10"><Trash2 className="h-3 w-3" /></button></div>; }) : <div className="rounded-xl border border-dashed border-slate-700 p-6 text-center text-xs text-slate-500">No selected or successfully deployed configurations. Create one to continue.</div>}</div>{selectedArtifacts.length > 0 && <div className={`flex items-center gap-2 rounded-lg border px-3 py-2 text-[10px] ${selectedClusterSessions.length === 1 ? "border-emerald-500/25 bg-emerald-500/[0.06] text-emerald-200" : "border-amber-500/25 bg-amber-500/[0.06] text-amber-200"}`}><Server className="h-3.5 w-3.5" />Deploy target: {selectedClusterNames.join(", ") || "No bound cluster"}{selectedClusterSessions.length > 1 && " · configurations must use the same cluster"}</div>}</> : <div className="space-y-3"><div className="flex flex-wrap items-center justify-between gap-2"><div><h3 className="text-sm font-semibold">Configuration manifest</h3><p className="mt-1 text-[10px] text-slate-500">Edit the manifest and save it as a new immutable Configuration. The original remains unchanged.</p></div><div className="flex gap-2"><label className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-slate-700 px-2 py-1.5 text-[9px] text-slate-400"><Upload className="h-3 w-3" />Load YAML<input type="file" accept=".yaml,.yml,text/yaml" className="hidden" onChange={(event) => { const file = event.target.files?.[0]; if (file) file.text().then(setYamlText); }} /></label><button onClick={saveYamlVariant} disabled={yamlSaving || yamlLoading || !yamlText.trim()} className="rounded-lg bg-cyan-400 px-3 py-1.5 text-[9px] font-semibold text-slate-950 disabled:opacity-40">{yamlSaving ? "Saving…" : "Save as new configuration"}</button></div></div>{yamlLoading ? <div className="h-56 animate-pulse rounded-xl bg-slate-900/60" /> : <textarea value={yamlText} onChange={(event) => setYamlText(event.target.value)} spellCheck={false} className="h-64 w-full resize-y rounded-xl border border-slate-700 bg-black/30 p-3 font-mono text-[10px] leading-5 text-slate-300 outline-none focus:border-cyan-500" />}</div>}
                     </section> : <section className="space-y-3"><div className="flex gap-1 rounded-lg border border-slate-800 bg-slate-900/40 p-1"><button onClick={() => setEndpointSource("discovered")} className={`flex-1 rounded-md px-3 py-2 text-[10px] ${endpointSource === "discovered" ? "bg-slate-700 text-slate-100" : "text-slate-500"}`}>Deployed services</button><button onClick={() => setEndpointSource("url")} className={`flex-1 rounded-md px-3 py-2 text-[10px] ${endpointSource === "url" ? "bg-slate-700 text-slate-100" : "text-slate-500"}`}>Enter URL</button></div>{endpointSource === "discovered" ? <label className="text-[11px] font-medium uppercase tracking-wide text-slate-400">Ready endpoint<select className={inputClass} value={targetId} onChange={(event) => setTargetId(event.target.value)}><option value="">Select an existing service</option>{readyDeployments.map((item) => <option key={item.execution_id} value={item.execution_id}>{item.model} · {item.namespace || "default"} · {item.forwarded_endpoint || item.endpoint}</option>)}</select></label> : <div><label className="text-[11px] font-medium uppercase tracking-wide text-slate-400">Endpoint URL<input type="url" placeholder="http://model-service.example:8000" className={inputClass} value={customEndpoint} onChange={(event) => setCustomEndpoint(event.target.value)} /></label><p className="mt-2 flex items-start gap-1.5 text-[10px] leading-4 text-amber-300"><Info className="mt-0.5 h-3 w-3 shrink-0" />The current API can run URLs already linked to a discovered deployment. Arbitrary external URLs require later backend approval; this UI will validate and explain instead of silently failing.</p></div>}</section>}
+                    </>}
 
-                    <section className="rounded-xl border border-slate-800/80 bg-[#0a0f1b]/80 p-3">
+                    {wizardStep === 1 && <section className="rounded-xl border border-slate-800/80 bg-[#0a0f1b]/80 p-3">
                         <div className="mb-3 flex items-center gap-2.5"><span className="flex h-6 w-6 items-center justify-center rounded-md border border-emerald-500/25 bg-emerald-500/10 text-[9px] font-black text-emerald-300">02</span><div><h3 className="text-xs font-bold">Benchmark traffic</h3><p className="text-[9px] text-slate-500">These settings define only the traffic sent to each configuration.</p></div></div>
-                        <div className="grid gap-3 md:grid-cols-2 lg:grid-cols-4"><label className="text-xs text-slate-400">Task name<input className={inputClass} value={name} onChange={(event) => setName(event.target.value)} /></label><label className="text-xs text-slate-400">Benchmark runner<select className={inputClass} value={benchmark.harness} onChange={(event) => setBenchmark((current) => ({ ...current, harness: event.target.value }))}><option>inference-perf</option><option>guidellm</option><option>vllm-benchmark</option></select></label><div><label className="text-xs text-slate-400">Traffic profile<input className={inputClass} value={benchmark.workload} onChange={(event) => setBenchmark((current) => ({ ...current, workload: event.target.value }))} /></label><button onClick={() => setWorkloadExpanded((current) => !current)} className="mt-1 inline-flex items-center gap-1 text-[9px] text-cyan-300"><FileCode2 className="h-3 w-3" />{workloadExpanded ? "Hide traffic details" : "View traffic details"}</button></div><label className="text-xs text-slate-400">Traffic workers<input type="number" min="1" max="32" className={inputClass} value={benchmark.parallelism} onChange={(event) => setBenchmark((current) => ({ ...current, parallelism: event.target.value }))} /></label></div>{workloadExpanded && <div className="mt-3 grid gap-3 rounded-xl border border-slate-700 bg-black/20 p-3 lg:grid-cols-[260px_1fr]"><div><h4 className="text-xs font-semibold text-slate-200">Traffic generation profile</h4><p className="mt-2 text-[10px] leading-5 text-slate-500">This server-side YAML tells the benchmark runner how to generate traffic: request rate and duration, prompt/output token distributions, streaming behavior, timeouts, and report detail. It never changes the deployed model service.</p><p className="mt-2 text-[10px] text-amber-300">The filename must already exist in the benchmark environment. Editing this preview does not upload a new traffic profile.</p></div><pre className="max-h-52 overflow-auto rounded-lg border border-slate-800 bg-slate-950 p-3 font-mono text-[9px] leading-4 text-slate-400">{benchmark.workload === "sanity_random.yaml" ? DEFAULT_WORKLOAD_YAML : `# Preview is unavailable for ${benchmark.workload}.\n# The selected file is resolved by llm-d-benchmark at run time.`}</pre></div>}
+                        <div className="grid gap-3 md:grid-cols-2 lg:grid-cols-4"><label className="text-xs text-slate-400">Task name<input className={inputClass} value={name} onChange={(event) => setName(event.target.value)} /></label><label className="text-xs text-slate-400">Benchmark runner<select className={inputClass} value={benchmark.harness} onChange={(event) => setBenchmark((current) => ({ ...current, harness: event.target.value }))}><option>inference-perf</option><option>guidellm</option><option>vllm-benchmark</option></select></label><div><label className="text-xs text-slate-400">Traffic profile name<input className={inputClass} value={benchmark.workload} onChange={(event) => setBenchmark((current) => ({ ...current, workload: event.target.value }))} /></label><button onClick={() => setWorkloadExpanded((current) => !current)} className="mt-1 inline-flex items-center gap-1 text-[9px] text-cyan-300"><FileCode2 className="h-3 w-3" />{workloadExpanded ? "Hide YAML editor" : "Edit traffic YAML"}</button></div><label className="text-xs text-slate-400">Traffic workers<input type="number" min="1" max="32" className={inputClass} value={benchmark.parallelism} onChange={(event) => setBenchmark((current) => ({ ...current, parallelism: event.target.value }))} /></label></div>{workloadExpanded && <div className="mt-3 grid gap-3 rounded-xl border border-slate-700 bg-black/20 p-3 lg:grid-cols-[260px_1fr]"><div><h4 className="text-xs font-semibold text-slate-200">Editable traffic profile</h4><p className="mt-2 text-[10px] leading-5 text-slate-500">Edit or upload the YAML used for this task. It is validated by the API, stored only inside this benchmark run, and passed through <span className="font-mono">--workload-file-path</span>.</p><label className="mt-3 inline-flex cursor-pointer items-center gap-1 border border-slate-700 px-2 py-1.5 text-[9px] text-slate-300"><Upload className="h-3 w-3" />Load YAML<input type="file" accept=".yaml,.yml,text/yaml" className="hidden" onChange={(event) => { const file = event.target.files?.[0]; if (file) file.text().then(setWorkloadYaml); event.target.value = ""; }} /></label><p className="mt-2 text-[9px] text-amber-300">Matrix or shared-prefix mode overrides this YAML.</p></div><textarea aria-label="Editable benchmark traffic YAML" value={workloadYaml} onChange={(event) => setWorkloadYaml(event.target.value)} spellCheck={false} className="h-64 w-full resize-y rounded-lg border border-slate-800 bg-slate-950 p-3 font-mono text-[9px] leading-4 text-slate-300 outline-none focus:border-cyan-500" /></div>}
+                        <div className="mt-3 rounded-lg border border-slate-800 bg-slate-950/45 p-3">
+                            <div className="flex items-center justify-between gap-3">
+                                <div>
+                                    <p className="text-xs font-semibold text-slate-300">ISL × OSL × concurrency matrix (optional)</p>
+                                    <p className="mt-0.5 text-[9px] text-slate-600">When set, each row below runs as its own exact-length benchmark instead of the traffic profile above; the concurrency stages run together within each row.</p>
+                                </div>
+                                <button type="button" onClick={() => setMatrixExpanded((current) => !current)} className="shrink-0 border border-slate-700 px-2 py-1 text-[9px] text-slate-300 hover:border-cyan-500/40 hover:text-cyan-200">{matrixExpanded ? "Hide matrix" : matrixPoints.length ? `${matrixPoints.length} point(s)` : "Add matrix"}</button>
+                            </div>
+                            {matrixExpanded && <div className="mt-3 space-y-3">
+                                <div>
+                                    <p className="mb-1 text-[9px] uppercase tracking-wide text-slate-500">Input/output length points (tokens)</p>
+                                    {matrixPoints.map((point, index) => <div key={index} className="mb-1.5 flex items-center gap-2">
+                                        <input type="number" min="1" placeholder="ISL" className={`${inputClass} mt-0`} value={point.isl} onChange={(event) => setMatrixPoints((current) => current.map((item, itemIndex) => itemIndex === index ? { ...item, isl: event.target.value } : item))} />
+                                        <input type="number" min="1" placeholder="OSL" className={`${inputClass} mt-0`} value={point.osl} onChange={(event) => setMatrixPoints((current) => current.map((item, itemIndex) => itemIndex === index ? { ...item, osl: event.target.value } : item))} />
+                                        <button type="button" onClick={() => setMatrixPoints((current) => current.filter((_, itemIndex) => itemIndex !== index))} className="shrink-0 text-slate-500 hover:text-red-300"><Trash2 className="h-3.5 w-3.5" /></button>
+                                    </div>)}
+                                    <button type="button" onClick={() => { setRateStages([]); setMatrixPoints((current) => [...current, { isl: 1024, osl: 128 }]); }} className="mt-1 inline-flex items-center gap-1 text-[9px] text-cyan-300"><Plus className="h-3 w-3" />Add ISL/OSL point</button>
+                                </div>
+                                <div>
+                                    <p className="mb-1 text-[9px] uppercase tracking-wide text-slate-500">Concurrency stages (leave empty for the default 1/8/32/64 sweep)</p>
+                                    {concurrencyStages.map((stage, index) => <div key={index} className="mb-1.5 flex items-center gap-2">
+                                        <input type="number" min="1" placeholder="Concurrency" className={`${inputClass} mt-0`} value={stage.concurrency} onChange={(event) => setConcurrencyStages((current) => current.map((item, itemIndex) => itemIndex === index ? { ...item, concurrency: event.target.value } : item))} />
+                                        <input type="number" min="1" placeholder="Requests" className={`${inputClass} mt-0`} value={stage.num_requests} onChange={(event) => setConcurrencyStages((current) => current.map((item, itemIndex) => itemIndex === index ? { ...item, num_requests: event.target.value } : item))} />
+                                        <button type="button" onClick={() => setConcurrencyStages((current) => current.filter((_, itemIndex) => itemIndex !== index))} className="shrink-0 text-slate-500 hover:text-red-300"><Trash2 className="h-3.5 w-3.5" /></button>
+                                    </div>)}
+                                    <button type="button" onClick={() => setConcurrencyStages((current) => [...current, { concurrency: 1, num_requests: 32 }])} className="mt-1 inline-flex items-center gap-1 text-[9px] text-cyan-300"><Plus className="h-3 w-3" />Add concurrency stage</button>
+                                </div>
+                                <label className="block text-xs text-slate-400">Warm-up requests (uncounted, run once before the sweep)<input type="number" min="0" max="50" className={inputClass} value={warmupRequests} onChange={(event) => setWarmupRequests(event.target.value)} /><span className="mt-1 block text-[9px] text-slate-600">Absorbs JIT/torch-compile cold-start cost so the first measured point isn't unfairly slower. Set to 0 to disable.</span></label>
+                            </div>}
+                        </div>
+                        <div className="mt-3 rounded-lg border border-slate-800 bg-slate-950/45 p-3">
+                            <div className="flex items-center justify-between gap-3">
+                                <div>
+                                    <p className="text-xs font-semibold text-slate-300">Shared-prefix rate ramp (optional)</p>
+                                    <p className="mt-0.5 text-[9px] text-slate-600">When set, one run drives an open-loop QPS ramp against reused system prompts instead of the traffic profile above -- for stressing prefix-cache reuse/offloading on any Guide. Mutually exclusive with the matrix above.</p>
+                                </div>
+                                <button type="button" onClick={() => setSharedPrefixExpanded((current) => !current)} className="shrink-0 border border-slate-700 px-2 py-1 text-[9px] text-slate-300 hover:border-cyan-500/40 hover:text-cyan-200">{sharedPrefixExpanded ? "Hide rate ramp" : rateStages.length ? `${rateStages.length} stage(s)` : "Add rate ramp"}</button>
+                            </div>
+                            {sharedPrefixExpanded && <div className="mt-3 space-y-3">
+                                <div className="grid gap-2 md:grid-cols-3">
+                                    <label className="text-xs text-slate-400">Shared-prompt groups<input type="number" min="1" className={inputClass} value={sharedPrefixConfig.num_groups} onChange={(event) => setSharedPrefixConfig((current) => ({ ...current, num_groups: event.target.value }))} /></label>
+                                    <label className="text-xs text-slate-400">Prompts per group<input type="number" min="1" className={inputClass} value={sharedPrefixConfig.num_prompts_per_group} onChange={(event) => setSharedPrefixConfig((current) => ({ ...current, num_prompts_per_group: event.target.value }))} /></label>
+                                    <label className="text-xs text-slate-400">System prompt length (tokens)<input type="number" min="1" className={inputClass} value={sharedPrefixConfig.system_prompt_len} onChange={(event) => setSharedPrefixConfig((current) => ({ ...current, system_prompt_len: event.target.value }))} /></label>
+                                    <label className="text-xs text-slate-400">Question length (tokens)<input type="number" min="1" className={inputClass} value={sharedPrefixConfig.question_len} onChange={(event) => setSharedPrefixConfig((current) => ({ ...current, question_len: event.target.value }))} /></label>
+                                    <label className="text-xs text-slate-400">Output length (tokens)<input type="number" min="1" className={inputClass} value={sharedPrefixConfig.output_len} onChange={(event) => setSharedPrefixConfig((current) => ({ ...current, output_len: event.target.value }))} /></label>
+                                    <label className="text-xs text-slate-400">Poisson interval (seconds)<input type="number" min="1" className={inputClass} value={sharedPrefixConfig.interval} onChange={(event) => setSharedPrefixConfig((current) => ({ ...current, interval: event.target.value }))} /></label>
+                                </div>
+                                <label className="flex items-center gap-2 text-xs text-slate-400"><input type="checkbox" checked={sharedPrefixConfig.enable_multi_turn_chat} onChange={(event) => setSharedPrefixConfig((current) => ({ ...current, enable_multi_turn_chat: event.target.checked }))} className="accent-cyan-400" />Enable multi-turn chat</label>
+                                <div>
+                                    <p className="mb-1 text-[9px] uppercase tracking-wide text-slate-500">Rate stages (target requests/second, ramped in order)</p>
+                                    {rateStages.map((stage, index) => <div key={index} className="mb-1.5 flex items-center gap-2">
+                                        <input type="number" min="0" step="0.1" placeholder="Rate (req/s)" className={`${inputClass} mt-0`} value={stage.rate} onChange={(event) => setRateStages((current) => current.map((item, itemIndex) => itemIndex === index ? { ...item, rate: event.target.value } : item))} />
+                                        <input type="number" min="1" placeholder="Duration (s)" className={`${inputClass} mt-0`} value={stage.duration} onChange={(event) => setRateStages((current) => current.map((item, itemIndex) => itemIndex === index ? { ...item, duration: event.target.value } : item))} />
+                                        <button type="button" onClick={() => setRateStages((current) => current.filter((_, itemIndex) => itemIndex !== index))} className="shrink-0 text-slate-500 hover:text-red-300"><Trash2 className="h-3.5 w-3.5" /></button>
+                                    </div>)}
+                                    <button type="button" onClick={() => { setMatrixPoints([]); setRateStages((current) => [...current, { rate: 1, duration: 60 }]); }} className="mt-1 inline-flex items-center gap-1 text-[9px] text-cyan-300"><Plus className="h-3 w-3" />Add rate stage</button>
+                                </div>
+                            </div>}
+                        </div>
+                        {mode === "deploy" && needsKubernetesServiceComparison && <label className={`mt-3 flex cursor-pointer items-start gap-2 rounded-lg border p-3 ${baselineTypes.includes('kubernetes-service') ? "border-emerald-500/40 bg-emerald-500/10" : "border-slate-800 bg-slate-950/45"}`}><input type="checkbox" checked={baselineTypes.includes('kubernetes-service')} onChange={() => toggleBaseline('kubernetes-service')} className="mt-0.5 accent-emerald-400" /><span><span className="flex items-center gap-2 text-[11px] font-semibold text-slate-200">Kubernetes Service round-robin <span className="border border-emerald-500/30 px-1 py-0.5 text-[8px] uppercase text-emerald-300">Required methodology</span></span><span className="mt-1 block text-[9px] text-slate-500">Runs the identical workload on the identical modelserver pods through a stock Kubernetes Service that completely bypasses EPP. The deployment remains alive until both arms finish.</span></span></label>}
                         {mode === "deploy" && <div className="mt-3 rounded-lg border border-slate-800 bg-slate-950/45 p-3"><div className="flex items-center justify-between gap-3"><div><p className="text-xs font-semibold text-slate-300">Comparison plan</p><p className="mt-0.5 text-[9px] text-slate-600">Based on the selected Guide configuration{selectedGuides.length === 1 ? `: ${selectedGuides[0]}` : 's'}.</p></div><button type="button" disabled={!selectedArtifacts.length} onClick={applyRecommendedComparison} className="border border-emerald-500/30 px-2 py-1 text-[9px] text-emerald-300 disabled:opacity-30">Use recommended</button></div>{needsOfficialComparison ? <label className={`mt-2 flex cursor-pointer items-start gap-2 rounded-lg border p-3 ${baselineTypes.includes('optimized-baseline') ? "border-emerald-500/40 bg-emerald-500/10" : "border-slate-800"}`}><input type="checkbox" checked={baselineTypes.includes('optimized-baseline')} onChange={() => toggleBaseline('optimized-baseline')} className="mt-0.5 accent-emerald-400" /><span><span className="flex items-center gap-2 text-[11px] font-semibold text-slate-200">llm-d optimized-baseline Guide <span className="border border-emerald-500/30 px-1 py-0.5 text-[8px] uppercase text-emerald-300">Recommended official comparison</span></span><span className="mt-1 block text-[9px] text-slate-500">Both candidate and comparison use llm-d Router. Recommended for P/D and tiered-cache evaluations.</span></span></label> : selectedArtifacts.length ? <div className="mt-2 rounded-lg border border-cyan-500/20 bg-cyan-500/5 p-3 text-[10px] text-slate-400">{onlyOptimizedBaseline ? 'The selected candidate is already the llm-d optimized-baseline Guide. No separate official baseline is required.' : 'No single official comparison is defined for this mixed selection. Absolute candidate results will still be compared.'}</div> : <div className="mt-2 rounded-lg border border-slate-800 p-3 text-[10px] text-slate-500">Select one or more deployment configurations to receive a comparison recommendation.</div>}<details className="mt-2 rounded-lg border border-amber-500/20 bg-amber-500/5 p-2.5"><summary className="cursor-pointer text-[10px] font-semibold text-amber-200">Optional Prism experimental references</summary><p className="mt-2 text-[9px] leading-4 text-slate-500">Not official llm-d Guides. Use for exploratory context only; they may change more than one architectural variable.</p><div className="mt-2 grid gap-2 md:grid-cols-2"><label className={`flex cursor-pointer items-start gap-2 rounded border p-2 ${baselineTypes.includes('direct-vllm') ? "border-amber-500/40 bg-amber-500/10" : "border-slate-800"}`}><input type="checkbox" checked={baselineTypes.includes('direct-vllm')} onChange={() => toggleBaseline('direct-vllm')} className="mt-0.5 accent-amber-400" /><span><span className="block text-[10px] text-slate-200">Prism plain vLLM reference</span><span className="text-[9px] text-slate-500">Prism-generated, no Router; broad end-to-end reference.</span></span></label>{onlyOptimizedBaseline && <label className={`flex items-start gap-2 rounded border p-2 ${!neutralReferenceApplicable ? "cursor-not-allowed border-slate-800 opacity-45" : baselineTypes.includes('router-neutral') ? "cursor-pointer border-amber-500/40 bg-amber-500/10" : "cursor-pointer border-slate-800"}`}><input type="checkbox" disabled={!neutralReferenceApplicable} checked={baselineTypes.includes('router-neutral')} onChange={() => toggleBaseline('router-neutral')} className="mt-0.5 accent-amber-400" /><span><span className="block text-[10px] text-slate-200">Prism neutral-router reference</span><span className="text-[9px] text-slate-500">EPP/Envoy + random-picker; {!neutralReferenceApplicable ? 'requires a selected optimized-baseline configuration with at least 2 replicas.' : 'isolates routing-policy effects.'}</span></span></label>}</div></details>{!baselineTypes.length && <p className="mt-2 text-[9px] text-slate-500">No comparison selected — absolute candidate metrics only.</p>}</div>}
-                    </section>
+                        {mode === "deploy" && <label className={`mt-3 flex cursor-pointer items-start gap-3 rounded-xl border p-3 ${preserveDeployment ? "border-cyan-400/40 bg-cyan-400/[0.07]" : "border-slate-800 bg-slate-950/40"}`}><input type="checkbox" checked={preserveDeployment} onChange={(event) => setPreserveDeployment(event.target.checked)} className="mt-0.5 accent-cyan-400" /><span><span className="block text-xs font-semibold text-slate-200">Keep deployment namespace after evaluation</span><span className="mt-1 block text-[10px] leading-4 text-slate-500">Preserve the generated namespace and ready endpoint for Monitoring. Cleanup must be performed manually later.</span></span></label>}
+                    </section>}
 
-                    <div className="sticky -bottom-4 z-20 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-700/70 bg-[#090e18]/95 p-2.5 shadow-[0_-10px_30px_rgba(2,6,23,.6)] backdrop-blur-xl"><div className="flex items-center gap-2"><span className={`h-2 w-2 rounded-full ${mode === "deploy" ? selectedArtifacts.length && selectedClusterSessions.length === 1 ? "bg-emerald-400 shadow-[0_0_8px_#34d399]" : "bg-amber-400" : targetId || customEndpoint ? "bg-emerald-400 shadow-[0_0_8px_#34d399]" : "bg-amber-400"}`} /><p className="text-[10px] text-slate-400">{mode === "deploy" ? `${selectedArtifacts.length} configuration${selectedArtifacts.length === 1 ? "" : "s"} selected` : endpointSource === "url" ? customEndpoint || "Enter an endpoint URL" : targetId ? "Endpoint ready" : "Select an endpoint"}</p></div><div className="flex gap-2"><button onClick={() => setIsNewTaskOpen(false)} className="h-8 rounded-md border border-slate-700 px-3 text-[10px] text-slate-300 hover:bg-slate-800">Cancel</button><button disabled={busy || (mode === "deploy" ? !selectedArtifacts.length || selectedClusterSessions.length !== 1 : endpointSource === "url" ? !customEndpoint : !targetId)} onClick={createTask} className="inline-flex h-8 items-center gap-1.5 rounded-md bg-gradient-to-r from-cyan-400 to-blue-500 px-4 text-[10px] font-bold text-slate-950 shadow-[0_6px_18px_rgba(34,211,238,.16)] hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-40">{busy ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}Launch evaluation</button></div></div>
+                    <div className="sticky -bottom-4 z-20 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-700/70 bg-[#090e18]/95 p-2.5 shadow-[0_-10px_30px_rgba(2,6,23,.6)] backdrop-blur-xl"><div className="flex items-center gap-2"><span className={`h-2 w-2 rounded-full ${mode === "deploy" ? selectedArtifacts.length && selectedClusterSessions.length === 1 ? "bg-emerald-400 shadow-[0_0_8px_#34d399]" : "bg-amber-400" : targetId || customEndpoint ? "bg-emerald-400 shadow-[0_0_8px_#34d399]" : "bg-amber-400"}`} /><p className="text-[10px] text-slate-400">{mode === "deploy" ? `${selectedArtifacts.length} configuration${selectedArtifacts.length === 1 ? "" : "s"} selected` : endpointSource === "url" ? customEndpoint || "Enter an endpoint URL" : targetId ? "Endpoint ready" : "Select an endpoint"}</p></div><div className="flex gap-2"><button onClick={() => setIsNewTaskOpen(false)} className="h-8 rounded-md border border-slate-700 px-3 text-[10px] text-slate-300 hover:bg-slate-800">Cancel</button>{wizardStep === 1 && <button onClick={() => goToWizardStep(0)} className="inline-flex h-8 items-center gap-1 rounded-md border border-slate-700 px-3 text-[10px] text-slate-300 hover:bg-slate-800"><ChevronLeft className="h-3.5 w-3.5" />Back</button>}{wizardStep === 0 ? <button disabled={mode === "deploy" ? !selectedArtifacts.length || selectedClusterSessions.length !== 1 : endpointSource === "url" ? !customEndpoint : !targetId} onClick={() => goToWizardStep(1)} className="inline-flex h-8 items-center gap-1.5 rounded-md bg-gradient-to-r from-cyan-400 to-blue-500 px-4 text-[10px] font-bold text-slate-950 disabled:cursor-not-allowed disabled:opacity-40">Next<ChevronRight className="h-3.5 w-3.5" /></button> : <button disabled={busy} onClick={createTask} className="inline-flex h-8 items-center gap-1.5 rounded-md bg-gradient-to-r from-cyan-400 to-blue-500 px-4 text-[10px] font-bold text-slate-950 shadow-[0_6px_18px_rgba(34,211,238,.16)] hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-40">{busy ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}Launch evaluation</button>}</div></div>
                 </div>
             </Modal>
         </section>

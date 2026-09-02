@@ -68,12 +68,18 @@ class BaselineVllmAdapter:
             raise RuntimeError((stderr or stdout).strip())
         policy = execution_context.get("deployment_policy") or {}
         model_secret = policy.get("model_secret") or {}
-        if model_secret.get("mode") == "existing-secret":
+        model_token = execution_context.get("model_token")
+        if model_token:
+            create_secret = getattr(self._runner, "create_model_secret_from_token", None)
+            if not callable(create_secret):
+                raise RuntimeError("deployment runner cannot provision the supplied model token")
+            await create_secret(namespace, model_token)
+        elif model_secret.get("mode") == "existing-secret":
             await self._runner.copy_model_secret(
                 namespace, str(model_secret.get("sourceNamespace") or ""),
                 str(model_secret.get("sourceName") or ""),
             )
-        elif self._parameters_from_artifact_path(artifact).get("needs_token", True):
+        elif model_secret.get("mode") == "host" and self._parameters_from_artifact_path(artifact).get("needs_token", True):
             token_file = Path.home() / ".cache" / "huggingface" / "token"
             create_secret = getattr(self._runner, "create_model_secret", None)
             if callable(create_secret) and token_file.is_file():
@@ -214,7 +220,9 @@ class BaselineVllmAdapter:
         if parameters["model_source"] != "shared-path":
             environment.append({
                 "name": "HF_TOKEN",
-                "valueFrom": {"secretKeyRef": {"name": "llm-d-hf-token", "key": "HF_TOKEN"}},
+                "valueFrom": {"secretKeyRef": {
+                    "name": "llm-d-hf-token", "key": "HF_TOKEN", "optional": True,
+                }},
             })
         if parameters["model_source"] == "auto-cache":
             environment.append({"name": "HF_HOME", "value": "/model-cache"})
@@ -237,7 +245,7 @@ class BaselineVllmAdapter:
             "resourceClaims": [{"name": claim_name, "resourceClaimTemplateName": claim_name}],
         }
         if parameters["mount_path"]:
-            pod_spec["volumes"] = [{"name": "model-cache", "hostPath": {"path": parameters["mount_path"], "type": "Directory"}}]
+            pod_spec["volumes"] = [{"name": "model-cache", "hostPath": {"path": parameters["mount_path"], "type": "DirectoryOrCreate"}}]
             pod_spec["containers"][0]["volumeMounts"] = [{
                 "name": "model-cache", "mountPath": "/model-cache",
                 "readOnly": parameters["model_source"] == "shared-path",

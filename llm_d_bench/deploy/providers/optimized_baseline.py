@@ -171,7 +171,13 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
             raise RuntimeError((stderr or stdout or "registered guide deployment failed").strip())
         deployment_policy = execution_context.get("deployment_policy") or {}
         model_secret = deployment_policy.get("model_secret") or {}
-        if model_secret.get("mode") == "existing-secret":
+        model_token = execution_context.get("model_token")
+        if model_token:
+            create_secret = getattr(self._command_runner, "create_model_secret_from_token", None)
+            if not callable(create_secret):
+                raise RuntimeError("registered guide runner cannot provision the supplied model token")
+            await create_secret(namespace, model_token)
+        elif model_secret.get("mode") == "existing-secret":
             copy_secret = getattr(self._command_runner, "copy_model_secret", None)
             if not callable(copy_secret):
                 raise RuntimeError("registered guide runner cannot copy the selected model secret")
@@ -180,7 +186,7 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
                 str(model_secret.get("sourceNamespace") or ""),
                 str(model_secret.get("sourceName") or ""),
             )
-        elif self._policy.model_token_file and not self._deployment_parameters_from_artifact(artifact).get("mount_path"):
+        elif model_secret.get("mode") == "host" and self._policy.model_token_file and not self._deployment_parameters_from_artifact(artifact).get("mount_path"):
             create_secret = getattr(self._command_runner, "create_model_secret", None)
             if not callable(create_secret):
                 raise RuntimeError("registered guide runner cannot provision the required model secret")
@@ -575,7 +581,7 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
             f"{volumes_marker}        - name: model-cache\n"
             "          hostPath:\n"
             f"            path: {host_path}\n"
-            "            type: Directory\n",
+            "            type: DirectoryOrCreate\n",
             1,
         )
 

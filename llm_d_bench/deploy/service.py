@@ -126,7 +126,9 @@ def _readiness_is_transient(reasons: list[str]) -> bool:
 class DeploymentService(Protocol):
     """Public deploy command and observation boundary."""
 
-    async def create(self, request: DeploymentCreateRequest) -> DeploymentExecution: ...
+    async def create(
+        self, request: DeploymentCreateRequest, *, model_token: str | None = None
+    ) -> DeploymentExecution: ...
 
     async def kill(
         self,
@@ -170,7 +172,9 @@ class GuideAdapterDeploymentService:
         self._executions: dict[str, DeploymentExecution] = {}
         self._provider_executions: dict[str, tuple[GuideAdapter, GuideDeploymentArtifact, dict[str, Any]]] = {}
 
-    async def create(self, request: DeploymentCreateRequest) -> DeploymentExecution:
+    async def create(
+        self, request: DeploymentCreateRequest, *, model_token: str | None = None
+    ) -> DeploymentExecution:
         execution_id = str(uuid4())
         artifact_input = self._single_provider_artifact(request.configuration_artifacts)
         adapter = self._catalog.get_adapter(artifact_input.provider_ref)
@@ -221,6 +225,7 @@ class GuideAdapterDeploymentService:
             provider_execution = await adapter.deploy(provider_artifact, {
                 "namespace": namespace,
                 "deployment_policy": request.deployment_policy.value,
+                "model_token": model_token,
             })
             provider_execution["_artifact"] = provider_artifact
             deployment_snapshot = await adapter.diagnostics(provider_execution)
@@ -255,12 +260,13 @@ class GuideAdapterDeploymentService:
                 endpoint_url = str(provider_execution.get("endpoint_url") or "")
                 if not endpoint_url:
                     raise RuntimeError("provider readiness completed without an endpoint")
+                baseline_endpoint_url = str(provider_execution.get("baseline_endpoint_url") or "") or None
                 execution = DeploymentExecution(
                     execution_id=execution_id,
                     request_id=request.request_id,
                     status=DeploymentStatus.READY,
                     artifact=artifact,
-                    endpoint=DeploymentEndpoint(url=endpoint_url),
+                    endpoint=DeploymentEndpoint(url=endpoint_url, baseline_url=baseline_endpoint_url),
                     namespace=namespace,
                     configuration_artifacts=request.configuration_artifacts,
                     provenance=request.provenance,

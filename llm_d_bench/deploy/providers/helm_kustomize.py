@@ -266,7 +266,7 @@ class HelmKustomizeGuideAdapter:
         claim["spec"]["spec"]["devices"]["requests"][0]["exactly"]["count"] = parameters["tensor_parallel_size"]
         if parameters["mount_path"]:
             pod_spec = deployment["spec"]["template"]["spec"]
-            pod_spec.setdefault("volumes", []).append({"name": "model-cache", "hostPath": {"path": parameters["mount_path"], "type": "Directory"}})
+            pod_spec.setdefault("volumes", []).append({"name": "model-cache", "hostPath": {"path": parameters["mount_path"], "type": "DirectoryOrCreate"}})
             container.setdefault("volumeMounts", []).append({"name": "model-cache", "mountPath": "/model-cache", "readOnly": True})
 
     @staticmethod
