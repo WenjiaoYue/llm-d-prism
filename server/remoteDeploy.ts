@@ -179,6 +179,7 @@ function guideFor(plan: Record<string, unknown>): string {
     const source = String(plan.source || '');
     const prefillReplicas = Number(plan.prefillReplicas || 0);
     if (source === 'tiered-cache') return 'tiered-prefix-cache';
+    if (source === 'precise-prefix-cache') return 'precise-prefix-cache-routing';
     if (source === 'epd') throw Object.assign(new Error('E/P/D deployment is not supported by the installed OptimalBench CLI'), { status: 400 });
     return prefillReplicas > 0 ? 'pd-disaggregation' : 'optimized-baseline';
 }
@@ -238,7 +239,7 @@ function modelserverPatchCommand(
         ' if not container: continue',
         ' patch={"spec":{"template":{"spec":{"containers":[{"name":container["name"],"env":cfg["environment"]}]}}}}',
         ' if cfg["mountPath"]:',
-        '  patch["spec"]["template"]["spec"]["volumes"]=[{"name":"model-cache-hostpath","hostPath":{"path":cfg["mountPath"],"type":"Directory"}}]',
+        '  patch["spec"]["template"]["spec"]["volumes"]=[{"name":"model-cache-hostpath","hostPath":{"path":cfg["mountPath"],"type":"DirectoryOrCreate"}}]',
         '  patch["spec"]["template"]["spec"]["containers"][0]["volumeMounts"]=[{"name":"model-cache-hostpath","mountPath":"/model-cache","readOnly":True}]',
         '  patch["spec"]["template"]["spec"]["containers"][0]["env"].append({"name":"HF_HOME","value":"/model-cache"})',
         ' subprocess.check_call(["kubectl","patch",deployment,"-n",sys.argv[2],"--type","strategic","--patch",json.dumps(patch)])',

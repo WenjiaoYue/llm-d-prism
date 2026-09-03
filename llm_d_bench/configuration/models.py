@@ -126,7 +126,7 @@ class DeploymentContract(BaseModel):
 class ModelSecretConfiguration(BaseModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
-    mode: Literal["host", "existing-secret"] = "host"
+    mode: Literal["none", "host", "existing-secret"] = "none"
     source_namespace: str | None = Field(default=None, alias="sourceNamespace")
     source_name: str | None = Field(default=None, alias="sourceName")
 

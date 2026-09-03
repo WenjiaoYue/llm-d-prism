@@ -22,6 +22,7 @@ from llm_d_bench.deploy.providers.guide_adapter import (
     GuideDeploymentArtifact,
     ValidationResult,
 )
+from llm_d_bench.deploy.providers.target_node import configured_target_node
 
 CommandRunner = Callable[[list[str]], Awaitable[tuple[int, str, str]]]
 
@@ -33,7 +34,9 @@ class OptimizedBaselineGuidePolicy:
     namespace_prefix: str
     guide_root: Path
     overlay_path: Path
+    router_base_values_path: Path
     router_values_path: Path
+    neutral_router_values_path: Path
     router_chart: str
     router_chart_version: str
     router_release_name: str
@@ -50,6 +53,8 @@ class OptimizedBaselineGuidePolicy:
 
 class OptimizedBaselineGuideAdapter(GuideAdapter):
     """Deploy the upstream local XPU overlay without reimplementing the Guide."""
+
+    published_manifest_lifecycle = True
 
     def __init__(
         self,
@@ -132,7 +137,30 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
             source_ref=definition.source_ref,
             guide_content_hash=definition.content_hash,
             manifest_checksum=manifest_checksum,
+            deployment_contract={"routerProfile": overrides.get("routerProfile", "optimized-baseline")},
         )
+
+    async def install_published_router(
+        self, artifact: GuideDeploymentArtifact, execution_context: dict[str, Any]
+    ) -> None:
+        """Install the routed data plane before an exact published manifest is applied."""
+        namespace = self._namespace(execution_context)
+        profile = artifact.deployment_contract.get("routerProfile", "optimized-baseline")
+        values = (
+            self._policy.neutral_router_values_path
+            if profile in {"router-neutral", "router-round-robin"}
+            else self._policy.router_values_path
+        )
+        command = [
+            "helm", "upgrade", "--install", self._policy.router_release_name,
+            self._policy.router_chart, "--namespace", namespace,
+            "--version", self._policy.router_chart_version,
+            "--values", str(self._policy.router_base_values_path),
+            "--values", str(values),
+        ]
+        status, stdout, stderr = await self._command_runner(command)
+        if status != 0:
+            raise RuntimeError((stderr or stdout or "Router deployment failed").strip())
 
     async def deploy(self, artifact: GuideDeploymentArtifact, execution_context: dict[str, Any]) -> dict[str, Any]:
         self._validate_artifact(artifact)
@@ -141,7 +169,24 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
         status, stdout, stderr = await self._command_runner(["kubectl", "create", "namespace", namespace])
         if status != 0 and "alreadyexists" not in (stdout + stderr).lower():
             raise RuntimeError((stderr or stdout or "registered guide deployment failed").strip())
-        if self._policy.model_token_file:
+        deployment_policy = execution_context.get("deployment_policy") or {}
+        model_secret = deployment_policy.get("model_secret") or {}
+        model_token = execution_context.get("model_token")
+        if model_token:
+            create_secret = getattr(self._command_runner, "create_model_secret_from_token", None)
+            if not callable(create_secret):
+                raise RuntimeError("registered guide runner cannot provision the supplied model token")
+            await create_secret(namespace, model_token)
+        elif model_secret.get("mode") == "existing-secret":
+            copy_secret = getattr(self._command_runner, "copy_model_secret", None)
+            if not callable(copy_secret):
+                raise RuntimeError("registered guide runner cannot copy the selected model secret")
+            await copy_secret(
+                namespace,
+                str(model_secret.get("sourceNamespace") or ""),
+                str(model_secret.get("sourceName") or ""),
+            )
+        elif model_secret.get("mode") == "host" and self._policy.model_token_file and not self._deployment_parameters_from_artifact(artifact).get("mount_path"):
             create_secret = getattr(self._command_runner, "create_model_secret", None)
             if not callable(create_secret):
                 raise RuntimeError("registered guide runner cannot provision the required model secret")
@@ -158,6 +203,8 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
                 "--version",
                 self._policy.router_chart_version,
                 "--values",
+                str(self._policy.router_base_values_path),
+                "--values",
                 str(self._policy.router_values_path),
             ],
             ["kubectl", "apply", "--namespace", namespace, "--kustomize", str(rendered_overlay)],
@@ -171,6 +218,19 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
         if callable(take_evidence_refs):
             execution["evidence_refs"] = take_evidence_refs()
         return execution
+
+    @staticmethod
+    def _deployment_parameters_from_artifact(artifact: GuideDeploymentArtifact) -> dict[str, Any]:
+        manifest_ref = Path(artifact.manifest_ref or "")
+        if not manifest_ref.is_dir():
+            return {}
+        patch = manifest_ref / "patch-vllm.yaml"
+        if not patch.is_file():
+            return {}
+        try:
+            return {"mount_path": "/model-cache" if "/model-cache" in patch.read_text(encoding="utf-8") else ""}
+        except OSError:
+            return {}
 
     async def readiness(self, execution: dict[str, Any]) -> ValidationResult:
         namespace = str(execution["namespace"])
@@ -318,8 +378,16 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
             optional_arguments.append(f'{indent}- "--max-model-len={deployment["max_model_len"]}"')
         patch = patch[:model_argument.end()] + f"\n{'\n'.join(optional_arguments)}" + patch[model_argument.end():]
         if runtime["mount_host_path"]:
-            patch = self._inject_model_cache_mount(patch, runtime["mount_host_path"])
+            patch = self._inject_model_cache_mount(
+                patch, runtime["mount_host_path"], read_only=runtime["model_source"] == "shared-path"
+            )
         patch = self._inject_model_environment(patch, runtime.get("environment") or {})
+        target_node = configured_target_node()
+        if target_node:
+            patch_document = yaml.safe_load(patch)
+            pod_spec = patch_document["spec"]["template"]["spec"]
+            pod_spec.setdefault("nodeSelector", {})["kubernetes.io/hostname"] = target_node
+            patch = yaml.safe_dump(patch_document, sort_keys=False)
         patch_path.write_text(patch, encoding="utf-8")
         image_path = rendered_overlay / "kustomization.yaml"
         image_config = image_path.read_text(encoding="utf-8")
@@ -375,6 +443,7 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
         _image_parts(image)
         build_source_url = runtime.get("buildSourceUrl")
         mount_path = runtime.get("mountPath", "")
+        model_source = runtime.get("modelSource") or ("shared-path" if mount_path else "huggingface")
         if not isinstance(mount_path, str):
             raise ValueError("runtime.mountPath must be a string")
         if mount_path and (not mount_path.startswith("/") or "\n" in mount_path or "\r" in mount_path):
@@ -404,9 +473,13 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
                 "image_mode": image_mode,
                 "build_source_url": build_source_url or "",
                 "mount_host_path": mount_path,
-                "mounted_model_path": "/model-cache" if mount_path else "",
+                "mounted_model_path": "/model-cache" if mount_path and model_source == "shared-path" else "",
+                "model_source": model_source,
                 "configuration_source_document": source_document,
-                "environment": runtime.get("environment") if isinstance(runtime.get("environment"), dict) else {},
+                "environment": {
+                    **(runtime.get("environment") if isinstance(runtime.get("environment"), dict) else {}),
+                    **({"HF_HOME": "/model-cache"} if model_source == "auto-cache" else {}),
+                },
                 "official_guide": overrides.get("officialGuide") if isinstance(overrides.get("officialGuide"), dict) else None,
             },
         )
@@ -491,7 +564,7 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
         return patch.replace(marker, f"{marker}{environment}\n", 1)
 
     @staticmethod
-    def _inject_model_cache_mount(patch: str, host_path: str) -> str:
+    def _inject_model_cache_mount(patch: str, host_path: str, *, read_only: bool = True) -> str:
         volume_mount_marker = "          volumeMounts:\n"
         volumes_marker = "      volumes:\n"
         if volume_mount_marker not in patch or volumes_marker not in patch:
@@ -500,7 +573,7 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
             volume_mount_marker,
             f"{volume_mount_marker}            - mountPath: /model-cache\n"
             "              name: model-cache\n"
-            "              readOnly: true\n",
+            f"              readOnly: {str(read_only).lower()}\n",
             1,
         )
         return patch.replace(
@@ -508,7 +581,7 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
             f"{volumes_marker}        - name: model-cache\n"
             "          hostPath:\n"
             f"            path: {host_path}\n"
-            "            type: Directory\n",
+            "            type: DirectoryOrCreate\n",
             1,
         )
 

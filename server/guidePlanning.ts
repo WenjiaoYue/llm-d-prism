@@ -39,7 +39,7 @@ const FALLBACK_PATHS = [
 
 type JsonRecord = Record<string, any>;
 type CatalogEntry = { id: string; label: string; accelerators: Array<{ id: string; modelServers: Array<{ id: string; variants: string[] }> }> };
-type ManifestSet = { variant: string; files: Array<{ path: string; content: string }>; rendered: string; source: JsonRecord };
+type ManifestSet = { modelServer?: string; variant: string; files: Array<{ path: string; content: string }>; rendered: string; source: JsonRecord };
 
 let catalogCache: { expiresAt: number; paths: string[]; catalog: CatalogEntry[]; commit: string; localRoot?: string } | null = null;
 
@@ -71,6 +71,16 @@ function githubContentUrl(repository: string, manifestPath: string, ref: string)
 }
 
 async function loadGuidePaths(): Promise<{ paths: string[]; commit: string; localRoot?: string }> {
+    const configuredRoot = process.env.LLM_D_ROOT ? path.resolve(process.env.LLM_D_ROOT) : '';
+    if (configuredRoot && fs.existsSync(path.join(configuredRoot, 'guides'))) {
+        const commit = commandOutput('git', ['-C', configuredRoot, 'rev-parse', 'HEAD']);
+        const paths = commandOutput('git', ['-C', configuredRoot, 'ls-files', 'guides'])
+            .split('\n')
+            .filter((item) => /^guides\/[^/]+\/modelserver\/.+\.ya?ml$/i.test(item));
+        if (/^[0-9a-f]{40}$/.test(commit) && paths.length) {
+            return { paths, commit, localRoot: configuredRoot };
+        }
+    }
     try {
         const url = `${GITHUB_API}/repos/${GITHUB_REPOSITORY}/git/trees/${encodeURIComponent(GITHUB_REF)}?recursive=1`;
         let payload: JsonRecord;
@@ -221,7 +231,7 @@ function clusterProfile(version: JsonRecord, nodes: JsonRecord, deviceClasses: J
             model: device.attributes?.model?.string || device.attributes?.family?.string || null,
             family: device.attributes?.family?.string || null,
             pciAddress: device.attributes?.pciAddress?.string || device.attributes?.['resource.kubernetes.io/pciBusID']?.string || null,
-            memoryGiB: quantityNumber(device.capacity?.memory?.value),
+            memoryGiB: quantityNumber(device.capacity?.memory?.value ?? device.capacity?.memory),
             health: device.attributes?.health?.string || null,
         })),
     );
@@ -331,6 +341,14 @@ function estimateModel(model: string): JsonRecord {
     };
 }
 
+function knownAcceleratorMemoryGiB(model: unknown): number {
+    const name = String(model || '').toLowerCase();
+    if (/\bb60\b/.test(name)) return 24;
+    if (/max\s*1550|max_1550/.test(name)) return 48;
+    if (/max\s*1100|max_1100/.test(name)) return 48;
+    return 0;
+}
+
 function acceleratorResource(resources: JsonRecord): [string, number] | null {
     for (const [name, value] of Object.entries(resources || {})) {
         if (/gpu|gaudi|xpu|tpu/i.test(name)) return [name, Number(value) || 0];
@@ -338,7 +356,154 @@ function acceleratorResource(resources: JsonRecord): [string, number] | null {
     return null;
 }
 
-function planDocuments(documents: any[], model: string, machine: JsonRecord, cluster: JsonRecord | null, requested: JsonRecord = {}) {
+function setArgument(args: any[], name: string, value: number): void {
+    const flag = `--${name}`;
+    const index = args.findIndex((item) => typeof item === 'string' && (item === flag || item.startsWith(`${flag}=`)));
+    if (index < 0) {
+        args.push(`${flag}=${value}`);
+    } else if (args[index] === flag && index + 1 < args.length) {
+        args[index + 1] = String(value);
+    } else {
+        args[index] = `${flag}=${value}`;
+    }
+}
+
+function setShellArgument(command: string, name: string, value: number): string {
+    const pattern = new RegExp(`(--${name}(?:=|\\s+))[^\\s\\\\]+`, 'i');
+    if (pattern.test(command)) return command.replace(pattern, `$1${value}`);
+    return `${command.trimEnd()} \\\n                --${name}=${value}`;
+}
+
+const PD_ROUTING_PROXY_IMAGE = 'ghcr.io/llm-d/llm-d-router-disagg-sidecar:v0.9.0';
+
+// --- User-supplied custom patches -------------------------------------------------
+//
+// Some topologies (e.g. a hand-built RDMA dual-rail overlay) are not expressed by any
+// override this planner already understands, and are not published as a checked-in Guide
+// overlay either. Rather than growing planDocuments' override surface indefinitely, a user
+// can attach one or more small Kubernetes-style YAML patch documents to a single plan
+// request. Patches are applied only to the in-memory `documents` array produced for that
+// one request/response, are never written to disk or cached, and are never merged into the
+// Guide catalog. Other guides, other plan requests, and Evaluation runs that do not
+// themselves attach customPatches are therefore completely unaffected by this feature.
+const MAX_CUSTOM_PATCH_FILES = 20;
+const MAX_CUSTOM_PATCH_BYTES = 262_144; // 256 KiB per file, generous for a hand-written overlay
+
+type CustomPatchInput = { path?: unknown; content?: unknown };
+export type AppliedCustomPatch = { path: string; kind: string; name: string | null; action: 'merged' | 'appended' };
+
+function isPlainObject(value: unknown): value is JsonRecord {
+    return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function mergeArrayByName(target: any[], patch: any[]): any[] {
+    const targetHasNames = target.every((item) => isPlainObject(item) && typeof item.name === 'string');
+    const patchHasNames = patch.every((item) => isPlainObject(item) && typeof item.name === 'string');
+    // Without a shared "name" merge key on both sides (the convention Kubernetes strategic
+    // merge patch itself uses for containers/env/volumes/ports/device requests/...) there is
+    // no safe way to align entries positionally, so the patch's array simply replaces the
+    // guide's array — the same fallback JSON merge patch (RFC 7386) uses for arrays.
+    if (!targetHasNames || !patchHasNames) return patch;
+    const merged = target.map((item) => ({ ...item }));
+    for (const patchItem of patch) {
+        const index = merged.findIndex((item) => item.name === patchItem.name);
+        if (index >= 0) merged[index] = deepMergePatch(merged[index], patchItem);
+        else merged.push(patchItem);
+    }
+    return merged;
+}
+
+function deepMergePatch(target: any, patch: any): any {
+    if (Array.isArray(patch)) return Array.isArray(target) ? mergeArrayByName(target, patch) : patch;
+    if (isPlainObject(patch)) {
+        const base: JsonRecord = isPlainObject(target) ? { ...target } : {};
+        for (const [key, value] of Object.entries(patch)) {
+            base[key] = key in base ? deepMergePatch(base[key], value) : value;
+        }
+        return base;
+    }
+    return patch;
+}
+
+function findPatchTargetIndex(documents: any[], patchDocument: JsonRecord, fileLabel: string): number {
+    const kind = String(patchDocument.kind || '');
+    const name = patchDocument.metadata?.name ? String(patchDocument.metadata.name) : null;
+    const candidates = documents
+        .map((document, index) => ({ document, index }))
+        .filter(({ document }) => isPlainObject(document) && document.kind === kind && (!name || document.metadata?.name === name));
+    if (name) return candidates[0]?.index ?? -1;
+    if (candidates.length > 1) {
+        throw Object.assign(new Error(`Custom patch ${fileLabel} targets kind "${kind}" without metadata.name, and the base manifest has ${candidates.length} matching resources. Add metadata.name to disambiguate.`), { status: 400 });
+    }
+    return candidates[0]?.index ?? -1;
+}
+
+/**
+ * Merge user-uploaded patch YAML onto the planned documents for a single plan request.
+ * Mutates `documents` in place and returns what was applied so it can be surfaced back to
+ * the caller (and, downstream, recorded in the resulting configuration artifact's
+ * provenance) for audit/reproducibility. Never touches the shared guide catalog cache or
+ * any file on disk, so it cannot leak into other guides or other Evaluation runs.
+ */
+export function applyCustomPatches(documents: any[], customPatches: CustomPatchInput[], errors: string[], warnings: string[]): AppliedCustomPatch[] {
+    const applied: AppliedCustomPatch[] = [];
+    const files = Array.isArray(customPatches) ? customPatches : [];
+    if (files.length > MAX_CUSTOM_PATCH_FILES) {
+        errors.push(`Too many custom patch files (${files.length}); at most ${MAX_CUSTOM_PATCH_FILES} are allowed per plan request.`);
+        return applied;
+    }
+    for (const patchFile of files) {
+        const fileLabel = String(patchFile?.path || 'uploaded-patch.yaml').trim() || 'uploaded-patch.yaml';
+        const content = String(patchFile?.content || '');
+        if (!content.trim()) continue;
+        if (Buffer.byteLength(content, 'utf8') > MAX_CUSTOM_PATCH_BYTES) {
+            errors.push(`Custom patch ${fileLabel} is larger than the ${MAX_CUSTOM_PATCH_BYTES / 1024} KiB per-file limit.`);
+            continue;
+        }
+        let patchDocuments: any[];
+        try {
+            patchDocuments = [];
+            yaml.loadAll(content, (document) => { if (document) patchDocuments.push(document); });
+        } catch (error) {
+            errors.push(`Custom patch ${fileLabel} could not be parsed as YAML: ${error instanceof Error ? error.message : String(error)}`);
+            continue;
+        }
+        if (!patchDocuments.length) {
+            warnings.push(`Custom patch ${fileLabel} did not contain any YAML documents.`);
+            continue;
+        }
+        for (const patchDocument of patchDocuments) {
+            if (!isPlainObject(patchDocument)) {
+                errors.push(`Custom patch ${fileLabel} contains a document that is not a YAML mapping.`);
+                continue;
+            }
+            if (!patchDocument.kind) {
+                errors.push(`Custom patch ${fileLabel} has a document with no "kind"; it cannot be matched to a base manifest resource.`);
+                continue;
+            }
+            let targetIndex: number;
+            try {
+                targetIndex = findPatchTargetIndex(documents, patchDocument, fileLabel);
+            } catch (error) {
+                errors.push(error instanceof Error ? error.message : String(error));
+                continue;
+            }
+            const kind = String(patchDocument.kind);
+            const name = patchDocument.metadata?.name ? String(patchDocument.metadata.name) : null;
+            if (targetIndex >= 0) {
+                documents[targetIndex] = deepMergePatch(documents[targetIndex], patchDocument);
+                applied.push({ path: fileLabel, kind, name, action: 'merged' });
+            } else {
+                documents.push(patchDocument);
+                warnings.push(`Custom patch ${fileLabel} (${kind}${name ? `/${name}` : ''}) did not match an existing resource in the base manifest; it was added as a new resource.`);
+                applied.push({ path: fileLabel, kind, name, action: 'appended' });
+            }
+        }
+    }
+    return applied;
+}
+
+export function planDocuments(documents: any[], model: string, machine: JsonRecord, cluster: JsonRecord | null, requested: JsonRecord = {}) {
     const patches: JsonRecord[] = [];
     const warnings: string[] = [];
     const errors: string[] = [];
@@ -348,21 +513,55 @@ function planDocuments(documents: any[], model: string, machine: JsonRecord, clu
             || Object.values(cluster.allocatable?.accelerators || {}).reduce((sum: number, value) => sum + Number(value), 0)
         : 0;
     const clusterDevices: JsonRecord[] = cluster?.accelerator?.devices || [];
-    const clusterPciAddresses = new Set(clusterDevices.map((device) => String(device.pciAddress || '')).filter(Boolean));
+    const normalizePciAddress = (value: unknown) => String(value || '').trim().toLowerCase();
+    const clusterPciAddresses = new Set(clusterDevices.map((device) => normalizePciAddress(device.pciAddress)).filter(Boolean));
     const configuredDevices = String(process.env.PRISM_GPU_PCI_ALLOWLIST || '').split(',').map((item) => item.trim()).filter(Boolean);
-    const invalidConfiguredDevices = configuredDevices.filter((address) => !clusterPciAddresses.has(address));
-    if (cluster && invalidConfiguredDevices.length) {
+    const targetNode = String(process.env.PRISM_K8S_TARGET_NODE || '').trim();
+    const clusterNodeNames = new Set((cluster?.nodes || []).map((node: JsonRecord) => String(node.name || '')).filter(Boolean));
+    if (cluster && targetNode && clusterNodeNames.size && !clusterNodeNames.has(targetNode)) {
+        errors.push(`Selected cluster does not contain configured target node ${targetNode}; choose the cluster that owns the configured GPU allowlist.`);
+    }
+    // ResourceSlice discovery is a separate Kubernetes API call from node discovery and may
+    // transiently fail or return no device attributes while a cluster session is otherwise
+    // healthy. An empty PCI inventory is not evidence that every configured card is absent.
+    // Trust the launcher's node-scoped allowlist in that case; when inventory is available,
+    // continue to reject any real mismatch.
+    const hasPciInventory = clusterPciAddresses.size > 0;
+    const invalidConfiguredDevices = hasPciInventory
+        ? configuredDevices.filter((address) => !clusterPciAddresses.has(normalizePciAddress(address)))
+        : [];
+    if (cluster && hasPciInventory && invalidConfiguredDevices.length) {
         errors.push(`Configured GPU PCI address(es) are not present in the selected cluster: ${invalidConfiguredDevices.join(', ')}`);
     }
-    const validConfiguredDevices = configuredDevices.filter((address) => clusterPciAddresses.has(address));
+    if (cluster && configuredDevices.length && !hasPciInventory) {
+        warnings.push(`Kubernetes did not return DRA PCI-address inventory; using the ${configuredDevices.length}-device allowlist pinned to ${targetNode || 'the Prism target node'}.`);
+    }
+    const validConfiguredDevices = hasPciInventory
+        ? configuredDevices.filter((address) => clusterPciAddresses.has(normalizePciAddress(address)))
+        : configuredDevices;
     const availableAccelerators = validConfiguredDevices.length || clusterAccelerators || Number(machine.accelerator?.count || 0);
     const claimCountByRole: Record<string, number> = {};
     let guideReplicas = 0;
     let plannedReplicas = 0;
     let tensorParallelSize = 1;
+    const tensorParallelSizeByRole: Record<string, number> = {};
+    const guideReplicasByRole: Record<string, number> = {};
+    const plannedReplicasByRole: Record<string, number> = {};
     let acceleratorsPerReplica = 0;
     let cpuPerReplica = 0;
     let memoryPerReplicaGiB = 0;
+    const modelSource = String(requested.modelSource || (requested.modelPath ? 'shared-path' : 'huggingface'));
+    const modelHostPath = String(requested.modelPath || '').trim();
+    if (modelHostPath && (!path.posix.isAbsolute(modelHostPath) || modelHostPath.split('/').includes('..') || /[\r\n]/.test(modelHostPath))) {
+        errors.push('Shared model path must be an absolute worker-node path without .. segments or newlines.');
+    }
+    const modelArgument = modelSource === 'shared-path' && modelHostPath ? '/model-cache' : model;
+    // Only genuinely dual-role guides (prefill AND decode as independent workloads) send
+    // role-specific overrides (prefillReplicas/decodeTensorParallelSize/...). Single-role guides
+    // that happen to label their sole Deployment/ResourceClaimTemplate 'decode' or 'prefill' for
+    // other reasons (e.g. tiered-prefix-cache) must still honor the flat replicas/tensorParallelSize
+    // the user actually requested instead of silently falling back to the guide's hardcoded defaults.
+    const isDualRoleGuide = requested.guide === 'pd-disaggregation';
 
     const replace = (container: JsonRecord, key: string | number, value: any, pointer: string, reason: string) => {
         if (container[key] === value) return;
@@ -379,7 +578,7 @@ function planDocuments(documents: any[], model: string, machine: JsonRecord, clu
     documents.forEach((document, documentIndex) => {
         if (document?.kind !== 'ResourceClaimTemplate') return;
         const role = resourceRole(document);
-        const requestedTp = Number(requested[`${role}TensorParallelSize`] || (role === 'serving' ? requested.tensorParallelSize : 0));
+        const requestedTp = Number(requested[`${role}TensorParallelSize`] || ((role === 'serving' || !isDualRoleGuide) ? requested.tensorParallelSize : 0));
         const requests = document.spec?.spec?.devices?.requests || [];
         if (!requests.length) errors.push(`ResourceClaimTemplate ${document.metadata?.name || documentIndex} has no DRA device requests.`);
         for (let requestIndex = 0; requestIndex < requests.length; requestIndex += 1) {
@@ -409,10 +608,41 @@ function planDocuments(documents: any[], model: string, machine: JsonRecord, clu
             value.forEach((item, index) => {
                 if (typeof item === 'string') {
                     let next = item;
-                    next = next.replace(/(--model(?:-path)?(?:=|\s+))[^\s]+/i, `$1${model}`);
-                    const tpMatch = next.match(/--(?:tensor-parallel-size|tensor_parallel_size|tp_size)(?:=|\s+)(\d+)/i);
-                    if (tpMatch) tensorParallelSize = Number(tpMatch[1]);
-                    if (next !== item) replace(value, index, next, `${pointer}/${index}`, 'replace guide model');
+                    // Discrete "--model=X" / "--model-path=X" flag style.
+                    next = next.replace(/(--model(?:-path)?(?:=|\s+))[^\s]+/i, `$1${modelArgument}`);
+                    // Heredoc / inline-script style (e.g. `command: [bash, -c]` with a single
+                    // multi-line "exec vllm serve \\\n  <model> \\\n  --flag ..." string): the
+                    // model is a bare positional argument right after "serve", not a --model flag,
+                    // so the regex above never matches it and the guide's hardcoded model/flags
+                    // silently survive even when the user picked a different model/topology.
+                    next = next.replace(/(\bserve\b\s*(?:\\\s*\r?\n\s*)?)([^\s\\]+)/, (match, prefix, token) => (
+                        /^[\w.-]+\/[\w./-]+$/.test(token) ? `${prefix}${modelArgument}` : match
+                    ));
+                    const requestedTp = Number(requested[`${inheritedRole}TensorParallelSize`] || ((inheritedRole === 'serving' || !isDualRoleGuide) ? requested.tensorParallelSize : 0));
+                    const tpPattern = /(--(?:tensor-parallel-size|tensor_parallel_size|tp_size)(?:=|\s+))(\d+)/i;
+                    const tpMatch = next.match(tpPattern);
+                    if (requestedTp > 0) {
+                        if (tpMatch) next = next.replace(tpPattern, `$1${requestedTp}`);
+                        tensorParallelSize = requestedTp;
+                        tensorParallelSizeByRole[inheritedRole] = requestedTp;
+                    } else if (tpMatch) {
+                        tensorParallelSize = Number(tpMatch[1]);
+                        tensorParallelSizeByRole[inheritedRole] = tensorParallelSize;
+                    }
+                    // Only the bash script containing the vLLM invocation may receive
+                    // appended flags. The same traversal also visits command entries such
+                    // as "/bin/bash" and "-c", which must remain exact executable tokens.
+                    if (/\bvllm\s+serve\b/i.test(next)) {
+                        if (Number(requested.maxModelLen) > 0) next = setShellArgument(next, 'max-model-len', Number(requested.maxModelLen));
+                        if (Number(requested.maxNumSeqs) > 0) {
+                            next = next.replace(/--max-num-seq(?:=|\s+)/i, '--max-num-seqs=');
+                            next = setShellArgument(next, 'max-num-seqs', Number(requested.maxNumSeqs));
+                        }
+                        if (Number(requested.gpuMemoryUtilization) > 0 && Number(requested.gpuMemoryUtilization) <= 1) {
+                            next = setShellArgument(next, 'gpu-memory-utilization', Number(requested.gpuMemoryUtilization));
+                        }
+                    }
+                    if (next !== item) replace(value, index, next, `${pointer}/${index}`, 'replace guide model/runtime parameters');
                 } else walk(item, `${pointer}/${index}`, inheritedRole);
             });
             return;
@@ -420,13 +650,49 @@ function planDocuments(documents: any[], model: string, machine: JsonRecord, clu
         if (!value || typeof value !== 'object') return;
         const currentRole = resourceRole(value, inheritedRole);
         if (value.kind === 'Deployment' && value.spec) {
+            if (Number(value.spec.progressDeadlineSeconds || 0) < 1800) {
+                replace(value.spec, 'progressDeadlineSeconds', 1800, `${pointer}/spec/progressDeadlineSeconds`, 'allow XPU DRA allocation and model initialization to complete');
+            }
             const role = currentRole;
-            guideReplicas += Number(value.spec.replicas || 1);
+            const guideCount = Number(value.spec.replicas || 1);
+            guideReplicas += guideCount;
+            guideReplicasByRole[role] = (guideReplicasByRole[role] || 0) + guideCount;
             const containers = value.spec.template?.spec?.containers || [];
             let perReplica = 0;
             let deploymentCpu = 0;
             let deploymentMemory = 0;
             for (const container of containers) {
+                if (container.name === 'modelserver' && requested.runtimeImage) {
+                    replace(container, 'image', String(requested.runtimeImage), `${pointer}/spec/template/spec/containers/${containers.indexOf(container)}/image`, 'apply selected runtime image');
+                }
+                if (container.name === 'modelserver' && Array.isArray(container.env)) {
+                    for (const item of container.env) {
+                        if (item?.valueFrom?.secretKeyRef?.name === 'llm-d-hf-token') item.valueFrom.secretKeyRef.optional = true;
+                    }
+                }
+                if (container.name === 'modelserver' && modelHostPath) {
+                    const podSpec = value.spec.template?.spec || {};
+                    const volumes = Array.isArray(podSpec.volumes) ? podSpec.volumes : [];
+                    if (!Array.isArray(podSpec.volumes)) podSpec.volumes = volumes;
+                    const existingVolume = volumes.find((item: JsonRecord) => item?.name === 'model-cache');
+                    if (existingVolume) existingVolume.hostPath = { path: modelHostPath, type: 'DirectoryOrCreate' };
+                    else volumes.push({ name: 'model-cache', hostPath: { path: modelHostPath, type: 'DirectoryOrCreate' } });
+                    const mounts = Array.isArray(container.volumeMounts) ? container.volumeMounts : [];
+                    if (!Array.isArray(container.volumeMounts)) container.volumeMounts = mounts;
+                    if (!mounts.some((item: JsonRecord) => item?.name === 'model-cache')) mounts.push({ name: 'model-cache', mountPath: '/model-cache', readOnly: modelSource === 'shared-path' });
+                    if (modelSource === 'auto-cache') {
+                        const environment = Array.isArray(container.env) ? container.env : [];
+                        if (!Array.isArray(container.env)) container.env = environment;
+                        const hfHome = environment.find((item: JsonRecord) => item?.name === 'HF_HOME');
+                        if (hfHome) hfHome.value = '/model-cache';
+                        else environment.push({ name: 'HF_HOME', value: '/model-cache' });
+                        const disableXet = environment.find((item: JsonRecord) => item?.name === 'HF_HUB_DISABLE_XET');
+                        if (disableXet) disableXet.value = '1';
+                        else environment.push({ name: 'HF_HUB_DISABLE_XET', value: '1' });
+                    } else if (Array.isArray(container.env)) {
+                        container.env = container.env.filter((item: JsonRecord) => item?.valueFrom?.secretKeyRef?.name !== 'llm-d-hf-token');
+                    }
+                }
                 const proxyVariables = [
                     ['HTTP_PROXY', process.env.HTTP_PROXY || process.env.http_proxy],
                     ['HTTPS_PROXY', process.env.HTTPS_PROXY || process.env.https_proxy],
@@ -450,12 +716,21 @@ function planDocuments(documents: any[], model: string, machine: JsonRecord, clu
                 deploymentCpu += quantityNumber(limits.cpu);
                 deploymentMemory += quantityNumber(limits.memory);
             }
+            const initContainers = value.spec.template?.spec?.initContainers || [];
+            for (const container of initContainers) {
+                if (container.name === 'routing-proxy' && requested.guide === 'pd-disaggregation') {
+                    replace(container, 'image', PD_ROUTING_PROXY_IMAGE, `${pointer}/spec/template/spec/initContainers/${initContainers.indexOf(container)}/image`, 'pin routing proxy to the Guide release');
+                    if (container.imagePullPolicy === 'Always') {
+                        replace(container, 'imagePullPolicy', 'IfNotPresent', `${pointer}/spec/template/spec/initContainers/${initContainers.indexOf(container)}/imagePullPolicy`, 'avoid mutable nightly proxy pulls');
+                    }
+                    if (Array.isArray(container.args)) setArgument(container.args, 'vllm-port', 8200);
+                }
+            }
             perReplica = Math.max(perReplica, claimCountByRole[role] || claimCountByRole.serving || 0);
             acceleratorsPerReplica = Math.max(acceleratorsPerReplica, perReplica);
             cpuPerReplica = Math.max(cpuPerReplica, deploymentCpu);
             memoryPerReplicaGiB = Math.max(memoryPerReplicaGiB, deploymentMemory);
-            const guideCount = Number(value.spec.replicas || 1);
-            const requestedReplicas = Number(requested[`${role}Replicas`] || (role === 'serving' ? requested.replicas : 0));
+            const requestedReplicas = Number(requested[`${role}Replicas`] || ((role === 'serving' || !isDualRoleGuide) ? requested.replicas : 0));
             let capacity = Number.POSITIVE_INFINITY;
             if (availableAccelerators > 0 && perReplica > 0) capacity = Math.min(capacity, Math.floor(availableAccelerators / perReplica));
             const availableCpu = cluster?.allocatable?.cpu || machine.cpu?.logicalCores;
@@ -468,17 +743,25 @@ function planDocuments(documents: any[], model: string, machine: JsonRecord, clu
             if (requestedReplicas > capacity) warnings.push(`${role} replicas were reduced from ${requestedReplicas} to ${plannedCount} to fit selected cluster capacity.`);
             if (plannedCount !== guideCount) replace(value.spec, 'replicas', plannedCount, `${pointer}/spec/replicas`, requestedReplicas > 0 ? 'apply requested topology within cluster capacity' : 'fit detected machine or cluster capacity');
             plannedReplicas += plannedCount;
+            plannedReplicasByRole[role] = (plannedReplicasByRole[role] || 0) + plannedCount;
         }
         for (const [key, child] of Object.entries(value)) {
-            if (key === 'model' && typeof child === 'string') replace(value, key, model, `${pointer}/${key}`, 'replace guide model');
+            if (key === 'model' && typeof child === 'string') replace(value, key, modelArgument, `${pointer}/${key}`, modelHostPath ? 'serve selected shared model directory' : 'replace guide model');
             else if (key === 'llm-d.ai/model' && typeof child === 'string') replace(value, key, model.split('/').pop(), `${pointer}/${key}`, 'update model label');
             else {
-                if (key === 'args' && Array.isArray(child)) {
+                if (key === 'args' && Array.isArray(child) && value.name === 'modelserver') {
+                    // Guides that run the model server via `command: [bash, -c]` pack the whole
+                    // invocation into a single multi-line script string instead of discrete args
+                    // (e.g. tiered-prefix-cache). Model/TP/etc are rewritten in-place inside that
+                    // string by the array-string-item branch below (via the recursive walk(child,
+                    // ...) call), so appending extra flags here would just add inert bash
+                    // positional arguments that vLLM never sees.
+                    const isHeredocScript = child.some((item) => typeof item === 'string' && item.includes('\n'));
                     const modelIndex = child.findIndex((item) => typeof item === 'string' && !item.startsWith('-') && !item.startsWith('.') && /^[\w.-]+\/[\w./-]+$/.test(item));
-                    if (modelIndex >= 0) replace(child, modelIndex, model, `${pointer}/args/${modelIndex}`, 'replace guide model');
+                    if (modelIndex >= 0) replace(child, modelIndex, modelArgument, `${pointer}/args/${modelIndex}`, modelHostPath ? 'serve selected shared model directory' : 'replace guide model');
                     const role = currentRole;
-                    const requestedTp = Number(requested[`${role}TensorParallelSize`] || (role === 'serving' ? requested.tensorParallelSize : 0));
-                    if (requestedTp > 0) {
+                    const requestedTp = Number(requested[`${role}TensorParallelSize`] || ((role === 'serving' || !isDualRoleGuide) ? requested.tensorParallelSize : 0));
+                    if (requestedTp > 0 && !isHeredocScript) {
                         const tpIndex = child.findIndex((item) => typeof item === 'string' && /^--(?:tensor-parallel-size|tensor_parallel_size)(?:=|$)/.test(item));
                         if (tpIndex >= 0) replace(child, tpIndex, `--tensor-parallel-size=${requestedTp}`, `${pointer}/args/${tpIndex}`, 'apply requested tensor parallel size');
                         else if (requestedTp > 1) {
@@ -486,6 +769,14 @@ function planDocuments(documents: any[], model: string, machine: JsonRecord, clu
                             patches.push({ op: 'add', path: `${pointer}/args/-`, value: `--tensor-parallel-size=${requestedTp}`, reason: 'apply requested tensor parallel size' });
                         }
                         tensorParallelSize = requestedTp;
+                        tensorParallelSizeByRole[role] = requestedTp;
+                    }
+                    if (!isHeredocScript) {
+                        if (Number(requested.maxModelLen) > 0) setArgument(child, 'max-model-len', Number(requested.maxModelLen));
+                        if (Number(requested.maxNumSeqs) > 0) setArgument(child, 'max-num-seqs', Number(requested.maxNumSeqs));
+                        if (Number(requested.gpuMemoryUtilization) > 0 && Number(requested.gpuMemoryUtilization) <= 1) {
+                            setArgument(child, 'gpu-memory-utilization', Number(requested.gpuMemoryUtilization));
+                        }
                     }
                 }
                 walk(child, `${pointer}/${key.replace(/~/g, '~0').replace(/\//g, '~1')}`, currentRole);
@@ -495,13 +786,41 @@ function planDocuments(documents: any[], model: string, machine: JsonRecord, clu
     documents.forEach((document, index) => walk(document, `/documents/${index}`));
     if (!guideReplicas) warnings.push('No Deployment replica field was found; replica capacity was inherited from the guide unchanged.');
     if (!availableAccelerators) warnings.push('No local or Kubernetes accelerator was detected; accelerator requests were inherited from the guide and replicas were limited only by CPU/RAM.');
-    if (acceleratorsPerReplica && tensorParallelSize !== acceleratorsPerReplica) warnings.push(`Guide TP=${tensorParallelSize}, while the manifest requests ${acceleratorsPerReplica} accelerator(s) per replica.`);
+    for (const [role, claimCount] of Object.entries(claimCountByRole)) {
+        const roleTp = tensorParallelSizeByRole[role];
+        if (roleTp && claimCount && roleTp !== claimCount) warnings.push(`${role} TP=${roleTp}, while the manifest requests ${claimCount} accelerator(s) per replica.`);
+    }
     if (tensorParallelSize > 1 && !Object.keys(claimCountByRole).length) errors.push(`Requested TP=${tensorParallelSize}, but the selected Guide has no usable DRA ResourceClaimTemplate.`);
-    if (modelEstimate.estimatedWeightMemoryGiB && (cluster?.accelerator?.memoryGiB || machine.accelerator?.memoryGiB)) {
-        const acceleratorMemory = Number(cluster?.accelerator?.memoryGiB || machine.accelerator.memoryGiB);
-        const availableMemory = acceleratorMemory * tensorParallelSize;
-        if (modelEstimate.estimatedWeightMemoryGiB > availableMemory) errors.push(`Estimated model weight memory ${modelEstimate.estimatedWeightMemoryGiB} GiB exceeds TP=${tensorParallelSize} accelerator memory ${availableMemory} GiB.`);
+    const reportedAcceleratorMemory = Number(cluster?.accelerator?.memoryGiB || machine.accelerator?.memoryGiB || 0);
+    const acceleratorMemory = reportedAcceleratorMemory || knownAcceleratorMemoryGiB(
+        cluster?.accelerator?.model || machine.accelerator?.model
+    );
+    const acceleratorMemorySource = reportedAcceleratorMemory ? 'cluster-reported' : acceleratorMemory ? 'known-model-fallback' : null;
+    if (acceleratorMemorySource === 'known-model-fallback') {
+        warnings.push(`Accelerator memory was not reported by DRA; using the known ${acceleratorMemory} GiB capacity for ${cluster?.accelerator?.model || machine.accelerator?.model}.`);
+    }
+    const recommendedTensorParallelSize = modelEstimate.estimatedWeightMemoryGiB && acceleratorMemory
+        ? Math.max(1, Math.ceil(modelEstimate.estimatedWeightMemoryGiB / (acceleratorMemory * 0.9)))
+        : null;
+    const hasDisaggregatedRequest = requested.guide === 'pd-disaggregation';
+    if (recommendedTensorParallelSize) {
+        const requestedRoles = hasDisaggregatedRequest
+            ? [['prefill', Number(requested.prefillTensorParallelSize || tensorParallelSizeByRole.prefill || 1)], ['decode', Number(requested.decodeTensorParallelSize || tensorParallelSizeByRole.decode || 1)]] as const
+            : [['serving', Number(requested.tensorParallelSize || tensorParallelSize)]] as const;
+        for (const [role, roleTp] of requestedRoles) {
+            const label = hasDisaggregatedRequest ? `${role[0].toUpperCase()}${role.slice(1)} TP` : 'TP';
+            const availableMemory = acceleratorMemory * roleTp;
+            if (roleTp < recommendedTensorParallelSize) errors.push(`${label}=${roleTp} is too small for the estimated ${modelEstimate.estimatedWeightMemoryGiB} GiB model footprint on ${acceleratorMemory} GiB accelerators. Recommended TP is at least ${recommendedTensorParallelSize}.`);
+            else if (modelEstimate.estimatedWeightMemoryGiB > availableMemory) errors.push(`Estimated model weight memory ${modelEstimate.estimatedWeightMemoryGiB} GiB exceeds ${label}=${roleTp} accelerator memory ${availableMemory} GiB.`);
+        }
     } else warnings.push(modelEstimate.assumption);
+    const requestedAccelerators = hasDisaggregatedRequest
+        ? Number(requested.prefillReplicas || 0) * Number(requested.prefillTensorParallelSize || 0)
+            + Number(requested.decodeReplicas || 0) * Number(requested.decodeTensorParallelSize || 0)
+        : Number(requested.replicas || 0) * Number(requested.tensorParallelSize || 0);
+    if (availableAccelerators && requestedAccelerators > availableAccelerators) {
+        errors.push(`Requested topology needs ${requestedAccelerators} accelerators, but only ${availableAccelerators} are available to Prism.`);
+    }
     if (cluster && !cluster.preflightPassed) errors.push('Kubernetes preflight did not pass.');
     return {
         documents,
@@ -511,6 +830,9 @@ function planDocuments(documents: any[], model: string, machine: JsonRecord, clu
             guideReplicas,
             plannedReplicas: plannedReplicas || guideReplicas || null,
             tensorParallelSize,
+            tensorParallelSizeByRole,
+            guideReplicasByRole,
+            plannedReplicasByRole,
             acceleratorsPerReplica,
             cpuPerReplica,
             memoryPerReplicaGiB,
@@ -518,6 +840,14 @@ function planDocuments(documents: any[], model: string, machine: JsonRecord, clu
             acceleratorSource: validConfiguredDevices.length ? 'validated-pci-allowlist' : cluster?.accelerator?.source || 'machine-discovery',
             selectedDevicePciAddresses: validConfiguredDevices,
             modelEstimate,
+            modelSource: modelHostPath ? { mode: modelSource, path: modelHostPath, id: model } : { mode: 'huggingface', id: model },
+            acceleratorMemoryGiB: acceleratorMemory || null,
+            acceleratorMemorySource,
+            recommendedTensorParallelSize,
+            maxRecommendedReplicas: availableAccelerators && (recommendedTensorParallelSize || tensorParallelSize)
+                ? Math.floor(availableAccelerators / (recommendedTensorParallelSize || tensorParallelSize))
+                : null,
+            requestedAccelerators,
         },
     };
 }
@@ -550,16 +880,41 @@ function deploymentContract(documents: any[], guide: string): JsonRecord {
     };
 }
 
-async function loadManifests(guide: string, accelerator: string, modelServer: string) {
-    const cache = await getCatalog();
-    const prefix = `guides/${guide}/modelserver/${accelerator}/${modelServer}/`;
-    const matching = cache.paths.filter((item) => item.startsWith(prefix));
+export function selectManifestPaths(paths: string[], guide: string, accelerator: string, requestedModelServer: string, requestedVariant = '') {
+    let modelServer = requestedModelServer;
+    let prefix = `guides/${guide}/modelserver/${accelerator}/${modelServer}/`;
+    let matching = paths.filter((item) => item.startsWith(prefix));
     if (!matching.length) throw Object.assign(new Error('No official YAML manifests match the selected guide, accelerator, and model server'), { status: 404 });
+    let normalizedVariant = requestedVariant.trim().replace(/^\/+|\/+$/g, '');
+    if (normalizedVariant && (normalizedVariant.split('/').includes('..') || !/^[A-Za-z0-9._/-]+$/.test(normalizedVariant))) {
+        throw Object.assign(new Error('Guide variant path is invalid'), { status: 400 });
+    }
+    const explicitVariantPrefix = `${prefix}${normalizedVariant}/`;
+    if (normalizedVariant && !matching.some((item) => item.startsWith(explicitVariantPrefix))) {
+        const alternatePrefix = `guides/${guide}/modelserver/${accelerator}/${normalizedVariant}/`;
+        const alternateMatching = paths.filter((item) => item.startsWith(alternatePrefix));
+        const alternateRoots = alternateMatching.filter((item) => !item.slice(alternatePrefix.length).includes('/'));
+        if (alternateRoots.length) {
+            modelServer = normalizedVariant;
+            prefix = alternatePrefix;
+            matching = alternateMatching;
+            normalizedVariant = '';
+        }
+    }
     const relative = matching.map((item) => item.slice(prefix.length));
     const roots = relative.filter((item) => !item.includes('/'));
-    const variant = roots.length ? '.' : relative.some((item) => item.startsWith('base/')) ? 'base' : relative[0].split('/')[0];
+    const variant = normalizedVariant || (roots.length ? '.' : relative.some((item) => item.startsWith('base/')) ? 'base' : relative[0].split('/')[0]);
     const selected = matching.filter((item) => variant === '.' ? !item.slice(prefix.length).includes('/') : item.startsWith(`${prefix}${variant}/`));
+    if (!selected.length) throw Object.assign(new Error(`No official YAML manifests match Guide variant ${variant}`), { status: 404 });
     const guidePath = variant === '.' ? prefix.slice(0, -1) : `${prefix}${variant}`;
+    return { modelServer, variant, selected, guidePath };
+}
+
+export async function loadManifests(guide: string, accelerator: string, modelServer: string, requestedVariant = '') {
+    const cache = await getCatalog();
+    const selection = selectManifestPaths(cache.paths, guide, accelerator, modelServer, requestedVariant);
+    modelServer = selection.modelServer;
+    const { variant, selected, guidePath } = selection;
     const files = cache.localRoot
         ? selected.map((manifestPath) => ({
             path: manifestPath,
@@ -580,6 +935,7 @@ async function loadManifests(guide: string, accelerator: string, modelServer: st
         throw Object.assign(new Error('Could not render the selected official guide with kubectl kustomize'), { status: 502 });
     }
     return {
+        modelServer,
         variant,
         files,
         rendered,
@@ -667,12 +1023,12 @@ function loadLocalManifest(source: JsonRecord): ManifestSet {
     };
 }
 
-async function loadSelectedManifests(guide: string, accelerator: string, modelServer: string, source: JsonRecord): Promise<ManifestSet> {
+async function loadSelectedManifests(guide: string, accelerator: string, modelServer: string, source: JsonRecord, variant = ''): Promise<ManifestSet> {
     const mode = String(source.mode || 'official');
     if (mode === 'local') return loadLocalManifest(source);
     if (mode === 'remote') return loadRemoteManifest(source);
     if (mode !== 'official') throw Object.assign(new Error('Guide source mode must be official, local, or remote'), { status: 400 });
-    return loadManifests(guide, accelerator, modelServer);
+    return loadManifests(guide, accelerator, modelServer, variant);
 }
 
 guidePlanningRouter.get('/api/guide-planning/catalog', async (_req, res) => {
@@ -706,7 +1062,8 @@ guidePlanningRouter.post('/api/guide-planning/plan', async (req, res) => {
             throw Object.assign(new Error('The selected cluster session is no longer active'), { status: 409 });
         }
         const guideSource = req.body?.source && typeof req.body.source === 'object' ? req.body.source : { mode: 'official' };
-        const [manifestSet, localMachine] = await Promise.all([loadSelectedManifests(guide, accelerator, modelServer, guideSource), Promise.resolve(remote ? null : machineProfile())]);
+        const guideVariant = String(req.body?.guideVariant || '').trim();
+        const [manifestSet, localMachine] = await Promise.all([loadSelectedManifests(guide, accelerator, modelServer, guideSource, guideVariant), Promise.resolve(remote ? null : machineProfile())]);
         const detectedMachine = remote?.machine || localMachine!;
         const detectedCluster = kubernetesMode === 'disabled' ? null : remote ? remote.cluster : discoverLocalCluster(sessionKubeconfig);
         if (kubernetesMode === 'required' && !detectedCluster?.preflightPassed) {
@@ -719,18 +1076,30 @@ guidePlanningRouter.post('/api/guide-planning/plan', async (req, res) => {
         const documents: any[] = [];
         yaml.loadAll(manifestSet.rendered, (document) => { if (document) documents.push(document); });
         const planned = planDocuments(documents, model, machine, cluster, req.body || {});
+        // Custom patches are applied only to this request's in-memory documents, strictly
+        // after the standard planning pass, and are never written to the guide catalog or
+        // any file on disk — so guides/plans that don't attach customPatches (including
+        // Evaluation runs of other guides) are completely unaffected.
+        const customPatches = Array.isArray(req.body?.customPatches) ? req.body.customPatches : [];
+        const appliedCustomPatches = customPatches.length
+            ? applyCustomPatches(planned.documents, customPatches, planned.validation.errors, planned.validation.warnings)
+            : [];
+        if (customPatches.length) {
+            planned.validation.status = planned.validation.errors.length ? 'invalid' : planned.validation.warnings.length ? 'warnings' : 'valid';
+        }
         const deployment = deploymentContract(planned.documents, guide);
         const plannedYaml = planned.documents.map((document) => yaml.dump(document, { noRefs: true, lineWidth: 120 })).join('---\n');
         const status = cluster?.preflightPassed && !planned.validation.errors.length ? 'VERIFIED' : 'PLANNED';
         return res.json({
             status,
-            source: { ...manifestSet.source, guide, accelerator, modelServer, variant: manifestSet.variant, files: manifestSet.files.map((file) => file.path) },
+            source: { ...manifestSet.source, guide, accelerator, modelServer: manifestSet.modelServer || modelServer, variant: manifestSet.variant, files: manifestSet.files.map((file) => file.path) },
             environment: { machineMode: environment.mode === 'remote' ? 'remote' : 'current', kubernetesMode, kubernetesDetected: Boolean(detectedCluster?.preflightPassed), clusterSessionId: clusterSessionId || null },
             baseManifest: manifestSet.files.map((file) => ({ path: file.path, content: file.content })),
             machineProfile: machine,
             clusterProfile: cluster,
             modelConfig: planned.summary.modelEstimate,
             planningPatch: planned.planningPatch,
+            appliedCustomPatches,
             plannedDeployment: { format: 'yaml', content: plannedYaml },
             deployment,
             validation: planned.validation,

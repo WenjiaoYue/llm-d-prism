@@ -5,7 +5,212 @@ from types import SimpleNamespace
 
 import pytest
 
+from llm_d_bench.deploy.contracts import DeployableConfiguration
+from llm_d_bench.evaluate.models import EvaluationCreateRequest
+from llm_d_bench.utils.artifacts import configuration_checksum
+
 router = importlib.import_module("llm_d_bench.evaluate.router")
+
+
+@pytest.mark.parametrize(
+    ("baseline_type", "provider_ref", "router_profile"),
+    [
+        ("direct-vllm", "baseline-vllm", None),
+        ("router-neutral", "optimized-baseline", "router-neutral"),
+        ("optimized-baseline", "optimized-baseline", "optimized-baseline"),
+    ],
+)
+def test_explicit_baseline_types_select_expected_provider(baseline_type, provider_ref, router_profile):
+    content = {
+        "model": {"name": "Qwen/Qwen3-0.6B"},
+        "decode": {"replicaCount": 2, "tensorParallelSize": 1},
+        "runtime": {"image": "example/vllm:test", "imageMode": "use-upstream-image"},
+    }
+    source = DeployableConfiguration(
+        type="baseline", provider_ref="optimized-baseline", format="manifest",
+        content=content, checksum=configuration_checksum(content),
+    )
+
+    baseline = router._baseline_configuration(source, baseline_type, ["workload"], "artifact")
+
+    assert baseline.provider_ref == provider_ref
+    assert baseline.content.get("routerProfile") == router_profile
+    assert baseline.content["decode"] == content["decode"]
+    assert baseline.checksum == configuration_checksum(baseline.content)
+
+
+def test_comparison_core_parameters_override_generated_baseline():
+    content = {
+        "model": {"name": "Qwen/Qwen3-8B"},
+        "decode": {"replicaCount": 1, "tensorParallelSize": 1, "maxModelLen": 20480},
+        "runtime": {"image": "example/vllm:test", "imageMode": "use-upstream-image"},
+        "customParameters": [{"target": "decode", "kind": "argument", "name": "block-size", "value": "16"}],
+    }
+    source = DeployableConfiguration(
+        type="baseline", provider_ref="optimized-baseline", format="manifest",
+        content=content, checksum=configuration_checksum(content),
+    )
+
+    baseline = router._baseline_configuration(
+        source, "direct-vllm", ["workload"], "artifact",
+        {
+            "replicas": 2, "tensor_parallel_size": 1, "max_model_len": 16384,
+            "max_num_seqs": 64, "gpu_memory_utilization": 0.85,
+            "block_size": 64, "max_num_batched_tokens": 2048,
+        },
+    )
+
+    assert baseline.content["decode"] == {
+        "replicaCount": 2, "tensorParallelSize": 1, "maxModelLen": 16384, "maxNumSeqs": 64,
+    }
+    arguments = {item["name"]: item["value"] for item in baseline.content["customParameters"]}
+    assert arguments == {
+        "gpu-memory-utilization": "0.85", "block-size": "64", "max-num-batched-tokens": "2048",
+    }
+    assert baseline.checksum == configuration_checksum(baseline.content)
+
+
+def test_evaluation_case_links_candidate_to_multiple_baselines():
+    content = {
+        "model": {"name": "Qwen/Qwen3-0.6B"},
+        "decode": {"replicaCount": 1, "tensorParallelSize": 1},
+        "runtime": {"image": "example/vllm:test", "imageMode": "use-upstream-image"},
+    }
+    configuration = DeployableConfiguration(
+        type="baseline", provider_ref="optimized-baseline", format="manifest",
+        content=content, checksum=configuration_checksum(content),
+    )
+    artifact_id = "00000000-0000-4000-8000-000000000001"
+    request = EvaluationCreateRequest(
+        cluster_session_id="00000000-0000-4000-8000-000000000002",
+        benchmark_plans=[{
+            "id": "candidate",
+            "configuration_artifact_id": artifact_id,
+            "baseline_types": ["direct-vllm", "router-neutral", "optimized-baseline"],
+        }],
+    )
+
+    cases = router._evaluation_cases(
+        request, {artifact_id: SimpleNamespace(deployable_configuration=configuration)}
+    )
+
+    assert cases[0]["kind"] == "guide"
+    assert cases[0]["baseline_case_ids"] == ["baseline-1", "baseline-2", "baseline-3"]
+    assert [case["baseline_type"] for case in cases[1:]] == [
+        "direct-vllm", "router-neutral", "optimized-baseline"
+    ]
+
+
+@pytest.mark.parametrize(
+    "provider_ref",
+    ["optimized-baseline", "pd-disaggregation", "tiered-prefix-cache", "precise-prefix-cache-routing"],
+)
+def test_suite_scenarios_expand_for_every_supported_guide(provider_ref):
+    content = {
+        "model": {"name": "Qwen/Qwen3-0.6B"},
+        "decode": {"replicaCount": 1, "tensorParallelSize": 1},
+        "runtime": {"image": "example/vllm:test"},
+    }
+    if provider_ref == "pd-disaggregation":
+        content["prefill"] = {"replicaCount": 1, "tensorParallelSize": 1}
+    configuration = DeployableConfiguration(
+        type="baseline", provider_ref=provider_ref, format="manifest",
+        content=content, checksum=configuration_checksum(content),
+    )
+    artifact_id = "00000000-0000-4000-8000-000000000001"
+    request = EvaluationCreateRequest(
+        cluster_session_id="00000000-0000-4000-8000-000000000002",
+        benchmark_plans=[{
+            "id": "candidate", "configuration_artifact_id": artifact_id, "include_baseline": False,
+            "scenarios": [
+                {"id": "smoke", "name": "Smoke", "benchmark": {"matrix": [{"isl": 128, "osl": 64}]}},
+                {"id": "chat", "name": "Chat", "benchmark": {"matrix": [{"isl": 256, "osl": 128}]}},
+            ],
+        }],
+    )
+
+    cases = router._evaluation_cases(
+        request, {artifact_id: SimpleNamespace(deployable_configuration=configuration)}
+    )
+
+    assert [case["id"] for case in cases] == ["guide-1-1", "guide-1-2"]
+    assert [case["scenario_id"] for case in cases] == ["smoke", "chat"]
+    assert all(case["deployment_configuration"]["provider_ref"] == provider_ref for case in cases)
+
+
+def test_suite_sla_evaluation_uses_requested_percentiles():
+    result = router._sla_evaluation(
+        {
+            "throughput_tps": 1200, "success_rate": 99.5,
+            "latency_distributions": {
+                "ttft": {"p99_ms": 450}, "tpot": {"p90_ms": 55},
+            },
+        },
+        {
+            "ttft_ms": 500, "ttft_percentile": "p99",
+            "tpot_ms": 50, "tpot_percentile": "p90",
+            "throughput_min_tps": 1000, "success_rate_min_percent": 99,
+        },
+    )
+
+    assert result["met"] is False
+    assert result["checks"]["ttft"]["met"] is True
+    assert result["checks"]["tpot"]["met"] is False
+
+
+def test_suite_scenarios_share_deployment_until_the_last_scenario():
+    workflow = {
+        "cases": [
+            {"id": "guide-1-1", "kind": "guide", "status": "benchmarking", "deployment_group_id": "candidate:guide"},
+            {"id": "guide-1-2", "kind": "guide", "status": "queued", "deployment_group_id": "candidate:guide", "deployment_run_id": None},
+            {"id": "guide-2-1", "kind": "guide", "status": "queued", "deployment_group_id": "other:guide", "deployment_run_id": None},
+        ]
+    }
+
+    first, second, other = workflow["cases"]
+    router._share_suite_deployment(workflow, first, "deployment-1")
+
+    assert second["deployment_run_id"] == "deployment-1"
+    assert other["deployment_run_id"] is None
+    assert router._has_pending_suite_scenario(workflow, first)
+    second["status"] = "succeeded"
+    assert not router._has_pending_suite_scenario(workflow, first)
+
+
+def test_evaluation_capacity_rejects_model_that_cannot_fit_xpu(monkeypatch):
+    monkeypatch.setenv("PRISM_ACCELERATOR_MEMORY_GIB", "24")
+    content = {
+        "model": {"name": "Qwen/Qwen3-32B"},
+        "decode": {"replicaCount": 1, "tensorParallelSize": 1},
+        "runtime": {"image": "ghcr.io/llm-d/llm-d-xpu:v0.8.0"},
+    }
+    configuration = DeployableConfiguration(
+        type="baseline", provider_ref="optimized-baseline", format="helm",
+        content=content, checksum=configuration_checksum(content),
+    )
+
+    with pytest.raises(ValueError, match="use TP>=4"):
+        router._validate_evaluation_capacity(configuration)
+
+    configuration.content["decode"]["tensorParallelSize"] = 4
+    router._validate_evaluation_capacity(configuration)
+
+
+def test_evaluation_capacity_rejects_more_cards_than_allowlist(monkeypatch):
+    monkeypatch.setenv("PRISM_ACCELERATOR_MEMORY_GIB", "24")
+    monkeypatch.setenv("PRISM_GPU_PCI_ALLOWLIST", "gpu-1,gpu-2,gpu-3,gpu-4")
+    content = {
+        "model": {"name": "Qwen/Qwen3-0.6B"},
+        "decode": {"replicaCount": 2, "tensorParallelSize": 4},
+        "runtime": {"image": "ghcr.io/llm-d/llm-d-xpu:v0.8.0"},
+    }
+    configuration = DeployableConfiguration(
+        type="baseline", provider_ref="optimized-baseline", format="helm",
+        content=content, checksum=configuration_checksum(content),
+    )
+
+    with pytest.raises(ValueError, match="requires 8 XPU cards"):
+        router._validate_evaluation_capacity(configuration)
 
 
 @pytest.mark.parametrize("preserve_deployment", [False, True])

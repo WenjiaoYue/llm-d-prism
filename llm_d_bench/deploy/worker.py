@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from datetime import datetime, timezone
 
 from llm_d_bench.deploy.contracts import (
@@ -128,8 +129,6 @@ class DeploymentRunWorker:
             if not isinstance(result, Exception)
         }
         refreshed = {**preserved, **refreshed}
-        for execution in refreshed.values():
-            self._store.save_execution(execution)
         async with self._refresh_locks.setdefault(run_id, asyncio.Lock()):
             current_run = self._store.get_run(run_id)
             if current_run is None:
@@ -138,6 +137,15 @@ class DeploymentRunWorker:
                 execution = refreshed.get(case.id)
                 if execution is None:
                     continue
+                latest_execution = self._store.get_execution(execution.execution_id)
+                if (
+                    latest_execution is not None
+                    and latest_execution.status in {DeploymentStatus.CLEANED, DeploymentStatus.CLEANED_UP}
+                    and execution.status not in {DeploymentStatus.CLEANED, DeploymentStatus.CLEANED_UP}
+                ):
+                    execution = latest_execution
+                    refreshed[case.id] = execution
+                self._store.save_execution(execution)
                 self._apply_refreshed_status(case, execution.status)
             self._aggregate(current_run)
             self._store.save_run(current_run)
@@ -186,9 +194,10 @@ class DeploymentRunWorker:
         elif cleaned.status == DeploymentStatus.CLEANED_UP:
             case.status = DeploymentCaseStatus.CLEANED_UP
         self._aggregate(run)
+        self._store.save_run(run)
         return case, cleaned
 
-    async def restart_case(self, run_id: str, case_id: str):
+    async def restart_case(self, run_id: str, case_id: str, *, model_token: str | None = None):
         from llm_d_bench.deploy.plan_service import DeploymentPlanService
 
         self._require_active_cluster_session()
@@ -207,8 +216,21 @@ class DeploymentRunWorker:
             raise ValueError("previous deployment namespace could not be cleaned; reconnect the original cluster session before retrying")
         self._store.save_run(run)
         retry = DeploymentPlanService(self._store).retry_case(run_id, case_id)
-        asyncio.create_task(self.execute_run(run_id))
+        asyncio.create_task(self._execute_retry(run_id, retry.id, model_token))
         return retry
+
+    async def _execute_retry(self, run_id: str, case_id: str, model_token: str | None) -> None:
+        if model_token:
+            run = self._store.get_run(run_id)
+            case = next((item for item in run.cases if item.id == case_id), None) if run else None
+            if case is None:
+                return
+            case.status = DeploymentCaseStatus.RENDERING
+            self._store.save_run(run)
+            await self._execute_case(run, case, model_token=model_token)
+            self._aggregate(run)
+            return
+        await self.execute_run(run_id)
 
     async def delete_run(self, run_id: str) -> None:
         run = self._store.get_run(run_id)
@@ -228,7 +250,7 @@ class DeploymentRunWorker:
 
     def _case_execution(self, run_id: str, case_id: str):
         run = self._store.get_run(run_id)
-        case = self._store.get_case(run_id, case_id)
+        case = next((item for item in run.cases if item.id == case_id), None) if run is not None else None
         if run is None or case is None:
             raise ValueError("deployment case not found")
         if case.execution_id is None:
@@ -277,9 +299,9 @@ class DeploymentRunWorker:
             if case.status == DeploymentCaseStatus.QUEUED and set(case.depends_on).issubset(ready)
         ]
 
-    async def _execute_case(self, run, case) -> None:
+    async def _execute_case(self, run, case, *, model_token: str | None = None) -> None:
         try:
-            execution = await self._service.create(case.create_request)
+            execution = await self._service.create(case.create_request, model_token=model_token)
             self._store.save_execution(execution)
             case.execution_id = execution.execution_id
             if execution.status == DeploymentStatus.READY:
@@ -288,11 +310,12 @@ class DeploymentRunWorker:
                 case.status = DeploymentCaseStatus.DEPLOYING
             else:
                 case.status = DeploymentCaseStatus.FAILED
+                detail = self._failure_detail(execution)
                 case.failure = ProblemDetails(
                     status=500,
                     title="deployment case failed",
-                    detail=self._failure_detail(execution),
-                    code="deployment_failed",
+                    detail=detail,
+                    code="model_access_failed" if detail.startswith("modelserver could not access model") else "deployment_failed",
                 )
         except DeploymentCreationCancelled as error:
             self._store.save_execution(error.execution)
@@ -358,4 +381,31 @@ class DeploymentRunWorker:
     @staticmethod
     def _failure_detail(execution) -> str:
         diagnostics = execution.diagnostics.value if execution.diagnostics else {}
+        snapshot = diagnostics.get("snapshot") or {}
+        modelserver_logs = str(snapshot.get("modelserver_logs") or "")
+        invalid_model = re.search(
+            r"(?m)^(?:\([^\n]+\)\s+)?(?:OSError:\s+)?(?P<model>\S+) is not a local folder and is not a valid model identifier",
+            modelserver_logs,
+        )
+        if invalid_model:
+            model = invalid_model.group("model")
+            return (
+                f'modelserver could not access model "{model}": verify the model ID; if it is private or gated, '
+                "enter a Hugging Face token below and retry"
+            )
+        repository_not_found = re.search(
+            r"Repository Not Found for url:\s+https://huggingface\.co/(?P<model>[^/\s]+/[^/\s]+)/",
+            modelserver_logs,
+        )
+        if repository_not_found:
+            model = repository_not_found.group("model")
+            return (
+                f'modelserver could not access model "{model}": verify the model ID; if it is private or gated, '
+                "enter a Hugging Face token below and retry"
+            )
+        if re.search(r"(?i)(cannot access gated repo|gated repo|401 (?:client error: )?unauthorized|403 (?:client error: )?forbidden)", modelserver_logs):
+            return (
+                "modelserver could not access the Hugging Face model: if it is private or gated, "
+                "enter a Hugging Face token below and retry"
+            )
         return str(diagnostics.get("reason") or diagnostics.get("reasons") or "deployment did not become ready")

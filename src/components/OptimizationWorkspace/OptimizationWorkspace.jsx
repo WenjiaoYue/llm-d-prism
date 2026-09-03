@@ -421,14 +421,33 @@ function OfficialGuidePlanning({ ctx }) {
         && (remoteTarget.authMethod !== 'key' || remoteTarget.keyPath)
         && (remoteTarget.authMethod !== 'password' || password);
 
+    const [customPatchError, setCustomPatchError] = React.useState('');
     const selectGuide = (guide) => {
         const nextGuide = guideCatalog?.guides?.find((item) => item.id === guide);
         const accelerator = nextGuide?.accelerators?.[0];
+        // Custom patches target a specific guide's manifest, so they are dropped when the
+        // guide changes; they are otherwise kept when only the accelerator/model server changes.
+        setCustomPatchError('');
         setGuideSelection({ guide, accelerator: accelerator?.id || '', modelServer: accelerator?.modelServers?.[0]?.id || '' });
     };
     const selectAccelerator = (accelerator) => {
         const nextAccelerator = accelerators.find((item) => item.id === accelerator);
         setGuideSelection({ ...guideSelection, accelerator, modelServer: nextAccelerator?.modelServers?.[0]?.id || '' });
+    };
+    const customPatches = guideSelection.customPatches || [];
+    const addCustomPatchFiles = async (fileList) => {
+        const files = Array.from(fileList || []);
+        if (!files.length) return;
+        setCustomPatchError('');
+        try {
+            const added = await Promise.all(files.map(async (file) => ({ path: file.name, content: await file.text() })));
+            setGuideSelection({ ...guideSelection, customPatches: [...customPatches, ...added] });
+        } catch {
+            setCustomPatchError('Could not read one or more selected files.');
+        }
+    };
+    const removeCustomPatch = (index) => {
+        setGuideSelection({ ...guideSelection, customPatches: customPatches.filter((_, itemIndex) => itemIndex !== index) });
     };
     const updateRemoteTarget = (field, value) => {
         setFingerprintError('');
@@ -479,6 +498,27 @@ function OfficialGuidePlanning({ ctx }) {
                     <div><Label>Model server</Label><Select value={guideSelection.modelServer} disabled={!modelServers.length} onChange={(event) => setGuideSelection({ ...guideSelection, modelServer: event.target.value })}>{modelServers.map((server) => <option key={server.id} value={server.id}>{server.id}</option>)}</Select></div>
                 </div>
                 <p className="mt-3 text-[10px] text-slate-500">Source: {guideCatalog?.repository || 'llm-d/llm-d'}@{guideCatalog?.ref || 'main'} / guides / {guideSelection.guide} / modelserver / {guideSelection.accelerator} / {guideSelection.modelServer}</p>
+                <div className="mt-4 border-t border-slate-800 pt-4">
+                    <Label>Custom patches (optional)</Label>
+                    <p className="mb-2 text-[10px] text-slate-500">
+                        For topologies the guide does not ship as-is (e.g. a hand-built RDMA dual-rail overlay), attach one or more
+                        small Kubernetes-style YAML patches (matched to a base resource by <code>kind</code> + <code>metadata.name</code>).
+                        They apply only to this plan's generated YAML and never change the shared guide catalog or other guides' plans.
+                    </p>
+                    <label className="flex cursor-pointer items-center justify-center gap-2 border border-dashed border-slate-700 bg-slate-950/40 px-4 py-3 text-xs text-slate-400 hover:border-cyan-500/40 hover:text-cyan-200">
+                        <Upload className="h-3.5 w-3.5" />Attach patch YAML file(s)
+                        <input type="file" multiple accept=".yaml,.yml,text/yaml,application/yaml" className="hidden" onChange={(event) => { addCustomPatchFiles(event.target.files); event.target.value = ''; }} />
+                    </label>
+                    {customPatchError && <p className="mt-2 text-xs text-red-300">{customPatchError}</p>}
+                    {customPatches.length > 0 && <ul className="mt-2 space-y-1">
+                        {customPatches.map((patch, index) => (
+                            <li key={`${patch.path}-${index}`} className="flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-950/40 px-2 py-1.5 text-[10px] text-slate-300">
+                                <span className="flex items-center gap-1.5 truncate"><FileText className="h-3 w-3 shrink-0 text-slate-500" />{patch.path}</span>
+                                <button type="button" onClick={() => removeCustomPatch(index)} className="shrink-0 text-slate-500 hover:text-red-300"><X className="h-3 w-3" /></button>
+                            </li>
+                        ))}
+                    </ul>}
+                </div>
             </ProfileCard>
 
             <div className="my-3 flex justify-center"><ChevronDown className="h-4 w-4 text-slate-600" /></div>
@@ -531,6 +571,14 @@ function OfficialGuidePlanning({ ctx }) {
                         <div><span className="block text-slate-600">Tensor parallelism</span><span className="text-slate-300">TP {result.summary?.tensorParallelSize || 1}</span></div>
                     </div>
                     <div className="mb-3 flex flex-wrap gap-2">{result.source?.files?.map((file) => <Badge key={file} tone="neutral" size="xs">{file.split('/').pop()}</Badge>)}</div>
+                    {result.appliedCustomPatches?.length > 0 && <div className="mb-3 rounded-lg border border-cyan-500/20 bg-cyan-500/5 p-2">
+                        <p className="mb-1 text-[10px] font-semibold text-cyan-300">Custom patches applied</p>
+                        {result.appliedCustomPatches.map((patch, index) => (
+                            <p key={`${patch.path}-${index}`} className="text-[10px] text-slate-400">
+                                {patch.path}: {patch.action === 'merged' ? 'merged into' : 'added as a new resource,'} {patch.kind}{patch.name ? `/${patch.name}` : ''}
+                            </p>
+                        ))}
+                    </div>}
                     {result.validation?.errors?.map((error) => <p key={error} className="mb-1 text-xs text-red-300">Error: {error}</p>)}
                     {result.validation?.warnings?.map((warning) => <p key={warning} className="mb-1 text-xs text-amber-300">Warning: {warning}</p>)}
                     <div className="mt-3 rounded-lg border border-emerald-500/20 bg-slate-950/70">

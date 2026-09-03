@@ -39,6 +39,8 @@ class HelmKustomizeGuideDescriptor:
 class HelmKustomizeGuideAdapter:
     """Deploy only descriptor-registered overlays and fixed Helm plans."""
 
+    published_manifest_lifecycle = True
+
     def __init__(
         self,
         descriptor: HelmKustomizeGuideDescriptor,
@@ -223,6 +225,7 @@ class HelmKustomizeGuideAdapter:
             "variant": variant, "model": model["name"], "image": image,
             "mount_path": runtime.get("mountPath") or "",
             "replicas": replicas, "tensor_parallel_size": tensor_parallel,
+            "max_model_len": decode.get("maxModelLen") or model.get("maxModelLen"),
             "environment": runtime.get("environment") if isinstance(runtime.get("environment"), dict) else {},
             "custom_parameters": overrides.get("customParameters") or [],
         }
@@ -234,12 +237,18 @@ class HelmKustomizeGuideAdapter:
         if deployment is None or claim is None:
             raise ValueError("rendered Guide is missing Deployment or ResourceClaimTemplate")
         deployment["spec"]["replicas"] = parameters["replicas"]
+        # XPU model initialization can legitimately take longer than Kubernetes'
+        # default ten-minute Deployment progress deadline, especially while a DRA
+        # claim is being prepared.
+        deployment["spec"]["progressDeadlineSeconds"] = 1800
         container = next(item for item in deployment["spec"]["template"]["spec"]["containers"] if item["name"] == "modelserver")
         container["image"] = parameters["image"]
         command = container.get("args", [""])[0]
         model = "/model-cache" if parameters["mount_path"] else parameters["model"]
         command = re.sub(r"(?m)(exec vllm serve\s+\\?\n?\s*)(\S+)", rf"\g<1>{model}", command, count=1)
         command = HelmKustomizeGuideAdapter._set_shell_argument(command, "tensor-parallel-size", parameters["tensor_parallel_size"])
+        if parameters["max_model_len"]:
+            command = HelmKustomizeGuideAdapter._set_shell_argument(command, "max-model-len", parameters["max_model_len"])
         for custom in parameters["custom_parameters"]:
             if custom.get("target") not in {"decode", "both"}:
                 continue
@@ -264,7 +273,7 @@ class HelmKustomizeGuideAdapter:
         claim["spec"]["spec"]["devices"]["requests"][0]["exactly"]["count"] = parameters["tensor_parallel_size"]
         if parameters["mount_path"]:
             pod_spec = deployment["spec"]["template"]["spec"]
-            pod_spec.setdefault("volumes", []).append({"name": "model-cache", "hostPath": {"path": parameters["mount_path"], "type": "Directory"}})
+            pod_spec.setdefault("volumes", []).append({"name": "model-cache", "hostPath": {"path": parameters["mount_path"], "type": "DirectoryOrCreate"}})
             container.setdefault("volumeMounts", []).append({"name": "model-cache", "mountPath": "/model-cache", "readOnly": True})
 
     @staticmethod

@@ -104,6 +104,10 @@ def _component_content(component: dict[str, Any] | None) -> dict[str, Any] | Non
     content = {"replicaCount": replicas, "tensorParallelSize": tensor_parallel_size}
     if component.get("batch_size") is not None:
         content["batchSize"] = component["batch_size"]
+    if component.get("max_model_len") is not None:
+        content["maxModelLen"] = component["max_model_len"]
+    if component.get("max_num_seqs") is not None:
+        content["maxNumSeqs"] = component["max_num_seqs"]
     return content
 
 
@@ -138,6 +142,12 @@ def render_configuration(request: RenderRequest) -> RenderResponse:
         content["network"] = candidate.network
     if candidate.runtime:
         content["runtime"] = candidate.runtime
+    custom_parameters = getattr(candidate, "custom_parameters", None)
+    if isinstance(custom_parameters, list):
+        content["customParameters"] = custom_parameters
+    guide_variant = getattr(candidate, "guide_variant", None)
+    if isinstance(guide_variant, str) and guide_variant:
+        content["guideVariant"] = guide_variant
     rendered_manifest = request.render.rendered_manifest
     content["officialGuide"] = {
         "source": request.render.guide_source.model_dump(mode="json", by_alias=True),
@@ -244,3 +254,24 @@ def list_configuration_artifacts() -> list[ConfigurationArtifactRecord]:
         except (OSError, ValueError):
             continue
     return sorted(artifacts, key=lambda item: item.created_at, reverse=True)
+
+
+def delete_configuration_artifact(artifact_id: str) -> bool:
+    """Delete one saved artifact record and its generated manifest.
+
+    Evaluation workflow cases embed an immutable copy of the deployable configuration, so
+    deleting this catalog entry does not invalidate historical benchmark evidence.
+    """
+    artifact = get_configuration_artifact(artifact_id)
+    if artifact is None:
+        return False
+    normalized = str(UUID(artifact_id))
+    artifact_path = (CONFIGURATION_ARTIFACT_DIR / f"{normalized}.json").resolve()
+    manifest_path = (CONFIGURATION_OUTPUT_DIR / artifact.configuration_file.file_name).resolve()
+    if artifact_path.parent != CONFIGURATION_ARTIFACT_DIR:
+        raise ValueError("Configuration artifact path must remain inside the artifact directory")
+    if manifest_path.parent != CONFIGURATION_OUTPUT_DIR:
+        raise ValueError("Configuration manifest path must remain inside the output directory")
+    artifact_path.unlink(missing_ok=True)
+    manifest_path.unlink(missing_ok=True)
+    return True

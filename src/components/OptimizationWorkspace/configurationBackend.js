@@ -50,3 +50,11 @@ export async function loadConfigurationArtifacts() {
     if (!response.ok) throw new Error(payload.detail || 'Unable to load saved deployment YAML files');
     return Array.isArray(payload) ? payload : [];
 }
+
+export async function deleteConfigurationArtifact(artifactId) {
+    const response = await fetch(`/api/v1/configurations/artifacts/${encodeURIComponent(artifactId)}`, { method: 'DELETE' });
+    if (!response.ok) {
+        const payload = await response.json().catch(() => ({}));
+        throw new Error(payload.detail || 'Unable to delete saved deployment YAML');
+    }
+}

@@ -328,6 +328,27 @@ def _gpu_count(capacity: dict[str, Any]) -> int:
 _GPU_DRIVER = "gpu.intel.com"
 
 
+def _resource_slice_gpu_devices(slices: list[dict[str, Any]]) -> dict[tuple[str, str], dict[str, str]]:
+    """Map DRA allocation identity to its node and physical PCI address."""
+    devices: dict[tuple[str, str], dict[str, str]] = {}
+    for item in slices:
+        spec = item.get("spec") or {}
+        if spec.get("driver") != _GPU_DRIVER:
+            continue
+        node_name = str(spec.get("nodeName") or "").strip()
+        pool_name = str((spec.get("pool") or {}).get("name") or node_name).strip()
+        if not node_name or not pool_name:
+            continue
+        for device in spec.get("devices") or []:
+            device_name = str(device.get("name") or "").strip()
+            pci_address = str(
+                (((device.get("attributes") or {}).get("pciAddress") or {}).get("string")) or ""
+            ).strip()
+            if device_name:
+                devices[(pool_name, device_name)] = {"node": node_name, "pciAddress": pci_address}
+    return devices
+
+
 def _resource_slice_gpu_counts(slices: list[dict[str, Any]]) -> dict[str, int]:
     """Map node name -> GPU device count from Intel GPU DRA ResourceSlices.
 
@@ -337,16 +358,27 @@ def _resource_slice_gpu_counts(slices: list[dict[str, Any]]) -> dict[str, int]:
     driver instead. Each entry in ``spec.devices`` is one schedulable GPU.
     """
     counts: dict[str, int] = {}
-    for item in slices:
-        spec = item.get("spec") or {}
-        if spec.get("driver") != _GPU_DRIVER:
-            continue
-        node_name = str(spec.get("nodeName") or "").strip()
-        if not node_name:
-            continue
-        device_count = len(spec.get("devices") or [])
-        counts[node_name] = counts.get(node_name, 0) + device_count
+    for device in _resource_slice_gpu_devices(slices).values():
+        node_name = device["node"]
+        counts[node_name] = counts.get(node_name, 0) + 1
     return counts
+
+
+def _active_gpu_device_keys(resource_claims: list[dict[str, Any]]) -> set[tuple[str, str]]:
+    """Return non-admin Intel DRA devices reserved by active claims."""
+    allocated: set[tuple[str, str]] = set()
+    for claim in resource_claims:
+        results = (((claim.get("status") or {}).get("allocation") or {}).get("devices") or {}).get("results") or []
+        for result in results:
+            if (
+                "gpu.intel.com" in str(result.get("driver") or "").lower()
+                and not result.get("adminAccess", False)
+            ):
+                pool = str(result.get("pool") or "").strip()
+                device = str(result.get("device") or "").strip()
+                if pool and device:
+                    allocated.add((pool, device))
+    return allocated
 
 
 def _node_summary(node: dict[str, Any], resource_slice_counts: dict[str, int] | None = None) -> dict[str, Any]:
@@ -413,7 +445,12 @@ def _active_gpu_allocations(pods: list[dict[str, Any]], resource_claims: list[di
     return pod_allocations + dra_allocations
 
 
-def _hardware_summary(node_summaries: list[dict[str, Any]], allocated_gpu_count: int = 0) -> dict[str, Any]:
+def _hardware_summary(
+    node_summaries: list[dict[str, Any]],
+    allocated_gpu_count: int = 0,
+    gpu_devices: dict[tuple[str, str], dict[str, str]] | None = None,
+    allocated_gpu_devices: set[tuple[str, str]] | None = None,
+) -> dict[str, Any]:
     """Aggregate per-node capacity into a cluster-level hardware summary."""
     gpu_count = sum(node.get("gpuCount") or 0 for node in node_summaries)
     allocated_gpu_count = min(gpu_count, max(0, allocated_gpu_count))
@@ -423,7 +460,23 @@ def _hardware_summary(node_summaries: list[dict[str, Any]], allocated_gpu_count:
         for address in os.environ.get("PRISM_GPU_PCI_ALLOWLIST", "").split(",")
         if address.strip()
     ]
-    configured_gpu_limit = len(dict.fromkeys(configured_devices)) or None
+    configured_device_set = set(configured_devices)
+    target_node = os.environ.get("PRISM_K8S_TARGET_NODE", "").strip()
+    configured_gpu_limit = len(configured_device_set) or None
+    usable_gpu_count = min(available_gpu_count, configured_gpu_limit) if configured_gpu_limit else available_gpu_count
+    if gpu_devices:
+        eligible_devices = {
+            key
+            for key, device in gpu_devices.items()
+            if (not target_node or device["node"] == target_node)
+            and (not configured_device_set or device["pciAddress"] in configured_device_set)
+        }
+        if target_node or configured_device_set:
+            configured_gpu_limit = len(eligible_devices)
+        usable_gpu_count = min(
+            available_gpu_count,
+            len(eligible_devices - (allocated_gpu_devices or set())),
+        )
     return {
         "nodes": len(node_summaries),
         "cpuCores": round(sum(node.get("cpu") or 0.0 for node in node_summaries), 2),
@@ -432,7 +485,7 @@ def _hardware_summary(node_summaries: list[dict[str, Any]], allocated_gpu_count:
         "gpuCount": gpu_count,
         "allocatedGpuCount": allocated_gpu_count,
         "availableGpuCount": available_gpu_count,
-        "usableGpuCount": min(available_gpu_count, configured_gpu_limit) if configured_gpu_limit else available_gpu_count,
+        "usableGpuCount": usable_gpu_count,
         "configuredGpuLimit": configured_gpu_limit,
     }
 
@@ -468,10 +521,11 @@ async def build_overview(cluster: registry.Cluster) -> dict[str, Any]:
     )
     # ResourceSlice CRD is optional; treat "not found" as no DRA slices.
     resource_slice_counts: dict[str, int] = {}
+    gpu_devices: dict[tuple[str, str], dict[str, str]] = {}
     if slices_result.returncode == 0:
-        resource_slice_counts = _resource_slice_gpu_counts(
-            json_output(slices_result, "kubectl get resource slices").get("items") or []
-        )
+        resource_slices = json_output(slices_result, "kubectl get resource slices").get("items") or []
+        gpu_devices = _resource_slice_gpu_devices(resource_slices)
+        resource_slice_counts = _resource_slice_gpu_counts(resource_slices)
     node_summaries = [
         summary
         for summary in (_node_summary(node, resource_slice_counts) for node in nodes)
@@ -482,5 +536,10 @@ async def build_overview(cluster: registry.Cluster) -> dict[str, Any]:
         "components": components,
         "nodes": node_summaries,
         "namespaces": namespace_summary(namespaces, deployments),
-        "hardware": _hardware_summary(node_summaries, allocated_gpu_count),
+        "hardware": _hardware_summary(
+            node_summaries,
+            allocated_gpu_count,
+            gpu_devices,
+            _active_gpu_device_keys(resource_claims),
+        ),
     }

@@ -39,6 +39,10 @@ class RebindClusterSessionRequest(BaseModel):
     cluster_session_id: str
 
 
+class RestartCaseRequest(BaseModel):
+    model_token: str | None = None
+
+
 async def _refresh_deployment_record(run) -> None:
     try:
         refreshable_cases = {
@@ -262,9 +266,11 @@ async def stop_case(run_id: str, case_id: str):
 
 
 @router.post("/runs/{run_id}/cases/{case_id}/restart")
-async def restart_case(run_id: str, case_id: str):
+async def restart_case(run_id: str, case_id: str, request: RestartCaseRequest):
     try:
-        case = await deployment_run_manager.worker_for_run(run_id).restart_case(run_id, case_id)
+        case = await deployment_run_manager.worker_for_run(run_id).restart_case(
+            run_id, case_id, model_token=(request.model_token or "").strip() or None
+        )
     except ValueError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
     return {"case": case}

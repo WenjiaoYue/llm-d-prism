@@ -17,7 +17,7 @@ from llm_d_bench.deploy.capabilities import deployment_capabilities
 
 from .errors import ConfigurationError
 from .models import ConfigurationArtifactRecord, RenderRequest, RenderResponse, ResolveRequest, ResolveResponse, SaveRequest, SaveResponse
-from .service import get_configuration_artifact, list_configuration_artifacts, render_configuration, resolve_configurations, save_configuration
+from .service import delete_configuration_artifact, get_configuration_artifact, list_configuration_artifacts, render_configuration, resolve_configurations, save_configuration
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1/configurations", tags=["configuration"])
@@ -89,3 +89,13 @@ async def download_artifact_manifest(artifact_id: str) -> FileResponse:
         media_type="application/yaml",
         filename=artifact.configuration_file.file_name,
     )
+
+
+@router.delete("/artifacts/{artifact_id}", status_code=204)
+async def delete_artifact(artifact_id: str) -> None:
+    try:
+        deleted = delete_configuration_artifact(artifact_id)
+    except (OSError, ValueError) as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    if not deleted:
+        raise HTTPException(status_code=404, detail="configuration artifact not found")

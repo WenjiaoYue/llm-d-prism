@@ -18,6 +18,7 @@ from llm_d_bench.deploy.service import GuideAdapterDeploymentService
 from llm_d_bench.deploy.providers.baseline_vllm import BaselineVllmAdapter
 from llm_d_bench.deploy.providers.configuration_manifest import ConfigurationManifestAdapter
 from llm_d_bench.deploy.providers.pd_disaggregation import PdDisaggregationAdapter
+from llm_d_bench.deploy.providers.precise_prefix_cache_routing import PrecisePrefixCacheRoutingAdapter
 from llm_d_bench.deploy.providers.helm_kustomize import HelmKustomizeGuideAdapter, HelmKustomizeGuideDescriptor
 from llm_d_bench.deploy.providers.guide_adapter import GuideDefinition
 from llm_d_bench.deploy.providers.guide_catalog import GuideCatalog
@@ -99,7 +100,9 @@ class RegisteredGuideRuntime:
     endpoint_service_port: int | None = None
     adapter_type: str = "kubernetes"
     guide_root: Path | None = None
+    router_base_values_path: Path | None = None
     router_values_path: Path | None = None
+    neutral_router_values_path: Path | None = None
     router_chart: str | None = None
     router_chart_version: str | None = None
     router_release_name: str | None = None
@@ -242,6 +245,31 @@ class RestrictedKubectlRunner:
         if apply.returncode != 0:
             raise RuntimeError("host Hugging Face token could not be applied as a Kubernetes Secret")
 
+    async def create_model_secret_from_token(self, namespace: str, token: str) -> None:
+        if not self.allows_namespace(namespace) or not token.strip():
+            raise RuntimeConfigurationError("model secret provisioning is outside the configured allowlist")
+        secret = json.dumps({
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "metadata": {"name": "llm-d-hf-token", "namespace": namespace},
+            "type": "Opaque",
+            "stringData": {"HF_TOKEN": token.strip()},
+        }).encode()
+        apply = await spawn(
+            [str(self._kubectl_path), "apply", "--namespace", namespace, "--filename=-"],
+            env=self._environment,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await apply.communicate(secret)
+        self._record_evidence(
+            ["kubectl", "apply", "secret"], apply.returncode,
+            f"{_redact_output(stdout)}\n{_redact_output(stderr)}",
+        )
+        if apply.returncode != 0:
+            raise RuntimeError("supplied Hugging Face token could not be applied as a Kubernetes Secret")
+
     async def copy_model_secret(self, namespace: str, source_namespace: str, source_name: str) -> None:
         if not self.allows_namespace(namespace) or not all(
             re.fullmatch(r"[a-z0-9]([-a-z0-9.]*[a-z0-9])?", value)
@@ -313,6 +341,22 @@ class RestrictedKubectlRunner:
             (
                 "kubectl", "logs", "--namespace", namespace, "-l", "llm-d.ai/role=decode",
                 "-c", "modelserver", "--tail=120",
+            ),
+            (
+                "kubectl", "logs", "--namespace", namespace, "-l", "llm-d.ai/role=decode",
+                "-c", "modelserver", "--tail=120", "--prefix=true",
+            ),
+            (
+                "kubectl", "logs", "--namespace", namespace, "-l", "llm-d.ai/role=prefill",
+                "-c", "modelserver", "--tail=120", "--prefix=true",
+            ),
+            (
+                "kubectl", "logs", "--namespace", namespace, "-l", "llm-d.ai/role=decode",
+                "-c", "routing-proxy", "--tail=120", "--prefix=true",
+            ),
+            (
+                "kubectl", "logs", "--namespace", namespace, "-l", "llm-d.ai/role=decode",
+                "-c", "routing-proxy", "--previous", "--tail=120", "--prefix=true",
             ),
         }
         if tuple(command) in diagnostics_commands:
@@ -472,6 +516,10 @@ class RegisteredGuideCommandRunner:
         if apply.returncode != 0:
             raise RuntimeError("host Hugging Face token could not be applied as a Kubernetes Secret")
 
+    async def create_model_secret_from_token(self, namespace: str, token: str) -> None:
+        await self._kubectl.create_model_secret_from_token(namespace, token)
+        self._evidence.extend(self._take_kubectl_evidence())
+
     async def copy_model_secret(self, namespace: str, source_namespace: str, source_name: str) -> None:
         await self._kubectl.copy_model_secret(namespace, source_namespace, source_name)
         self._evidence.extend(self._take_kubectl_evidence())
@@ -499,6 +547,7 @@ class RegisteredGuideCommandRunner:
         ]
         process = await spawn(
             [str(self._kubectl._kubectl_path), *command[1:]],
+            env=self._kubectl._environment,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
@@ -533,6 +582,10 @@ class RegisteredGuideCommandRunner:
             rollout,
             ("kubectl", "create", "namespace", namespace),
             ("kubectl", "delete", "namespace", namespace, "--wait=false"),
+            (
+                "kubectl", "delete", "namespace", namespace,
+                "--wait=false", "--ignore-not-found=true",
+            ),
             ("kubectl", "scale", f"deployment/{self._guide.readiness_deployment_name}", "--namespace", namespace, "--replicas=0"),
             ("kubectl", "get", "pods", "--namespace", namespace, "-o", "wide"),
             ("kubectl", "get", "events", "--namespace", namespace, "--sort-by=.lastTimestamp"),
@@ -574,10 +627,17 @@ class RegisteredGuideCommandRunner:
         install = [
             "helm", "upgrade", "--install", self._guide.router_release_name or "", self._guide.router_chart or "",
             "--namespace", namespace, "--version", self._guide.router_chart_version or "", "--values",
+            str(self._guide.router_base_values_path), "--values",
             str(self._guide.router_values_path),
         ]
+        neutral_install = [
+            "helm", "upgrade", "--install", self._guide.router_release_name or "", self._guide.router_chart or "",
+            "--namespace", namespace, "--version", self._guide.router_chart_version or "", "--values",
+            str(self._guide.router_base_values_path), "--values",
+            str(self._guide.neutral_router_values_path),
+        ]
         uninstall = ["helm", "uninstall", self._guide.router_release_name or "", "--namespace", namespace]
-        if command != install and command != uninstall:
+        if command not in (install, neutral_install, uninstall):
             raise RuntimeConfigurationError("Helm command operation is outside the registered Guide plan")
 
     def _take_kubectl_evidence(self) -> list[CommandEvidence]:
@@ -606,6 +666,7 @@ def build_deployment_service_from_environment(
         _build_baseline_vllm_provider(settings),
         _build_pd_disaggregation_provider(settings),
         _build_tiered_prefix_cache_provider(settings),
+        _build_precise_prefix_cache_routing_provider(settings),
     ]
     catalog = GuideCatalog([
         ConfigurationManifestAdapter(
@@ -631,8 +692,10 @@ def _build_optimized_baseline_provider(settings: RuntimeEnvironment) -> Optimize
     if not guide_root.is_dir():
         guide_root = settings.manifest_root
     overlay_path = guide_root / "guides" / "optimized-baseline" / "modelserver" / "xpu" / "vllm"
+    router_base_values_path = guide_root / "guides" / "recipes" / "router" / "base.values.yaml"
     router_values_path = guide_root / "guides" / "optimized-baseline" / "router" / "optimized-baseline.values.yaml"
-    if not overlay_path.is_dir() or not router_values_path.is_file():
+    neutral_router_values_path = Path(__file__).resolve().parents[1] / "providers" / "router_values" / "router-neutral.values.yaml"
+    if not all((overlay_path.is_dir(), router_base_values_path.is_file(), router_values_path.is_file(), neutral_router_values_path.is_file())):
         raise RuntimeConfigurationError("optimized-baseline provider artifacts are missing from the configured source tree")
     definition = GuideDefinition(
         guide_id="optimized-baseline",
@@ -651,7 +714,9 @@ def _build_optimized_baseline_provider(settings: RuntimeEnvironment) -> Optimize
         manifest_path=overlay_path,
         adapter_type="optimized-baseline-xpu",
         guide_root=guide_root,
+        router_base_values_path=router_base_values_path,
         router_values_path=router_values_path,
+        neutral_router_values_path=neutral_router_values_path,
         router_chart="oci://ghcr.io/llm-d/charts/llm-d-router-standalone",
         router_chart_version="v0.9.0",
         router_release_name="optimized-baseline",
@@ -676,7 +741,9 @@ def _build_optimized_baseline_provider(settings: RuntimeEnvironment) -> Optimize
             namespace_prefix=settings.namespace_prefix,
             guide_root=guide_root,
             overlay_path=overlay_path,
+            router_base_values_path=router_base_values_path,
             router_values_path=router_values_path,
+            neutral_router_values_path=neutral_router_values_path,
             router_chart=guide.router_chart or "",
             router_chart_version=guide.router_chart_version or "",
             router_release_name=guide.router_release_name or "",
@@ -733,6 +800,7 @@ def _build_tiered_prefix_cache_provider(settings: RuntimeEnvironment) -> HelmKus
         variants={
             "base": guide_root / "guides/tiered-prefix-cache/modelserver/xpu/vllm/base",
             "native/cpu/base": guide_root / "guides/tiered-prefix-cache/modelserver/xpu/vllm/native/cpu/base",
+            "lmcache-connector/cpu/base": guide_root / "guides/tiered-prefix-cache/modelserver/xpu/vllm/lmcache-connector/cpu/base",
         },
         default_variant="native/cpu/base",
         router_chart="oci://ghcr.io/llm-d/charts/llm-d-router-standalone",
@@ -753,6 +821,22 @@ def _build_tiered_prefix_cache_provider(settings: RuntimeEnvironment) -> HelmKus
     return HelmKustomizeGuideAdapter(
         descriptor, runner, settings.kubectl_path, settings.helm_path,
         settings.namespace_prefix, settings.readiness_timeout_seconds, settings.kubeconfig,
+    )
+
+
+def _build_precise_prefix_cache_routing_provider(settings: RuntimeEnvironment) -> PrecisePrefixCacheRoutingAdapter:
+    if settings.helm_path is None:
+        raise RuntimeConfigurationError("LLM_D_BENCH_HELM_PATH is required for precise-prefix-cache-routing")
+    guide_root = settings.manifest_root / "llm-d"
+    if not guide_root.is_dir():
+        guide_root = settings.manifest_root
+    runner = RestrictedKubectlRunner(
+        settings.kubectl_path, settings.namespace_prefix,
+        max(settings.command_timeout_seconds, settings.readiness_timeout_seconds), settings.kubeconfig,
+    )
+    return PrecisePrefixCacheRoutingAdapter(
+        runner, guide_root, settings.namespace_prefix, settings.readiness_timeout_seconds,
+        settings.helm_path, settings.kubeconfig,
     )
 
 

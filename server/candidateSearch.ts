@@ -18,13 +18,14 @@ export const candidateSearchRouter = express.Router();
 
 const AIC_API_URL = (process.env.AIC_API_URL || process.env.CONFIGURATION_API_URL || process.env.SIMULATION_API_URL || 'http://127.0.0.1:8081').replace(/\/$/, '');
 const REQUEST_TIMEOUT_MS = Number(process.env.AIC_REQUEST_TIMEOUT_MS || 240_000);
-const SEARCH_SOURCES = new Set(['baseline', 'pd', 'epd', 'tiered-cache']);
+const SEARCH_SOURCES = new Set(['baseline', 'pd', 'epd', 'tiered-cache', 'precise-prefix-cache']);
 const SOURCE_LABELS: Record<string, string> = {
     aic: 'AIC Prediction',
     baseline: 'Optimized Baseline',
     pd: 'P/D Disaggregation',
     epd: 'E/P/D Disaggregation',
     'tiered-cache': 'Tiered Prefix Cache',
+    'precise-prefix-cache': 'Precise Prefix Cache Routing',
     manual: 'Manual Configuration',
 };
 

@@ -72,7 +72,10 @@ class GuideHelmConfigurationAdapter:
                             "guide_name": provider_ref,
                             "format": configuration.format,
                             "deployment_name": configuration.content["model"]["name"],
-                            "model_secret": (configuration.content.get("officialGuide") or {}).get("modelSecret"),
+                            "model_secret": (
+                                (configuration.content.get("officialGuide") or {}).get("modelSecret")
+                                or configuration.content.get("modelSecret")
+                            ),
                         },
                     ),
                     provenance={

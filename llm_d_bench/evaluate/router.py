@@ -12,18 +12,26 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import math
+import yaml
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from llm_d_bench.cluster import deployment_runtime_overrides, sessions
 from llm_d_bench.configuration.service import get_configuration_artifact
 from llm_d_bench.deploy.application import deployment_run_manager
+from llm_d_bench.deploy.capabilities import provider_capability
 from llm_d_bench.deploy.contracts import DeployableConfiguration, DeploymentRunCreateRequest, DeploymentStatus, RuntimeBinding
-from llm_d_bench.evaluate.models import BenchmarkSource, EvaluationCreateRequest
+from llm_d_bench.evaluate.models import BenchmarkSource, ConcurrencyStage, EvaluationCreateRequest, RateStage, SharedPrefixWorkloadSpec, WorkloadMatrixPoint
+from llm_d_bench.monitoring.deployment import service as deployment_monitoring
+from llm_d_bench.monitoring.profiling.service import (
+    collect_benchmark_observability,
+    wait_for_deployment_metrics,
+)
 from llm_d_bench.utils.artifacts import configuration_checksum
 
 router = APIRouter(prefix="/api/v1/evaluate", tags=["evaluate"])
@@ -60,6 +68,56 @@ _BENCHMARK_VERSION_OVERRIDES = (
     "chartVersions.llmDModelservice=v0.4.9",
     "wva.image.tag=0.5.1",
 )
+# Default concurrency sweep for a matrix point when the caller doesn't supply its own
+# concurrency_stages: closed-loop (inference-perf `type: concurrent`) stages, each run
+# in the same llmdbenchmark invocation and read back individually via its own
+# stage_<index>_lifecycle_metrics.json.
+_DEFAULT_CONCURRENCY_STAGES = (
+    ConcurrencyStage(concurrency=1, num_requests=32),
+    ConcurrencyStage(concurrency=8, num_requests=96),
+    ConcurrencyStage(concurrency=32, num_requests=96),
+    ConcurrencyStage(concurrency=64, num_requests=192),
+)
+
+
+def _validate_evaluation_capacity(configuration: DeployableConfiguration) -> None:
+    """Reject clearly impossible XPU topologies before any cluster mutation."""
+    content = configuration.content
+    runtime = content.get("runtime") or {}
+    source = (content.get("officialGuide") or {}).get("source") or {}
+    if source.get("accelerator") != "xpu" and "xpu" not in str(runtime.get("image") or "").lower():
+        return
+    match = re.search(r"(?:^|[-_/])(\d+(?:\.\d+)?)b(?:[-_/]|$)", str((content.get("model") or {}).get("name") or ""), re.IGNORECASE)
+    memory_gib = float(os.environ.get("PRISM_ACCELERATOR_MEMORY_GIB", "0") or 0)
+    if match and memory_gib > 0:
+        footprint_gib = float(match.group(1)) * 2 * 1.2 * 1e9 / 1024**3
+        recommended_tp = max(1, math.ceil(footprint_gib / (memory_gib * 0.9)))
+        components = [
+            (name, content.get(name))
+            for name in ("serving", "prefill", "decode")
+            if isinstance(content.get(name), dict)
+        ]
+        for name, component in components:
+            tp = component.get("tensorParallelSize")
+            if isinstance(tp, int) and tp < recommended_tp:
+                raise ValueError(
+                    f"{name} TP={tp} is too small for the estimated {footprint_gib:.1f} GiB model footprint "
+                    f"on {memory_gib:g} GiB XPU cards; use TP>={recommended_tp} or a smaller/quantized model"
+                )
+    allowed_devices = [item for item in os.environ.get("PRISM_GPU_PCI_ALLOWLIST", "").split(",") if item.strip()]
+    if allowed_devices:
+        components = [
+            component for name, component in (("prefill", content.get("prefill")), ("decode", content.get("decode") or content.get("serving")))
+            if isinstance(component, dict) and (name == "decode" or configuration.provider_ref == "pd-disaggregation")
+        ]
+        required = sum(
+            int(component.get("replicaCount") or 0) * int(component.get("tensorParallelSize") or 0)
+            for component in components
+        )
+        if required > len(allowed_devices):
+            raise ValueError(
+                f"configuration requires {required} XPU cards, but only {len(allowed_devices)} are available to Prism"
+            )
 
 
 @router.get("/benchmark-defaults")
@@ -80,6 +138,7 @@ class EvaluateRunRequest(BaseModel):
     specification_file: str = Field(default="guides/optimized-baseline", min_length=1, max_length=500)
     harness: str = Field(default="inference-perf", pattern=r"^[a-z0-9][a-z0-9-]*$")
     workload: str = Field(default="sanity_random.yaml", pattern=r"^[A-Za-z0-9._-]+$")
+    workload_yaml: str | None = Field(default=None, max_length=262_144)
     parallelism: int = Field(default=1, ge=1, le=32)
     wait_timeout_seconds: int = Field(default=7200, ge=1, le=14400)
     accelerator_profile: str | None = Field(
@@ -92,6 +151,36 @@ class EvaluateRunRequest(BaseModel):
     https_proxy: str = Field(default="", max_length=1000)
     no_proxy: str = Field(default="", max_length=2000)
     benchmark_source: BenchmarkSource | None = None
+    matrix: list[WorkloadMatrixPoint] = Field(default_factory=list, max_length=50)
+    concurrency_stages: list[ConcurrencyStage] = Field(default_factory=list, max_length=20)
+    warmup_requests: int = Field(default=2, ge=0, le=50)
+    shared_prefix: SharedPrefixWorkloadSpec | None = None
+    use_baseline_endpoint: bool = Field(
+        default=False,
+        description=(
+            "Target the deployment execution's `baseline_url` (a plain Kubernetes Service that "
+            "bypasses the Guide's routing layer, e.g. round-robin across the same pods) instead "
+            "of its normal routed `url`. Requires the Guide provider to expose a baseline "
+            "endpoint; fails clearly otherwise."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def exclusive_workload_generators(self) -> EvaluateRunRequest:
+        generators = int(bool(self.matrix)) + int(self.shared_prefix is not None) + int(bool(self.workload_yaml))
+        if generators > 1:
+            raise ValueError("matrix, shared_prefix, and workload_yaml are mutually exclusive workload generators")
+        if self.workload_yaml:
+            try:
+                content = yaml.safe_load(self.workload_yaml)
+            except yaml.YAMLError as error:
+                raise ValueError(f"workload_yaml is not valid YAML: {error}") from error
+            if not isinstance(content, dict):
+                raise ValueError("workload_yaml must contain a YAML mapping")
+            for required in ("load", "api", "data"):
+                if not isinstance(content.get(required), dict):
+                    raise ValueError(f"workload_yaml requires a {required} mapping")
+        return self
 
 
 class EvaluateWorkflowRequest(BaseModel):
@@ -117,38 +206,172 @@ def _baseline_key(configuration: DeployableConfiguration, benchmark: dict) -> st
     return configuration_checksum(payload)
 
 
+def _baseline_configuration(
+    source: DeployableConfiguration,
+    baseline_type: str,
+    workload_ids: list[str],
+    source_artifact_id: str,
+    parameters: dict | None = None,
+) -> DeployableConfiguration:
+    """Build an explicit XPU/vLLM comparison deployment from a candidate."""
+    source_content = source.content
+    baseline_content = {
+        "model": source_content.get("model"),
+        "decode": source_content.get("decode") or source_content.get("serving"),
+        **({"runtime": source_content["runtime"]} if isinstance(source_content.get("runtime"), dict) else {}),
+        **({"customParameters": source_content["customParameters"]} if isinstance(source_content.get("customParameters"), list) else {}),
+        **({"modelSecret": source_content["officialGuide"]["modelSecret"]}
+           if isinstance(source_content.get("officialGuide"), dict)
+           and isinstance(source_content["officialGuide"].get("modelSecret"), dict) else {}),
+    }
+    provider_ref = "baseline-vllm"
+    if baseline_type in {"router-neutral", "router-round-robin", "optimized-baseline"}:
+        provider_ref = "optimized-baseline"
+        baseline_content["routerProfile"] = (
+            "router-neutral" if baseline_type in {"router-neutral", "router-round-robin"} else baseline_type
+        )
+    parameters = parameters or {}
+    decode = dict(baseline_content.get("decode") or {})
+    field_map = {
+        "replicas": "replicaCount",
+        "tensor_parallel_size": "tensorParallelSize",
+        "max_model_len": "maxModelLen",
+        "max_num_seqs": "maxNumSeqs",
+    }
+    for source_name, target_name in field_map.items():
+        if parameters.get(source_name) is not None:
+            decode[target_name] = parameters[source_name]
+    baseline_content["decode"] = decode
+    argument_map = {
+        "gpu_memory_utilization": "gpu-memory-utilization",
+        "block_size": "block-size",
+        "max_num_batched_tokens": "max-num-batched-tokens",
+    }
+    custom = [
+        item for item in baseline_content.get("customParameters", [])
+        if item.get("name") not in argument_map.values()
+    ]
+    custom.extend(
+        {"target": "decode", "kind": "argument", "name": argument_name, "value": str(parameters[field_name])}
+        for field_name, argument_name in argument_map.items()
+        if parameters.get(field_name) is not None
+    )
+    if custom:
+        baseline_content["customParameters"] = custom
+    return DeployableConfiguration(
+        type="baseline",
+        provider_ref=provider_ref,
+        format="helm",
+        content=baseline_content,
+        checksum=configuration_checksum(baseline_content),
+        provenance={
+            "system_generated": True,
+            "baseline_type": baseline_type,
+            "derived_from_benchmark_plans": workload_ids,
+            "derived_from_configuration_artifact_id": source_artifact_id,
+        },
+    )
+
+
+def _supports_kubernetes_service_baseline(provider_ref: str) -> bool:
+    capability = provider_capability(provider_ref)
+    return bool(capability and capability.get("supports_kubernetes_service_baseline"))
+
+
 def _evaluation_cases(request: EvaluationCreateRequest, artifacts: dict) -> list[dict]:
     cases: list[dict] = []
     baseline_ids: dict[str, str] = {}
     for ordinal, plan in enumerate(request.benchmark_plans):
         artifact = artifacts[plan.configuration_artifact_id]
-        benchmark = plan.benchmark.model_dump(mode="json")
-        baseline_id = None
-        if plan.include_baseline:
-            key = _baseline_key(artifact.deployable_configuration, benchmark)
-            baseline_id = baseline_ids.get(key)
-            if baseline_id is None:
-                baseline_id = f"baseline-{len(baseline_ids) + 1}"
-                baseline_ids[key] = baseline_id
-                cases.append({
-                    "id": baseline_id, "kind": "baseline", "status": "queued", "workload_ids": [plan.id],
-                    "benchmark": benchmark, "deployment_run_id": None, "evaluation_run_id": None,
-                    "configuration_artifact_id": None,
-                    "preserve_deployment": plan.preserve_deployment,
-                })
-            else:
-                baseline_case = next(item for item in cases if item["id"] == baseline_id)
-                baseline_case["workload_ids"].append(plan.id)
-                baseline_case["preserve_deployment"] = baseline_case["preserve_deployment"] or plan.preserve_deployment
-        cases.append({
-            "id": f"guide-{ordinal + 1}", "kind": "guide", "status": "queued", "workload_ids": [plan.id],
-            "baseline_case_id": baseline_id, "benchmark": benchmark,
-            "deployment_run_id": None, "evaluation_run_id": None,
-            "configuration_artifact_id": plan.configuration_artifact_id,
-            "preserve_deployment": plan.preserve_deployment,
-            "deployment_configuration": artifact.deployable_configuration.model_dump(mode="json"),
-        })
-    return cases
+        if (
+            "kubernetes-service" in plan.baseline_types
+            and not _supports_kubernetes_service_baseline(artifact.deployable_configuration.provider_ref)
+        ):
+            raise ValueError(
+                "kubernetes-service baseline is not supported by this configuration's provider "
+                f"({artifact.deployable_configuration.provider_ref})"
+            )
+        scenarios = plan.scenarios or [None]
+        for scenario_ordinal, scenario in enumerate(scenarios):
+            benchmark = (scenario.benchmark if scenario else plan.benchmark).model_dump(mode="json")
+            workload_id = f"{plan.id}--{scenario.id}" if scenario else plan.id
+            guide_case_id = (
+                f"guide-{ordinal + 1}-{scenario_ordinal + 1}" if scenario else f"guide-{ordinal + 1}"
+            )
+            scenario_metadata = {
+                "scenario_id": scenario.id if scenario else None,
+                "scenario_name": scenario.name if scenario else None,
+                "scenario_description": scenario.description if scenario else "",
+                "sla_targets": scenario.sla_targets.model_dump(mode="json", exclude_none=True) if scenario else {},
+            }
+            plan_baseline_ids = []
+            for baseline_type in plan.baseline_types:
+                parameter_model = plan.baseline_parameters.get(baseline_type)
+                baseline_parameters = parameter_model.model_dump(mode="json", exclude_none=True) if parameter_model else {}
+                baseline_benchmark = {**benchmark, "baseline_type": baseline_type, "baseline_parameters": baseline_parameters}
+                key = (
+                    f"kubernetes-service:{guide_case_id}"
+                    if baseline_type == "kubernetes-service"
+                    else _baseline_key(artifact.deployable_configuration, baseline_benchmark)
+                )
+                baseline_id = baseline_ids.get(key)
+                if baseline_id is None:
+                    baseline_id = f"baseline-{len(baseline_ids) + 1}"
+                    baseline_ids[key] = baseline_id
+                    cases.append({
+                        "id": baseline_id, "kind": "baseline", "status": "queued", "workload_ids": [workload_id],
+                        "benchmark": baseline_benchmark, "deployment_run_id": None, "evaluation_run_id": None,
+                        "configuration_artifact_id": None, "benchmark_plan_id": plan.id,
+                        "deployment_group_id": f"{plan.id}:baseline:{baseline_type}",
+                        "baseline_type": baseline_type,
+                        "baseline_parameters": baseline_parameters,
+                        "dependent_guide_case_id": guide_case_id if baseline_type == "kubernetes-service" else None,
+                        "preserve_deployment": False,
+                        **scenario_metadata,
+                    })
+                else:
+                    baseline_case = next(item for item in cases if item["id"] == baseline_id)
+                    baseline_case["workload_ids"].append(workload_id)
+                plan_baseline_ids.append(baseline_id)
+            cases.append({
+                "id": guide_case_id, "kind": "guide", "status": "queued", "workload_ids": [workload_id],
+                "baseline_case_id": plan_baseline_ids[0] if plan_baseline_ids else None,
+                "baseline_case_ids": plan_baseline_ids, "benchmark": benchmark,
+                "deployment_run_id": None, "evaluation_run_id": None,
+                "configuration_artifact_id": plan.configuration_artifact_id,
+                "benchmark_plan_id": plan.id,
+                "deployment_group_id": f"{plan.id}:guide",
+                "preserve_deployment": plan.preserve_deployment,
+                "deployment_configuration": artifact.deployable_configuration.model_dump(mode="json"),
+                **scenario_metadata,
+            })
+    # Candidate correctness is the primary objective. Run user-selected Guide
+    # configurations before optional comparison references so an experimental
+    # control cannot prevent the actual Guide from being deployed and measured.
+    return sorted(cases, key=lambda case: 0 if case["kind"] == "guide" else 1)
+
+
+def _ordered_evaluation_cases(cases: list[dict]) -> list[dict]:
+    """Run each Guide immediately before its same-pod Kubernetes Service baseline.
+
+    Independently deployed baselines remain after all candidate Guides, preserving the original
+    candidate-first failure policy while guaranteeing that a same-pod baseline sees the exact
+    execution and cache state produced by its owning candidate.
+    """
+    ordered: list[dict] = []
+    consumed: set[str] = set()
+    for guide in (item for item in cases if item["kind"] == "guide"):
+        ordered.append(guide)
+        consumed.add(guide["id"])
+        for baseline in cases:
+            if (
+                baseline.get("baseline_type") == "kubernetes-service"
+                and baseline.get("dependent_guide_case_id") == guide["id"]
+            ):
+                ordered.append(baseline)
+                consumed.add(baseline["id"])
+    ordered.extend(item for item in cases if item["id"] not in consumed)
+    return ordered
 
 
 def _embedded_configuration(case: dict) -> DeployableConfiguration | None:
@@ -243,6 +466,26 @@ def _should_cleanup_deployment(*, owns_deployment: bool, benchmark_succeeded: bo
     )
 
 
+def _share_suite_deployment(workflow: dict, case: dict, deployment_run_id: str) -> None:
+    """Link later scenarios in the same suite arm to one reusable deployment."""
+    group_id = case.get("deployment_group_id")
+    if not group_id:
+        return
+    for sibling in workflow.get("cases", []):
+        if sibling.get("deployment_group_id") == group_id and sibling.get("status") == "queued":
+            sibling["deployment_run_id"] = deployment_run_id
+
+
+def _has_pending_suite_scenario(workflow: dict, case: dict) -> bool:
+    group_id = case.get("deployment_group_id")
+    return bool(group_id) and any(
+        sibling["id"] != case["id"]
+        and sibling.get("deployment_group_id") == group_id
+        and sibling.get("status") not in {"succeeded", "failed", "cancelled"}
+        for sibling in workflow.get("cases", [])
+    )
+
+
 def _runtime_binding(workflow: dict) -> RuntimeBinding:
     runtime = workflow["runtime"]
     return RuntimeBinding(
@@ -327,6 +570,7 @@ def _configuration_facts(case: dict) -> dict:
         "configuration_artifact_id": artifact_id,
         "model": (content.get("model") or {}).get("name"),
         "guide": configuration.provider_ref,
+        "guide_variant": content.get("guideVariant"),
         "replicas": decode.get("replicaCount"),
         "tensor_parallel_size": decode.get("tensorParallelSize"),
         "decode_replicas": decode.get("replicaCount"),
@@ -335,6 +579,36 @@ def _configuration_facts(case: dict) -> dict:
         "prefill_tensor_parallel_size": prefill.get("tensorParallelSize"),
         "benchmark": case.get("benchmark") or case.get("spec", {}).get("benchmark", {}),
     }
+
+
+def _sla_evaluation(metrics: dict, targets: dict) -> dict:
+    """Evaluate optional scenario targets without changing benchmark execution status."""
+    checks: dict[str, dict] = {}
+    distributions = metrics.get("latency_distributions") or {}
+    for metric, distribution in (("ttft", "ttft"), ("tpot", "tpot")):
+        threshold = targets.get(f"{metric}_ms")
+        if threshold is None:
+            continue
+        percentile = targets.get(f"{metric}_percentile", "p99")
+        actual = (distributions.get(distribution) or {}).get(f"{percentile}_ms")
+        checks[metric] = {
+            "actual": actual, "target": threshold, "unit": "ms", "percentile": percentile,
+            "met": actual <= threshold if isinstance(actual, (int, float)) else None,
+        }
+    for name, metric_key, target_key, higher_is_better, unit in (
+        ("throughput", "throughput_tps", "throughput_min_tps", True, "tok/s"),
+        ("success_rate", "success_rate", "success_rate_min_percent", True, "%"),
+    ):
+        threshold = targets.get(target_key)
+        if threshold is None:
+            continue
+        actual = metrics.get(metric_key)
+        checks[name] = {
+            "actual": actual, "target": threshold, "unit": unit,
+            "met": actual >= threshold if higher_is_better and isinstance(actual, (int, float)) else None,
+        }
+    evaluated = [item["met"] for item in checks.values() if item["met"] is not None]
+    return {"met": all(evaluated) if evaluated else None, "checks": checks}
 
 
 def _deployment_source(case: dict) -> dict:
@@ -445,32 +719,392 @@ async def _wait_for_benchmark(run_id: str) -> dict:
         await asyncio.sleep(3)
 
 
+def _geometric_mean(values: list[float]) -> float | None:
+    positive = [value for value in values if value > 0]
+    if not positive:
+        return None
+    return round(math.exp(sum(math.log(value) for value in positive) / len(positive)), 4)
+
+
+def _matrix_comparison(guide_results: list[dict], baseline_results: list[dict]) -> dict | None:
+    """Aggregate a guide/baseline ISL x OSL x concurrency matrix into whitepaper-style
+    statistics: a per-(isl, osl, concurrency) ratio table, its geometric mean per metric
+    (both mean and p99 latency), and suite-normalized throughput (total output tokens over
+    total measured duration, guide vs baseline) across every matched point.
+    """
+    baseline_by_point = {
+        (item.get("isl"), item.get("osl")): item for item in baseline_results if item.get("status") == "succeeded"
+    }
+    metric_keys = ("throughput_tps", "ttft_ms", "tpot_ms", "request_latency_ms")
+    distribution_names = {"ttft_ms": "ttft", "tpot_ms": "tpot", "request_latency_ms": "request_latency"}
+    per_case_ratios: dict[str, list[float]] = {key: [] for key in metric_keys}
+    per_case_ratios_p90: dict[str, list[float]] = {key: [] for key in metric_keys}
+    per_case_ratios_p99: dict[str, list[float]] = {key: [] for key in metric_keys}
+    grouped: dict[str, dict[str, dict[str, list[float]]]] = {"isl": {}, "osl": {}, "concurrency": {}}
+    rows: list[dict] = []
+    guide_output_tokens_total = 0.0
+    guide_duration_total = 0.0
+    baseline_output_tokens_total = 0.0
+    baseline_duration_total = 0.0
+
+    for guide_point in guide_results:
+        if guide_point.get("status") != "succeeded":
+            continue
+        baseline_point = baseline_by_point.get((guide_point.get("isl"), guide_point.get("osl")))
+        if baseline_point is None:
+            continue
+        baseline_stages = baseline_point.get("stage_metrics") or []
+        for stage_index, guide_stage in enumerate(guide_point.get("stage_metrics") or []):
+            baseline_stage = next(
+                (item for item in baseline_stages if item.get("concurrency") == guide_stage.get("concurrency")),
+                baseline_stages[stage_index] if stage_index < len(baseline_stages) else None,
+            )
+            if baseline_stage is None:
+                continue
+            guide_metrics = guide_stage.get("metrics") or {}
+            baseline_metrics = baseline_stage.get("metrics") or {}
+            guide_distributions = guide_metrics.get("latency_distributions") or {}
+            baseline_distributions = baseline_metrics.get("latency_distributions") or {}
+            row = {
+                "isl": guide_point.get("isl"), "osl": guide_point.get("osl"),
+                "concurrency": guide_stage.get("concurrency"), "num_requests": guide_stage.get("num_requests"),
+                "guide": {key: guide_metrics.get(key) for key in metric_keys},
+                "baseline": {key: baseline_metrics.get(key) for key in metric_keys},
+                "ratio": {}, "ratio_p99": {},
+            }
+            for metric_key in metric_keys:
+                distribution_name = distribution_names.get(metric_key)
+                if distribution_name is None:
+                    guide_value = guide_metrics.get(metric_key)
+                    baseline_value = baseline_metrics.get(metric_key)
+                    guide_value_p99 = guide_value
+                    baseline_value_p99 = baseline_value
+                else:
+                    guide_value = (guide_distributions.get(distribution_name) or {}).get("mean_ms")
+                    baseline_value = (baseline_distributions.get(distribution_name) or {}).get("mean_ms")
+                    guide_value_p99 = (guide_distributions.get(distribution_name) or {}).get("p99_ms")
+                    baseline_value_p99 = (baseline_distributions.get(distribution_name) or {}).get("p99_ms")
+                if isinstance(guide_value, (int, float)) and isinstance(baseline_value, (int, float)) and baseline_value:
+                    ratio = guide_value / baseline_value
+                    row["ratio"][metric_key] = round(ratio, 4)
+                    per_case_ratios[metric_key].append(ratio)
+                    for group_name, group_value in (("isl", row["isl"]), ("osl", row["osl"]), ("concurrency", row["concurrency"])):
+                        grouped[group_name].setdefault(str(group_value), {}).setdefault(metric_key, []).append(ratio)
+                if isinstance(guide_value_p99, (int, float)) and isinstance(baseline_value_p99, (int, float)) and baseline_value_p99:
+                    ratio_p99 = guide_value_p99 / baseline_value_p99
+                    row["ratio_p99"][metric_key] = round(ratio_p99, 4)
+                    per_case_ratios_p99[metric_key].append(ratio_p99)
+            rows.append(row)
+            guide_total_output = guide_metrics.get("total_output_tokens")
+            guide_duration = guide_metrics.get("benchmark_time_seconds")
+            baseline_total_output = baseline_metrics.get("total_output_tokens")
+            baseline_duration = baseline_metrics.get("benchmark_time_seconds")
+            if isinstance(guide_total_output, (int, float)) and isinstance(guide_duration, (int, float)) and guide_duration:
+                guide_output_tokens_total += guide_total_output
+                guide_duration_total += guide_duration
+            if isinstance(baseline_total_output, (int, float)) and isinstance(baseline_duration, (int, float)) and baseline_duration:
+                baseline_output_tokens_total += baseline_total_output
+                baseline_duration_total += baseline_duration
+
+    if not rows:
+        return None
+
+    guide_suite_throughput = guide_output_tokens_total / guide_duration_total if guide_duration_total else None
+    baseline_suite_throughput = baseline_output_tokens_total / baseline_duration_total if baseline_duration_total else None
+    suite_normalized_throughput_ratio = (
+        round(guide_suite_throughput / baseline_suite_throughput, 5)
+        if guide_suite_throughput and baseline_suite_throughput
+        else None
+    )
+
+    return {
+        "case_count": len(rows),
+        "rows": rows,
+        "geometric_mean_ratio": {key: mean for key, values in per_case_ratios.items() if (mean := _geometric_mean(values)) is not None},
+        "geometric_mean_ratio_p99": {key: mean for key, values in per_case_ratios_p99.items() if (mean := _geometric_mean(values)) is not None},
+        "suite_normalized_throughput_ratio": suite_normalized_throughput_ratio,
+        "grouped_ratio": {
+            group_name: {
+                group_value: {metric_key: round(sum(values) / len(values), 4) for metric_key, values in metrics.items()}
+                for group_value, metrics in groups.items()
+            }
+            for group_name, groups in grouped.items()
+        },
+    }
+
+
+def _rate_stage_comparison(guide_stages: list[dict], baseline_stages: list[dict]) -> dict | None:
+    """Aggregate a guide/baseline open-loop rate-ramp run into the same whitepaper-style
+    per-stage ratio table as `_matrix_comparison`, keyed by target rate instead of
+    (isl, osl, concurrency). Guide-agnostic: works for any pair of `shared_prefix` runs
+    regardless of which Guide/provider produced them.
+    """
+    if not guide_stages or not baseline_stages:
+        return None
+    metric_keys = ("throughput_tps", "ttft_ms", "tpot_ms", "request_latency_ms")
+    distribution_names = {"ttft_ms": "ttft", "tpot_ms": "tpot", "request_latency_ms": "request_latency"}
+    per_case_ratios: dict[str, list[float]] = {key: [] for key in metric_keys}
+    per_case_ratios_p90: dict[str, list[float]] = {key: [] for key in metric_keys}
+    per_case_ratios_p99: dict[str, list[float]] = {key: [] for key in metric_keys}
+    rows: list[dict] = []
+    guide_output_tokens_total = 0.0
+    guide_duration_total = 0.0
+    baseline_output_tokens_total = 0.0
+    baseline_duration_total = 0.0
+
+    for stage_index, guide_stage in enumerate(guide_stages):
+        baseline_stage = next(
+            (item for item in baseline_stages if item.get("rate") == guide_stage.get("rate")),
+            baseline_stages[stage_index] if stage_index < len(baseline_stages) else None,
+        )
+        if baseline_stage is None:
+            continue
+        guide_metrics = guide_stage.get("metrics") or {}
+        baseline_metrics = baseline_stage.get("metrics") or {}
+        guide_distributions = guide_metrics.get("latency_distributions") or {}
+        baseline_distributions = baseline_metrics.get("latency_distributions") or {}
+        row = {
+            "rate": guide_stage.get("rate"), "duration": guide_stage.get("duration"),
+            "ratio": {}, "ratio_p90": {}, "ratio_p99": {},
+        }
+        for metric_key in metric_keys:
+            distribution_name = distribution_names.get(metric_key)
+            if distribution_name is None:
+                guide_value = guide_metrics.get(metric_key)
+                baseline_value = baseline_metrics.get(metric_key)
+                guide_value_p90 = guide_value
+                baseline_value_p90 = baseline_value
+                guide_value_p99 = guide_value
+                baseline_value_p99 = baseline_value
+            else:
+                guide_value = (guide_distributions.get(distribution_name) or {}).get("mean_ms")
+                baseline_value = (baseline_distributions.get(distribution_name) or {}).get("mean_ms")
+                guide_value_p90 = (guide_distributions.get(distribution_name) or {}).get("p90_ms")
+                baseline_value_p90 = (baseline_distributions.get(distribution_name) or {}).get("p90_ms")
+                guide_value_p99 = (guide_distributions.get(distribution_name) or {}).get("p99_ms")
+                baseline_value_p99 = (baseline_distributions.get(distribution_name) or {}).get("p99_ms")
+            if isinstance(guide_value, (int, float)) and isinstance(baseline_value, (int, float)) and baseline_value:
+                ratio = guide_value / baseline_value
+                row["ratio"][metric_key] = round(ratio, 4)
+                per_case_ratios[metric_key].append(ratio)
+            if isinstance(guide_value_p90, (int, float)) and isinstance(baseline_value_p90, (int, float)) and baseline_value_p90:
+                ratio_p90 = guide_value_p90 / baseline_value_p90
+                row["ratio_p90"][metric_key] = round(ratio_p90, 4)
+                per_case_ratios_p90[metric_key].append(ratio_p90)
+            if isinstance(guide_value_p99, (int, float)) and isinstance(baseline_value_p99, (int, float)) and baseline_value_p99:
+                ratio_p99 = guide_value_p99 / baseline_value_p99
+                row["ratio_p99"][metric_key] = round(ratio_p99, 4)
+                per_case_ratios_p99[metric_key].append(ratio_p99)
+        rows.append(row)
+        guide_total_output = guide_metrics.get("total_output_tokens")
+        guide_duration = guide_metrics.get("benchmark_time_seconds")
+        baseline_total_output = baseline_metrics.get("total_output_tokens")
+        baseline_duration = baseline_metrics.get("benchmark_time_seconds")
+        if isinstance(guide_total_output, (int, float)) and isinstance(guide_duration, (int, float)) and guide_duration:
+            guide_output_tokens_total += guide_total_output
+            guide_duration_total += guide_duration
+        if isinstance(baseline_total_output, (int, float)) and isinstance(baseline_duration, (int, float)) and baseline_duration:
+            baseline_output_tokens_total += baseline_total_output
+            baseline_duration_total += baseline_duration
+
+    if not rows:
+        return None
+
+    guide_suite_throughput = guide_output_tokens_total / guide_duration_total if guide_duration_total else None
+    baseline_suite_throughput = baseline_output_tokens_total / baseline_duration_total if baseline_duration_total else None
+    suite_normalized_throughput_ratio = (
+        round(guide_suite_throughput / baseline_suite_throughput, 5)
+        if guide_suite_throughput and baseline_suite_throughput
+        else None
+    )
+
+    return {
+        "stage_count": len(rows),
+        "rows": rows,
+        "geometric_mean_ratio": {key: mean for key, values in per_case_ratios.items() if (mean := _geometric_mean(values)) is not None},
+        "geometric_mean_ratio_p90": {key: mean for key, values in per_case_ratios_p90.items() if (mean := _geometric_mean(values)) is not None},
+        "geometric_mean_ratio_p99": {key: mean for key, values in per_case_ratios_p99.items() if (mean := _geometric_mean(values)) is not None},
+        "suite_normalized_throughput_ratio": suite_normalized_throughput_ratio,
+    }
+
+
 def _comparison_report(workflow: dict) -> dict:
     by_id = {case["id"]: case for case in workflow["cases"]}
     comparisons = []
     for case in workflow["cases"]:
         if case["kind"] != "guide":
             continue
-        baseline = by_id.get(case.get("baseline_case_id"))
         guide_metrics = case.get("metrics") or {}
-        baseline_metrics = baseline.get("metrics") if baseline else {}
-        comparisons.append({
-            "workload_id": case["workload_ids"][0],
-            "guide": _configuration_facts(case).get("guide"),
-            "guide_case_id": case["id"],
-            "baseline_case_id": case.get("baseline_case_id"),
-            "guide_metrics": guide_metrics,
-            "baseline_metrics": baseline_metrics or {},
-            "delta_percent": {
-                metric: round((guide_metrics[metric] - baseline_metrics[metric]) / baseline_metrics[metric] * 100, 2)
-                for metric in (
-                    "throughput_tps", "input_throughput_tps", "throughput_rps",
-                    "ttft_ms", "itl_ms", "tpot_ms", "request_latency_ms", "error_rate",
+        guide_matrix = case.get("matrix_results") or []
+        guide_rate_stages = case.get("rate_stage_results") or []
+        baseline_case_ids = case.get("baseline_case_ids") or (
+            [case["baseline_case_id"]] if case.get("baseline_case_id") else []
+        )
+        baselines = [by_id[item] for item in baseline_case_ids if item in by_id] or [None]
+        for baseline in baselines:
+            baseline_metrics = baseline.get("metrics") if baseline else {}
+            baseline_matrix = (baseline.get("matrix_results") if baseline else None) or []
+            baseline_rate_stages = (baseline.get("rate_stage_results") if baseline else None) or []
+            comparisons.append({
+                "workload_id": case["workload_ids"][0],
+                "scenario_id": case.get("scenario_id"),
+                "scenario_name": case.get("scenario_name"),
+                "sla": _sla_evaluation(guide_metrics, case.get("sla_targets") or {}),
+                "guide": _configuration_facts(case).get("guide"),
+                "guide_case_id": case["id"],
+                "baseline_case_id": baseline.get("id") if baseline else None,
+                "baseline_type": baseline.get("baseline_type", "direct-vllm") if baseline else None,
+                "guide_metrics": guide_metrics,
+                "baseline_metrics": baseline_metrics or {},
+                "delta_percent": {
+                    metric: round((guide_metrics[metric] - baseline_metrics[metric]) / baseline_metrics[metric] * 100, 2)
+                    for metric in (
+                        "throughput_tps", "input_throughput_tps", "throughput_rps",
+                        "ttft_ms", "itl_ms", "tpot_ms", "request_latency_ms", "error_rate",
+                    )
+                    if isinstance(guide_metrics.get(metric), (int, float)) and isinstance((baseline_metrics or {}).get(metric), (int, float)) and baseline_metrics[metric]
+                },
+                "matrix_statistics": _matrix_comparison(guide_matrix, baseline_matrix) if guide_matrix and baseline_matrix else None,
+                "rate_stage_statistics": _rate_stage_comparison(guide_rate_stages, baseline_rate_stages) if guide_rate_stages and baseline_rate_stages else None,
+            })
+    topology_comparisons = []
+    if workflow.get("compare_configurations", True):
+        guides = [case for case in workflow["cases"] if case.get("kind") == "guide"]
+        for left_index, left in enumerate(guides):
+            for right in guides[left_index + 1:]:
+                if left.get("scenario_id") != right.get("scenario_id"):
+                    continue
+                left_facts = _configuration_facts(left)
+                right_facts = _configuration_facts(right)
+                left_metrics = left.get("metrics") or {}
+                right_metrics = right.get("metrics") or {}
+                topology_comparisons.append({
+                    "left_case_id": left["id"],
+                    "right_case_id": right["id"],
+                    "left": left_facts,
+                    "right": right_facts,
+                    "left_metrics": left_metrics,
+                    "right_metrics": right_metrics,
+                    "ratio": {
+                        metric: round(left_metrics[metric] / right_metrics[metric], 4)
+                        for metric in (
+                            "throughput_tps", "input_throughput_tps", "throughput_rps",
+                            "ttft_ms", "itl_ms", "tpot_ms", "request_latency_ms", "error_rate",
+                        )
+                        if isinstance(left_metrics.get(metric), (int, float))
+                        and isinstance(right_metrics.get(metric), (int, float))
+                        and right_metrics[metric]
+                    },
+                    "matrix_statistics": _matrix_comparison(
+                        left.get("matrix_results") or [], right.get("matrix_results") or []
+                    ) if left.get("matrix_results") and right.get("matrix_results") else None,
+                    "rate_stage_statistics": _rate_stage_comparison(
+                        left.get("rate_stage_results") or [], right.get("rate_stage_results") or []
+                    ) if left.get("rate_stage_results") and right.get("rate_stage_results") else None,
+                })
+    return {
+        "generated_at": _now(),
+        "comparisons": comparisons,
+        "topology_comparisons": topology_comparisons,
+    }
+
+
+
+async def _execute_shared_pods_baseline_case(workflow: dict, case: dict) -> None:
+    """Benchmark a `kubernetes-service` baseline by reusing its sibling Guide case's already-
+    ready deployment execution and hitting the Guide's registered baseline endpoint (a plain
+    Kubernetes Service bypassing the routing layer) instead of provisioning a second deployment.
+
+    This only works for Guide providers that expose `endpoint.baseline_url` on readiness
+    (currently precise-prefix-cache-routing) -- reusing the same, already-warmed pods is the
+    only way to match a Guide's own "vs a stock Kubernetes Service" benchmark methodology; a
+    separately-deployed baseline would start from unrelated cache state and cost a second
+    deployment's worth of accelerators. Never owns a deployment, so the shared cleanup guard
+    (`_should_cleanup_deployment`) naturally leaves the reused deployment alone.
+    """
+    guide_case = next(
+        (
+            item for item in workflow["cases"]
+            if item["id"] == case.get("dependent_guide_case_id")
+            or case["id"] in (item.get("baseline_case_ids") or [])
+        ),
+        None,
+    )
+    if guide_case is None or not guide_case.get("execution_id"):
+        case.update(
+            status="failed", error="no ready Guide deployment is available to reuse for this baseline",
+            finished_at=_now(),
+        )
+        _save(workflow)
+        return
+    execution = _store.get_execution(guide_case["execution_id"])
+    if execution is None or execution.status != DeploymentStatus.READY or execution.endpoint is None:
+        case.update(status="failed", error="the reused Guide deployment execution is not ready", finished_at=_now())
+        _save(workflow)
+        return
+    if not execution.endpoint.baseline_url:
+        case.update(
+            status="failed",
+            error="this Guide does not expose a kubernetes-service baseline endpoint for comparison",
+            finished_at=_now(),
+        )
+        _save(workflow)
+        return
+    case.update(
+        status="benchmarking", started_at=case.get("started_at") or _now(), execution_id=guide_case["execution_id"],
+        namespace=execution.namespace, endpoint=execution.endpoint.baseline_url,
+        endpoint_kind="kubernetes-service", error=None,
+    )
+    workflow["active_case_id"] = case["id"]
+    _save(workflow)
+    benchmark_spec = case.get("benchmark") or case["spec"]["benchmark"]
+    try:
+        benchmark = await create_run(EvaluateRunRequest(
+            deployment_execution_id=guide_case["execution_id"],
+            specification_file=_benchmark_specification(case),
+            harness=benchmark_spec["harness"], workload=benchmark_spec["workload"],
+            parallelism=benchmark_spec["parallelism"], wait_timeout_seconds=benchmark_spec["wait_timeout_seconds"],
+            accelerator_profile=benchmark_spec.get("accelerator_profile"),
+            storage_class_name=benchmark_spec.get("storage_class_name"),
+            http_proxy=workflow["runtime"].get("http_proxy", ""),
+            https_proxy=workflow["runtime"].get("https_proxy", ""),
+            no_proxy=workflow["runtime"].get("no_proxy", ""),
+            benchmark_source=workflow.get("benchmark_source"),
+            matrix=benchmark_spec.get("matrix") or [],
+            concurrency_stages=benchmark_spec.get("concurrency_stages") or [],
+            warmup_requests=benchmark_spec.get("warmup_requests", 2),
+            shared_prefix=benchmark_spec.get("shared_prefix"),
+            workload_yaml=benchmark_spec.get("workload_yaml"),
+            use_baseline_endpoint=True,
+        ))
+        case["evaluation_run_id"] = benchmark["id"]
+        _save(workflow)
+        result = await _wait_for_benchmark(benchmark["id"])
+        case.update(
+            status=result["status"], metrics=result.get("metrics", {}),
+            matrix_results=result.get("matrix_results", []),
+            rate_stage_results=result.get("rate_stage_results", []),
+            result_output=result.get("output"), error=result.get("error"), finished_at=_now(),
+        )
+        case["resource_snapshot"] = await _kubernetes_resource_snapshot(
+            workflow.get("cluster_session_id"), execution.namespace,
+        )
+        _save(workflow)
+        if result["status"] != "succeeded":
+            raise ValueError(result.get("error") or f"case {case['id']} failed")
+    finally:
+        # The candidate deliberately retains ownership until this dependent baseline finishes.
+        # Clean exactly once here unless the user explicitly requested preservation.
+        deployment_run_id = guide_case.get("deployment_run_id")
+        deployment_case_id = guide_case.get("deployment_case_id")
+        if not guide_case.get("preserve_deployment") and deployment_run_id and deployment_case_id:
+            try:
+                await deployment_run_manager.worker_for_run(deployment_run_id).clean_case(
+                    deployment_run_id, deployment_case_id,
                 )
-                if isinstance(guide_metrics.get(metric), (int, float)) and isinstance((baseline_metrics or {}).get(metric), (int, float)) and baseline_metrics[metric]
-            },
-        })
-    return {"generated_at": _now(), "comparisons": comparisons}
+            except ValueError as cleanup_error:
+                guide_case["cleanup_error"] = str(cleanup_error)
+                _save(workflow)
 
 
 async def _execute_evaluation(workflow_id: str) -> None:
@@ -485,8 +1119,11 @@ async def _execute_evaluation(workflow_id: str) -> None:
     workflow["started_at"] = workflow.get("started_at") or _now()
     _save(workflow)
     try:
-        for case in workflow["cases"]:
+        for case in _ordered_evaluation_cases(workflow["cases"]):
             if case["status"] == "succeeded":
+                continue
+            if case["kind"] == "baseline" and case.get("baseline_type") == "kubernetes-service":
+                await _execute_shared_pods_baseline_case(workflow, case)
                 continue
             deployment = None
             ready_case = None
@@ -510,6 +1147,7 @@ async def _execute_evaluation(workflow_id: str) -> None:
                             execution_id=ready_case.execution_id,
                             namespace=execution.namespace if execution else None,
                             endpoint=execution.endpoint.url if execution and execution.endpoint else None,
+                            endpoint_kind="direct" if ready_case.provider_ref == "baseline-vllm" else "routed",
                             error=None,
                         )
                     elif deployment.status.value not in {"failed", "cancelled", "cleaned"}:
@@ -524,6 +1162,7 @@ async def _execute_evaluation(workflow_id: str) -> None:
                             execution_id=ready_case.execution_id,
                             namespace=execution.namespace if execution else None,
                             endpoint=execution.endpoint.url if execution and execution.endpoint else None,
+                            endpoint_kind="direct" if ready_case.provider_ref == "baseline-vllm" else "routed",
                         )
             if ready_case is None:
                 case.update(status="deploying", started_at=_now(), error=None)
@@ -546,6 +1185,7 @@ async def _execute_evaluation(workflow_id: str) -> None:
                     ))
                     owns_deployment = True
                     case["deployment_run_id"] = deployment.id
+                    _share_suite_deployment(workflow, case, deployment.id)
                     _save(workflow)
                     _deployment, ready_case = await _wait_for_deployment(deployment.id)
                     execution = _store.get_execution(ready_case.execution_id)
@@ -554,6 +1194,7 @@ async def _execute_evaluation(workflow_id: str) -> None:
                         execution_id=ready_case.execution_id,
                         namespace=execution.namespace if execution else None,
                         endpoint=execution.endpoint.url if execution and execution.endpoint else None,
+                        endpoint_kind="direct" if ready_case.provider_ref == "baseline-vllm" else "routed",
                     )
                 _save(workflow)
                 benchmark_spec = case.get("benchmark") or case["spec"]["benchmark"]
@@ -568,11 +1209,21 @@ async def _execute_evaluation(workflow_id: str) -> None:
                     https_proxy=workflow["runtime"].get("https_proxy", ""),
                     no_proxy=workflow["runtime"].get("no_proxy", ""),
                     benchmark_source=workflow.get("benchmark_source"),
+                    matrix=benchmark_spec.get("matrix") or [],
+                    concurrency_stages=benchmark_spec.get("concurrency_stages") or [],
+                    warmup_requests=benchmark_spec.get("warmup_requests", 2),
+                    shared_prefix=benchmark_spec.get("shared_prefix"),
+                    workload_yaml=benchmark_spec.get("workload_yaml"),
                 ))
                 case["evaluation_run_id"] = benchmark["id"]
                 _save(workflow)
                 result = await _wait_for_benchmark(benchmark["id"])
-                case.update(status=result["status"], metrics=result.get("metrics", {}), result_output=result.get("output"), error=result.get("error"), finished_at=_now())
+                case.update(
+                    status=result["status"], metrics=result.get("metrics", {}),
+                    matrix_results=result.get("matrix_results", []),
+                    rate_stage_results=result.get("rate_stage_results", []),
+                    result_output=result.get("output"), error=result.get("error"), finished_at=_now(),
+                )
                 execution = _store.get_execution(ready_case.execution_id) if ready_case.execution_id else None
                 case["resource_snapshot"] = await _kubernetes_resource_snapshot(
                     workflow.get("cluster_session_id"), execution.namespace if execution else None,
@@ -582,12 +1233,20 @@ async def _execute_evaluation(workflow_id: str) -> None:
                     raise ValueError(result.get("error") or f"case {case['id']} failed")
                 benchmark_succeeded = True
             finally:
+                has_same_pod_baseline = case["kind"] == "guide" and any(
+                    item.get("baseline_type") == "kubernetes-service"
+                    and item.get("dependent_guide_case_id") == case["id"]
+                    and item.get("status") != "succeeded"
+                    for item in workflow["cases"]
+                )
                 if (
                     _should_cleanup_deployment(
                         owns_deployment=owns_deployment,
                         benchmark_succeeded=benchmark_succeeded,
                         case=case,
                     )
+                    and not (benchmark_succeeded and has_same_pod_baseline)
+                    and not (benchmark_succeeded and _has_pending_suite_scenario(workflow, case))
                     and deployment is not None and ready_case is not None
                 ):
                     try:
@@ -668,11 +1327,12 @@ def _migrate_legacy_records() -> None:
 _migrate_legacy_records()
 
 
-def _metric_summary(result_root: Path) -> dict:
-    summaries = list(result_root.rglob("summary_lifecycle_metrics.json"))
+def _metric_summary(result_root: Path, pattern: str = "summary_lifecycle_metrics.json") -> dict:
+    summaries = list(result_root.rglob(pattern))
     if not summaries:
         return {}
-    payload = json.loads(max(summaries, key=lambda item: item.stat().st_mtime).read_text(encoding="utf-8"))
+    summary_file = max(summaries, key=lambda item: item.stat().st_mtime)
+    payload = json.loads(summary_file.read_text(encoding="utf-8"))
     successes = payload.get("successes") or {}
     failures = payload.get("failures") or {}
     load = payload.get("load_summary") or {}
@@ -724,7 +1384,7 @@ def _metric_summary(result_root: Path) -> dict:
         "scheduled_request_count": load.get("count"),
         "schedule_delay": _latency_distribution(load.get("schedule_delay") or {}),
         "benchmark_time_seconds": payload.get("benchmark_time_seconds"),
-        "summary_path": str(summaries[-1]),
+        "summary_path": str(summary_file),
     }
 
 
@@ -759,6 +1419,93 @@ def _backfill_metric_summary(record: dict) -> bool:
             metrics[key] = value
             changed = True
     return changed
+
+
+def _stage_metric_summary(result_root: Path, stage_index: int) -> dict:
+    """Read one closed-loop concurrency stage's results out of a matrix-point run directory."""
+    return _metric_summary(result_root, pattern=f"stage_{stage_index}_lifecycle_metrics.json")
+
+
+def _matrix_workload_yaml(
+    point: "WorkloadMatrixPoint", stages: list["ConcurrencyStage"], model: str, endpoint_url: str
+) -> str:
+    """Build an exact-length, closed-loop inference-perf workload for one ISL/OSL matrix point.
+
+    Mirrors the methodology used by hand-built P/D disaggregation benchmarks: fixed (not
+    sampled) input/output token lengths, `ignore_eos` so the server always emits the full
+    output length, and a `type: concurrent` load with one stage per requested concurrency
+    level so a single invocation covers the whole concurrency sweep for this ISL/OSL point.
+    """
+    workload = {
+        "load": {
+            "type": "concurrent",
+            "stages": [
+                {"concurrency_level": stage.concurrency, "num_requests": stage.num_requests}
+                for stage in stages
+            ],
+        },
+        "api": {"type": "completion", "streaming": True},
+        "server": {"type": "vllm", "model_name": model, "base_url": endpoint_url, "ignore_eos": True},
+        "tokenizer": {"pretrained_model_name_or_path": model},
+        "data": {
+            "type": "random",
+            "input_distribution": {"min": point.isl, "max": point.isl, "mean": point.isl, "std_dev": 0},
+            "output_distribution": {"min": point.osl, "max": point.osl, "mean": point.osl, "std_dev": 0},
+        },
+        "report": {
+            "request_lifecycle": {"summary": True, "per_stage": True, "per_request": False},
+        },
+    }
+    return yaml.safe_dump(workload, sort_keys=False)
+
+
+def _shared_prefix_workload_yaml(spec: "SharedPrefixWorkloadSpec", model: str, endpoint_url: str) -> str:
+    """Build an open-loop, shared-system-prompt inference-perf workload.
+
+    Guide-agnostic counterpart to `_matrix_workload_yaml`: instead of a closed-loop sweep of
+    exact-length random requests, this drives a poisson-arrival rate ramp (`load.stages`)
+    against a small set of reused system-prompt groups (`data.type: shared_prefix`), stressing
+    prefix-cache reuse/offloading on whichever deployment endpoint is under test. All rate
+    stages run within a single llmdbenchmark invocation; each stage's results are read back
+    individually via `_stage_metric_summary`, same as the matrix sweep's concurrency stages.
+    """
+    workload = {
+        "load": {
+            "type": "poisson",
+            "interval": spec.interval,
+            "stages": [{"rate": stage.rate, "duration": stage.duration} for stage in spec.stages],
+        },
+        "api": {"type": "completion", "streaming": True},
+        "server": {"type": "vllm", "model_name": model, "base_url": endpoint_url, "ignore_eos": True},
+        "tokenizer": {"pretrained_model_name_or_path": model},
+        "data": {
+            "type": "shared_prefix",
+            "shared_prefix": {
+                "num_groups": spec.num_groups,
+                "num_prompts_per_group": spec.num_prompts_per_group,
+                "system_prompt_len": spec.system_prompt_len,
+                "question_len": spec.question_len,
+                "output_len": spec.output_len,
+                "enable_multi_turn_chat": spec.enable_multi_turn_chat,
+            },
+        },
+        "report": {
+            "request_lifecycle": {"summary": True, "per_stage": True, "per_request": False},
+        },
+    }
+    return yaml.safe_dump(workload, sort_keys=False)
+
+
+def _inline_workload_yaml(content: str, model: str, endpoint_url: str) -> str:
+    """Bind a user-authored inference-perf workload to the selected deployment."""
+    workload = yaml.safe_load(content)
+    workload["server"] = {
+        "type": "vllm",
+        "model_name": model,
+        "base_url": endpoint_url,
+        "ignore_eos": True,
+    }
+    return yaml.safe_dump(workload, sort_keys=False)
 
 
 async def _kubectl_json(arguments: list[str], environment: dict[str, str]) -> dict | None:
@@ -1091,17 +1838,27 @@ def _execution_accelerator_profile(execution, configured: str | None = None) -> 
         "gpu.intel.com": "intel-xpu",
     }
     candidates: set[str] = set()
+    xpu_runtime = False
     for artifact in execution.configuration_artifacts:
         try:
             content = json.loads(artifact.content or "{}")
         except json.JSONDecodeError:
             continue
         manifest = str((content.get("officialGuide") or {}).get("renderedManifest") or "")
-        candidates.update(re.findall(r"deviceClassName:\s*['\"]?([a-z0-9.-]+)", manifest, flags=re.IGNORECASE))
+        candidates.update(re.findall(
+            r"^\s*deviceClassName:\s*['\"]?([a-z0-9.-]+)",
+            manifest,
+            flags=re.IGNORECASE | re.MULTILINE,
+        ))
+        runtime = content.get("runtime") or {}
+        xpu_runtime = xpu_runtime or "xpu" in str(runtime.get("image") or "").lower()
+        xpu_runtime = xpu_runtime or getattr(artifact, "provider_ref", "") == "baseline-vllm"
     accelerator_drivers = sorted(
         candidate for candidate in candidates if re.search(r"gpu|xpu|gaudi|tpu", candidate, flags=re.IGNORECASE)
     )
-    return driver_profiles.get(accelerator_drivers[0]) if len(accelerator_drivers) == 1 else None
+    if len(accelerator_drivers) == 1:
+        return driver_profiles.get(accelerator_drivers[0])
+    return "intel-xpu" if xpu_runtime else None
 
 
 async def _terminate_process_group(process: asyncio.subprocess.Process) -> None:
@@ -1247,10 +2004,47 @@ async def _execute(run_id: str) -> None:
     benchmark_volume: str | None = None
     benchmark_namespace = ""
     environment: dict[str, str] = {}
+    observability_started_at: str | None = None
+    monitoring_enabled = False
     try:
         execution = _store.get_execution(run["deployment_execution_id"])
         if execution is None or execution.status != DeploymentStatus.READY or execution.endpoint is None:
             raise ValueError("deployment execution is not ready for evaluation")
+        try:
+            monitoring_status = await deployment_monitoring.enable(
+                run["deployment_execution_id"]
+            )
+            monitoring_enabled = True
+            metrics_ready = await wait_for_deployment_metrics(
+                run["deployment_execution_id"]
+            )
+            run["monitoring"] = {
+                "status": "ready" if metrics_ready else "warming",
+                "enabled": True,
+                "message": (
+                    "Prometheus target is ready"
+                    if metrics_ready
+                    else "Monitoring is enabled but Prometheus has not reported a target yet"
+                ),
+                "resources": {
+                    "servicemonitors": monitoring_status.get("servicemonitors", []),
+                    "podmonitors": monitoring_status.get("podmonitors", []),
+                },
+            }
+        except Exception as monitoring_error:
+            run["monitoring"] = {
+                "status": "unavailable",
+                "enabled": False,
+                "message": str(monitoring_error),
+            }
+        _save(run)
+        endpoint_url = execution.endpoint.url
+        if run.get("use_baseline_endpoint"):
+            if not execution.endpoint.baseline_url:
+                raise ValueError(
+                    "this Guide deployment does not expose a kubernetes-service baseline endpoint for comparison"
+                )
+            endpoint_url = execution.endpoint.baseline_url
         session_id = execution.provenance.get("cluster_session_id")
         environment = {**os.environ, **deployment_runtime_overrides(session_id)} if session_id else dict(os.environ)
         harness_environment = _harness_proxy_environment(run)
@@ -1271,43 +2065,221 @@ async def _execute(run_id: str) -> None:
             environment,
             run.get("storage_class_name"),
         )
-        command = [
-            cli, "--spec", run["specification_file"], "--workspace", str(output), "run",
-            "--endpoint-url", execution.endpoint.url, "--model", _execution_model(execution),
-            "--namespace", execution.namespace or "default", "--kubeconfig", environment.get("KUBECONFIG", ""),
-            "--harness", run["harness"], "--workload", run["workload"], "--parallelism", str(run["parallelism"]),
-            "--wait-timeout", str(run["wait_timeout_seconds"]), "--output", "local",
-        ]
         accelerator_profile = _execution_accelerator_profile(execution, run.get("accelerator_profile"))
-        if accelerator_profile:
-            command.extend(["--set", f"accelerator.profile={accelerator_profile}"])
-        command.extend(["--set", f"storage.workloadPvc.storageClassName={storage_class}"])
-        for version_override in _BENCHMARK_VERSION_OVERRIDES:
-            command.extend(["--set", version_override])
         pod_proxy_override = _harness_proxy_override(harness_environment)
-        if pod_proxy_override:
-            command.extend(["--set", pod_proxy_override])
-        if not environment.get("KUBECONFIG"):
-            command = [item for item in command if item != "--kubeconfig" and item != ""]
-        process = await asyncio.create_subprocess_exec(
-            *command,
-            cwd=str(benchmark_root),
-            env=environment,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            start_new_session=True,
-        )
-        stdout, stderr = await process.communicate()
-        run["command"] = ["llmdbenchmark", "--spec", run["specification_file"], "run", "--endpoint-url", "<deployment-endpoint>", "--model", _execution_model(execution), "--namespace", execution.namespace or "default", "--harness", run["harness"], "--workload", run["workload"]]
-        if accelerator_profile:
-            run["command"].extend(["--set", f"accelerator.profile={accelerator_profile}"])
-        run["command"].extend(["--set", f"storage.workloadPvc.storageClassName={storage_class}"])
-        run["output"] = str(output)
-        run["stdout"] = stdout.decode(errors="replace")[-12000:]
-        run["stderr"] = stderr.decode(errors="replace")[-12000:]
-        if process.returncode:
-            raise RuntimeError(run["stderr"] or run["stdout"] or "llmdbenchmark failed")
-        run.update(status="succeeded", metrics=_metric_summary(output), finished_at=_now())
+        observability_started_at = _now()
+
+        def _base_command(workspace: Path) -> list[str]:
+            command = [
+                cli, "--spec", run["specification_file"], "--workspace", str(workspace), "run",
+                "--endpoint-url", endpoint_url, "--model", _execution_model(execution),
+                "--namespace", execution.namespace or "default", "--kubeconfig", environment.get("KUBECONFIG", ""),
+                "--harness", run["harness"], "--parallelism", str(run["parallelism"]),
+                "--wait-timeout", str(run["wait_timeout_seconds"]), "--output", "local",
+            ]
+            if accelerator_profile:
+                command.extend(["--set", f"accelerator.profile={accelerator_profile}"])
+            command.extend(["--set", f"storage.workloadPvc.storageClassName={storage_class}"])
+            for version_override in _BENCHMARK_VERSION_OVERRIDES:
+                command.extend(["--set", version_override])
+            if pod_proxy_override:
+                command.extend(["--set", pod_proxy_override])
+            if not environment.get("KUBECONFIG"):
+                command = [item for item in command if item != "--kubeconfig" and item != ""]
+            return command
+
+        matrix_points = run.get("matrix") or []
+        if matrix_points:
+            # ISL x OSL matrix: one llmdbenchmark invocation per (isl, osl) point, against a
+            # generated exact-length workload whose concurrency stages are read back
+            # individually afterwards (see _stage_metric_summary). Never touches the shared
+            # llm-d-benchmark checkout's bundled workload/profiles files.
+            stages = [ConcurrencyStage(**stage) for stage in (run.get("concurrency_stages") or [])] or list(_DEFAULT_CONCURRENCY_STAGES)
+            model_name = _execution_model(execution)
+
+            async def _run_workload(workspace: Path, workload_path: Path) -> tuple[int, str, str]:
+                nonlocal process
+                command = _base_command(workspace) + ["--workload-file-path", str(workload_path)]
+                point_process = await asyncio.create_subprocess_exec(
+                    *command,
+                    cwd=str(benchmark_root),
+                    env=environment,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    start_new_session=True,
+                )
+                process = point_process  # so a cancelled evaluation can terminate the in-flight matrix/warm-up subprocess
+                point_stdout, point_stderr = await point_process.communicate()
+                return (
+                    point_process.returncode,
+                    point_stdout.decode(errors="replace")[-4000:],
+                    point_stderr.decode(errors="replace")[-4000:],
+                )
+
+            warmup_requests = int(run.get("warmup_requests", 2) or 0)
+            if warmup_requests > 0:
+                # One uncounted pass at the first point's ISL/OSL, low concurrency, so the
+                # first *measured* point isn't the one paying for JIT/torch-compile cold start.
+                # This does not clear prefix/KV cache state between matrix points -- it only
+                # protects the first point from an unfair cold-start penalty relative to the
+                # rest of the sweep.
+                warmup_point = WorkloadMatrixPoint(**matrix_points[0])
+                warmup_workspace = output / "warmup"
+                warmup_workspace.mkdir(parents=True, exist_ok=True)
+                warmup_workload_path = warmup_workspace / "workload.yaml"
+                warmup_workload_path.write_text(
+                    _matrix_workload_yaml(
+                        warmup_point, [ConcurrencyStage(concurrency=1, num_requests=warmup_requests)],
+                        model_name, endpoint_url,
+                    ),
+                    encoding="utf-8",
+                )
+                warmup_returncode, warmup_stdout, warmup_stderr = await _run_workload(warmup_workspace, warmup_workload_path)
+                run["warmup"] = {
+                    "isl": warmup_point.isl, "osl": warmup_point.osl, "num_requests": warmup_requests,
+                    "status": "failed" if warmup_returncode else "succeeded",
+                    "stdout": warmup_stdout, "stderr": warmup_stderr,
+                }
+                _save(run)
+                if warmup_returncode:
+                    raise RuntimeError(f"warm-up run failed: {warmup_stderr or warmup_stdout or 'llmdbenchmark failed'}")
+
+            matrix_results: list[dict] = run.setdefault("matrix_results", [])
+            for index, raw_point in enumerate(matrix_points):
+                point = WorkloadMatrixPoint(**raw_point)
+                point_workspace = output / f"matrix-{index}"
+                point_workspace.mkdir(parents=True, exist_ok=True)
+                workload_path = point_workspace / "workload.yaml"
+                workload_path.write_text(
+                    _matrix_workload_yaml(point, stages, model_name, endpoint_url), encoding="utf-8",
+                )
+                point_returncode, point_stdout, point_stderr = await _run_workload(point_workspace, workload_path)
+                point_result = {
+                    "isl": point.isl,
+                    "osl": point.osl,
+                    "stdout": point_stdout,
+                    "stderr": point_stderr,
+                }
+                if point_returncode:
+                    point_result["status"] = "failed"
+                    matrix_results.append(point_result)
+                    run["matrix_results"] = matrix_results
+                    raise RuntimeError(
+                        f"matrix point isl={point.isl} osl={point.osl} failed: "
+                        f"{point_result['stderr'] or point_result['stdout'] or 'llmdbenchmark failed'}"
+                    )
+                point_result.update(
+                    status="succeeded",
+                    metrics=_metric_summary(point_workspace),
+                    stage_metrics=[
+                        {
+                            "concurrency": stage.concurrency,
+                            "num_requests": stage.num_requests,
+                            "metrics": _stage_metric_summary(point_workspace, stage_index),
+                        }
+                        for stage_index, stage in enumerate(stages)
+                    ],
+                )
+                matrix_results.append(point_result)
+                run["matrix_results"] = matrix_results
+                _save(run)
+            run["command"] = [
+                "llmdbenchmark", "--spec", run["specification_file"], "run", "--endpoint-url", "<deployment-endpoint>",
+                "--model", model_name, "--namespace", execution.namespace or "default", "--harness", run["harness"],
+                "--workload-file-path", "<generated-per-matrix-point>",
+            ]
+            run["output"] = str(output)
+            run.update(status="succeeded", finished_at=_now())
+        elif run.get("shared_prefix"):
+            # Open-loop, shared-system-prompt rate ramp: a single llmdbenchmark invocation
+            # covers every rate stage (inference-perf's own `type: poisson` ramp internally),
+            # with each stage's results read back individually afterwards (see
+            # _stage_metric_summary). Guide-agnostic: drives whatever endpoint this run's
+            # deployment execution resolved to, regardless of which Guide/provider produced it.
+            spec = SharedPrefixWorkloadSpec(**run["shared_prefix"])
+            model_name = _execution_model(execution)
+            workload_path = output / "workload.yaml"
+            workload_path.write_text(
+                _shared_prefix_workload_yaml(spec, model_name, endpoint_url), encoding="utf-8",
+            )
+            command = _base_command(output) + ["--workload-file-path", str(workload_path)]
+            process = await asyncio.create_subprocess_exec(
+                *command,
+                cwd=str(benchmark_root),
+                env=environment,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                start_new_session=True,
+            )
+            stdout, stderr = await process.communicate()
+            run["command"] = [
+                "llmdbenchmark", "--spec", run["specification_file"], "run", "--endpoint-url", "<deployment-endpoint>",
+                "--model", model_name, "--namespace", execution.namespace or "default", "--harness", run["harness"],
+                "--workload-file-path", "<generated-shared-prefix-workload>",
+            ]
+            run["output"] = str(output)
+            run["stdout"] = stdout.decode(errors="replace")[-12000:]
+            run["stderr"] = stderr.decode(errors="replace")[-12000:]
+            if process.returncode:
+                raise RuntimeError(run["stderr"] or run["stdout"] or "llmdbenchmark failed")
+            run["rate_stage_results"] = [
+                {
+                    "rate": stage.rate,
+                    "duration": stage.duration,
+                    "metrics": _stage_metric_summary(output, stage_index),
+                }
+                for stage_index, stage in enumerate(spec.stages)
+            ]
+            run.update(status="succeeded", metrics=_metric_summary(output), finished_at=_now())
+        elif run.get("workload_yaml"):
+            workload_path = output / "workload.yaml"
+            workload_path.write_text(
+                _inline_workload_yaml(run["workload_yaml"], _execution_model(execution), endpoint_url),
+                encoding="utf-8",
+            )
+            command = _base_command(output) + ["--workload-file-path", str(workload_path)]
+            process = await asyncio.create_subprocess_exec(
+                *command,
+                cwd=str(benchmark_root),
+                env=environment,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                start_new_session=True,
+            )
+            stdout, stderr = await process.communicate()
+            run["command"] = [
+                "llmdbenchmark", "--spec", run["specification_file"], "run",
+                "--endpoint-url", "<deployment-endpoint>", "--model", _execution_model(execution),
+                "--namespace", execution.namespace or "default", "--harness", run["harness"],
+                "--workload-file-path", "<inline-workload.yaml>",
+            ]
+            run["output"] = str(output)
+            run["stdout"] = stdout.decode(errors="replace")[-12000:]
+            run["stderr"] = stderr.decode(errors="replace")[-12000:]
+            if process.returncode:
+                raise RuntimeError(run["stderr"] or run["stdout"] or "llmdbenchmark failed")
+            run.update(status="succeeded", metrics=_metric_summary(output), finished_at=_now())
+        else:
+            command = _base_command(output) + ["--workload", run["workload"]]
+            process = await asyncio.create_subprocess_exec(
+                *command,
+                cwd=str(benchmark_root),
+                env=environment,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                start_new_session=True,
+            )
+            stdout, stderr = await process.communicate()
+            run["command"] = ["llmdbenchmark", "--spec", run["specification_file"], "run", "--endpoint-url", "<deployment-endpoint>", "--model", _execution_model(execution), "--namespace", execution.namespace or "default", "--harness", run["harness"], "--workload", run["workload"]]
+            if accelerator_profile:
+                run["command"].extend(["--set", f"accelerator.profile={accelerator_profile}"])
+            run["command"].extend(["--set", f"storage.workloadPvc.storageClassName={storage_class}"])
+            run["output"] = str(output)
+            run["stdout"] = stdout.decode(errors="replace")[-12000:]
+            run["stderr"] = stderr.decode(errors="replace")[-12000:]
+            if process.returncode:
+                raise RuntimeError(run["stderr"] or run["stdout"] or "llmdbenchmark failed")
+            run.update(status="succeeded", metrics=_metric_summary(output), finished_at=_now())
     except asyncio.CancelledError:
         if process is not None and process.returncode is None:
             await _terminate_process_group(process)
@@ -1316,6 +2288,37 @@ async def _execute(run_id: str) -> None:
     except Exception as error:
         run.update(status="failed", error=str(error), finished_at=_now())
     finally:
+        if monitoring_enabled and observability_started_at:
+            observability_finished_at = run.get("finished_at") or _now()
+            try:
+                observability = await collect_benchmark_observability(
+                    run["deployment_execution_id"],
+                    observability_started_at,
+                    observability_finished_at,
+                )
+                run.setdefault("metrics", {})["observability"] = observability
+                run["monitoring"] = {
+                    **run.get("monitoring", {}),
+                    "status": observability["status"],
+                    "window": observability["window"],
+                    "message": observability.get("reason"),
+                }
+            except Exception as monitoring_error:
+                run["monitoring"] = {
+                    **run.get("monitoring", {}),
+                    "status": "unavailable",
+                    "message": str(monitoring_error),
+                }
+        elif run.get("monitoring"):
+            run.setdefault("metrics", {}).setdefault(
+                "observability",
+                {
+                    "status": "unavailable",
+                    "reason": run["monitoring"].get("message"),
+                    "series": [],
+                    "summary": {},
+                },
+            )
         if benchmark_namespace and environment:
             await _cleanup_benchmark_storage(benchmark_namespace, benchmark_volume, environment)
         _save(run)
@@ -1423,6 +2426,15 @@ async def create_evaluation(request: EvaluationCreateRequest) -> dict:
             artifact = get_configuration_artifact(artifact_id)
             if artifact is None:
                 raise ValueError(f"configuration artifact is not available for benchmark plan {plan.id}")
+            _validate_evaluation_capacity(artifact.deployable_configuration)
+            if (
+                "kubernetes-service" in plan.baseline_types
+                and not _supports_kubernetes_service_baseline(artifact.deployable_configuration.provider_ref)
+            ):
+                raise ValueError(
+                    "kubernetes-service baseline is not supported by this configuration's provider "
+                    f"({artifact.deployable_configuration.provider_ref})"
+                )
             artifacts[artifact_id] = artifact
     except ValueError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
@@ -1439,36 +2451,29 @@ async def create_evaluation(request: EvaluationCreateRequest) -> dict:
             for artifact_id, artifact in artifacts.items()
         },
         "benchmark_plans": [plan.model_dump(mode="json") for plan in request.benchmark_plans],
+        "compare_configurations": request.compare_configurations,
         "cases": _evaluation_cases(request, artifacts),
         "report": None,
     }
     for case in workflow["cases"]:
         if case["kind"] != "baseline":
             continue
+        if case.get("baseline_type") == "kubernetes-service":
+            # Reuses its sibling Guide case's own deployment execution instead of
+            # provisioning a second stack -- see _execute_shared_pods_baseline_case.
+            continue
         source_plan = next(
             plan for plan in request.benchmark_plans
-            if plan.id in case["workload_ids"]
+            if plan.id == case.get("benchmark_plan_id") or plan.id in case["workload_ids"]
         )
         source_artifact_id = source_plan.configuration_artifact_id
         source_artifact = artifacts[source_artifact_id]
-        source_content = source_artifact.deployable_configuration.content
-        baseline_content = {
-            "model": source_content.get("model"),
-            "decode": source_content.get("decode") or source_content.get("serving"),
-            **({"runtime": source_content["runtime"]} if isinstance(source_content.get("runtime"), dict) else {}),
-            **({"customParameters": source_content["customParameters"]} if isinstance(source_content.get("customParameters"), list) else {}),
-        }
-        baseline = DeployableConfiguration(
-            type="baseline",
-            provider_ref="baseline-vllm",
-            format="helm",
-            content=baseline_content,
-            checksum=configuration_checksum(baseline_content),
-            provenance={
-                "system_generated": True,
-                "derived_from_benchmark_plans": case["workload_ids"],
-                "derived_from_configuration_artifact_id": source_artifact_id,
-            },
+        baseline = _baseline_configuration(
+            source_artifact.deployable_configuration,
+            case.get("baseline_type", "direct-vllm"),
+            case["workload_ids"],
+            source_artifact_id,
+            case.get("baseline_parameters"),
         )
         case["deployment_configuration"] = baseline.model_dump(mode="json")
     try:
@@ -1490,8 +2495,35 @@ async def retry_workflow_run(workflow_id: str) -> dict:
         _rebind_retry_session(workflow)
     except ValueError as error:
         raise HTTPException(status_code=409, detail=f"Evaluation cannot be retried: {error}") from error
+    # A failed same-pod baseline can only resume without rerunning its candidate when that
+    # candidate's execution was explicitly preserved and is still Ready. Otherwise reset both
+    # cases so retry recreates the pods, reruns the routed candidate, then performs the genuine
+    # Kubernetes Service round-robin comparison on that new identical execution.
+    for baseline in (
+        item for item in workflow["cases"]
+        if item.get("baseline_type") == "kubernetes-service" and item.get("status") != "succeeded"
+    ):
+        guide = next(
+            (item for item in workflow["cases"] if item["id"] == baseline.get("dependent_guide_case_id")),
+            None,
+        )
+        execution = _store.get_execution(guide.get("execution_id")) if guide and guide.get("execution_id") else None
+        if execution is None or execution.status != DeploymentStatus.READY:
+            if guide:
+                guide.update(
+                    status="queued", error=None, deployment_run_id=None, evaluation_run_id=None,
+                    deployment_case_id=None, execution_id=None, namespace=None, endpoint=None,
+                )
     for case in workflow["cases"]:
         if case["status"] == "succeeded":
+            continue
+        if case["kind"] == "baseline" and case.get("baseline_type") == "kubernetes-service":
+            # Reuses its sibling Guide case's deployment execution -- nothing to resolve here;
+            # _execute_shared_pods_baseline_case re-derives it fresh on the next run.
+            case.update(
+                status="queued", error=None, evaluation_run_id=None,
+                execution_id=None, namespace=None, endpoint=None,
+            )
             continue
         deployment, ready_case = _ready_deployment_case(workflow_id, case)
         if ready_case is not None:
@@ -1538,8 +2570,15 @@ async def cancel_workflow_run(workflow_id: str) -> dict:
     active = next((case for case in workflow.get("cases", []) if case["id"] == workflow.get("active_case_id")), None)
     if active and active.get("evaluation_run_id") in _tasks:
         _tasks[active["evaluation_run_id"]].cancel()
-    if active and active.get("deployment_run_id"):
-        deployment_run_manager.worker_for_run(active["deployment_run_id"]).request_cancel(active["deployment_run_id"])
+    deployment_run_id = active.get("deployment_run_id") if active else None
+    if active and active.get("baseline_type") == "kubernetes-service":
+        guide = next(
+            (item for item in workflow.get("cases", []) if item["id"] == active.get("dependent_guide_case_id")),
+            None,
+        )
+        deployment_run_id = guide.get("deployment_run_id") if guide else None
+    if deployment_run_id:
+        deployment_run_manager.worker_for_run(deployment_run_id).request_cancel(deployment_run_id)
     task.cancel()
     return {"id": workflow_id, "status": "cancelling"}
 
