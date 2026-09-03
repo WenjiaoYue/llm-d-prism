@@ -37,12 +37,6 @@ function monitoringChip(status) {
     }
 }
 
-function backendChip(backend) {
-    if (!backend) return null;
-    const label = backend === 'vllm' ? 'vLLM' : backend === 'sglang' ? 'SGLang' : backend;
-    return <Badge tone="info" size="xs">{label}</Badge>;
-}
-
 function MonitoringMenuItem({ onClick, disabled, icon, label, danger = false }) {
     return (
         <button
@@ -170,7 +164,7 @@ export function DeploymentObservabilityPanel({ clusterId, onOpenProfiling }) {
             <section className="relative overflow-hidden rounded-2xl border border-slate-800/80 bg-gradient-to-br from-slate-900/80 via-slate-900/40 to-slate-950/90 p-5 shadow-xl backdrop-blur-xl">
                 <div className="relative">
                     <div className="mb-4">
-                        <SectionLabel tone="violet">Deployment monitoring</SectionLabel>
+                        <SectionLabel tone="sky">Deployment monitoring</SectionLabel>
                     </div>
                     <EmptyState
                         icon={<Boxes className="h-10 w-10" />}
@@ -187,7 +181,7 @@ export function DeploymentObservabilityPanel({ clusterId, onOpenProfiling }) {
             <section className="relative overflow-hidden rounded-2xl border border-red-500/40 bg-gradient-to-br from-red-950/70 via-red-950/40 to-slate-950 p-5 shadow-xl backdrop-blur-xl">
                 <div className="relative">
                     <div className="mb-4">
-                        <SectionLabel tone="violet">Deployment monitoring</SectionLabel>
+                        <SectionLabel tone="sky">Deployment monitoring</SectionLabel>
                     </div>
                     <div className="flex items-start gap-3 rounded-xl border border-red-500/30 bg-red-500/10 p-4">
                         <AlertTriangle className="h-5 w-5 shrink-0 text-red-300" />
@@ -207,7 +201,7 @@ export function DeploymentObservabilityPanel({ clusterId, onOpenProfiling }) {
             <div className="relative">
                 <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
                     <div>
-                        <SectionLabel tone="violet">Deployment monitoring</SectionLabel>
+                        <SectionLabel tone="sky">Deployment monitoring</SectionLabel>
                         <p className="mt-1 text-xs text-slate-500">
                             Per-namespace ServiceMonitors and PodMonitors feed the central Prometheus stack.
                         </p>
@@ -245,7 +239,7 @@ export function DeploymentObservabilityPanel({ clusterId, onOpenProfiling }) {
                     <EmptyState
                         className="bg-slate-900/40 border border-slate-800/80 rounded-2xl backdrop-blur-sm mt-2"
                         icon={
-                            <div className="p-3 bg-violet-500/10 border border-violet-500/20 text-violet-400 rounded-full">
+                            <div className="p-3 bg-sky-500/10 border border-sky-500/20 text-sky-400 rounded-full">
                                 <Rocket className="w-8 h-8" />
                             </div>
                         }
@@ -258,7 +252,7 @@ export function DeploymentObservabilityPanel({ clusterId, onOpenProfiling }) {
                             <thead className="bg-slate-950/60 text-slate-400">
                                 <tr>
                                     <th className="px-5 py-3 text-[10px] font-semibold uppercase tracking-wider">Deployment</th>
-                                    <th className="px-5 py-3 text-[10px] font-semibold uppercase tracking-wider">Backend</th>
+                                    <th className="px-5 py-3 text-[10px] font-semibold uppercase tracking-wider">Description</th>
                                     <th className="px-5 py-3 text-[10px] font-semibold uppercase tracking-wider">Namespace</th>
                                     <th className="px-5 py-3 text-[10px] font-semibold uppercase tracking-wider">Monitoring</th>
                                 </tr>
@@ -271,8 +265,8 @@ export function DeploymentObservabilityPanel({ clusterId, onOpenProfiling }) {
                                     const installEnabled = actionsAllowed && mon.status !== 'enabled';
                                     return (
                                         <tr key={deployment.execution_id} className="transition-colors hover:bg-slate-800/40">
-                                            <td className="px-5 py-3 font-mono text-xs text-slate-200">{deployment.name || deployment.guide || '—'}</td>
-                                            <td className="px-5 py-3">{backendChip(deployment.backend) || <span className="text-slate-500">—</span>}</td>
+                                            <td className="px-5 py-3 font-mono text-xs text-slate-200">{deployment.display_name || deployment.name || deployment.guide || '—'}</td>
+                                            <td className="px-5 py-3 max-w-xs truncate text-xs text-slate-400">{deployment.description || <span className="text-slate-500">—</span>}</td>
                                             <td className="px-5 py-3 font-mono text-xs text-slate-400">{deployment.namespace || '—'}</td>
                                             <td className="px-5 py-3">
                                                 <div className="relative inline-block">
@@ -313,7 +307,7 @@ export function DeploymentObservabilityPanel({ clusterId, onOpenProfiling }) {
                                                                             <MonitoringMenuItem
                                                                                 onClick={() => { setOpenMenu(null); onOpenProfiling?.(deployment); }}
                                                                                 disabled={!!openingLink}
-                                                                                icon={<GitBranch size={14} className="shrink-0 text-violet-300" />}
+                                                                                icon={<GitBranch size={14} className="shrink-0 text-sky-300" />}
                                                                                 label="Profiling"
                                                                             />
                                                                             <div className="h-px bg-slate-700/70" />

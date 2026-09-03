@@ -12,7 +12,7 @@ from enum import Enum
 from typing import Any
 from uuid import uuid4
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 def utcnow() -> datetime:
@@ -68,6 +68,46 @@ class ProblemDetails(BaseModel):
     title: str
     detail: str | None = None
     code: str | None = None
+
+
+class DeploymentMetadata(BaseModel):
+    """User-owned descriptive labels for a deployment execution.
+
+    Deployment lifecycle writers never produce these values; they are edited
+    only through the deployment management API. Keeping them out of
+    ``provenance`` preserves provenance as immutable origin evidence.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    display_name: str = Field(default="", max_length=120)
+    description: str = Field(default="", max_length=1000)
+
+
+class DeploymentMetadataUpdateRequest(BaseModel):
+    """Allowlisted metadata patch; every other deployment field is immutable."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    display_name: str | None = Field(default=None, max_length=120)
+    description: str | None = Field(default=None, max_length=1000)
+
+    @model_validator(mode="after")
+    def require_at_least_one_field(self) -> DeploymentMetadataUpdateRequest:
+        if self.display_name is None and self.description is None:
+            raise ValueError("at least one of display_name or description is required")
+        return self
+
+    def apply(self, current: DeploymentMetadata) -> DeploymentMetadata:
+        """Merge only the explicitly supplied fields onto the stored metadata."""
+        return DeploymentMetadata(
+            display_name=(
+                current.display_name if self.display_name is None else self.display_name.strip()
+            ),
+            description=(
+                current.description if self.description is None else self.description.strip()
+            ),
+        )
 
 
 class DeployableConfiguration(BaseModel):
@@ -265,6 +305,7 @@ class DeploymentExecution(BaseModel):
     configuration_artifacts: list[ConfigurationArtifact] = Field(min_length=1)
     resource_snapshot: VersionedPayload | None = None
     provenance: dict[str, Any] = Field(default_factory=dict)
+    metadata: DeploymentMetadata = Field(default_factory=DeploymentMetadata)
     evidence_refs: list[str] = Field(default_factory=list)
     diagnostics: VersionedPayload | None = None
     created_at: datetime = Field(default_factory=utcnow)

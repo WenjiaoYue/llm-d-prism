@@ -16,7 +16,23 @@ function extractError(payload, response) {
     if (payload?.detail && typeof payload.detail === 'object') {
         return payload.detail.message || payload.detail.code || `Request failed (${response.status})`;
     }
-    return payload?.error || payload?.detail || `Request failed (${response.status})`;
+    return payload?.error || payload?.detail || payload?.title || `Request failed (${response.status})`;
+}
+
+// Builds an Error that keeps the RFC7807 problem details emitted by the
+// deployment API so callers can react to `code` instead of parsing prose.
+function problemError(payload, response) {
+    const error = new Error(extractError(payload, response));
+    error.status = response.status;
+    error.code = payload?.code || (typeof payload?.detail === 'object' ? payload.detail?.code : undefined) || '';
+    error.title = payload?.title || '';
+    error.details = payload?.detail ?? payload?.error ?? null;
+    return error;
+}
+
+async function readJson(response) {
+    if (response.status === 204) return {};
+    return response.json().catch(() => ({}));
 }
 
 async function rebindLocalDeploymentRun(runId) {
@@ -63,16 +79,50 @@ export async function getLocalDeploymentRun(runId) {
     return payload;
 }
 
-export async function getDeploymentExecutions({ status, clusterId } = {}) {
-    const query = new URLSearchParams();
-    if (status) query.set('status', status);
-    if (clusterId) query.set('cluster_id', clusterId);
-    const suffix = query.size ? `?${query.toString()}` : '';
-    const response = await fetch(`/api/v1/deployments/executions${suffix}`);
-    const payload = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(extractError(payload, response));
+export async function listDeploymentExecutions({ query, statuses, status, clusterId, limit = 200, signal } = {}) {
+    const params = new URLSearchParams();
+    if (status) params.set('status', status);
+    for (const value of statuses || []) {
+        if (value) params.append('statuses', value);
+    }
+    if (clusterId) params.set('cluster_id', clusterId);
+    if (query) params.set('query', query);
+    if (limit) params.set('limit', String(limit));
+    const suffix = params.size ? `?${params.toString()}` : '';
+    const response = await fetch(`/api/v1/deployments/executions${suffix}`, { signal });
+    const payload = await readJson(response);
+    if (!response.ok) throw problemError(payload, response);
     if (!Array.isArray(payload.items)) throw new Error('Deployment execution list response is invalid');
     return payload.items;
+}
+
+export async function updateDeploymentMetadata(executionId, { displayName, description } = {}) {
+    const body = {};
+    if (displayName !== undefined) body.display_name = displayName;
+    if (description !== undefined) body.description = description;
+    const response = await fetch(`/api/v1/deployments/executions/${encodeURIComponent(executionId)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+    });
+    const payload = await readJson(response);
+    if (!response.ok) throw problemError(payload, response);
+    return payload;
+}
+
+export async function deleteDeploymentExecution(executionId, { deleteNamespace } = {}) {
+    const params = new URLSearchParams();
+    if (deleteNamespace !== undefined) params.set('delete_namespace', deleteNamespace ? 'true' : 'false');
+    const query = params.toString();
+    const url = `/api/v1/deployments/executions/${encodeURIComponent(executionId)}${query ? `?${query}` : ''}`;
+    const response = await fetch(url, { method: 'DELETE' });
+    if (response.status === 204) return;
+    const payload = await readJson(response);
+    throw problemError(payload, response);
+}
+
+export async function getDeploymentExecutions({ status, clusterId } = {}) {
+    return listDeploymentExecutions({ status, clusterId });
 }
 
 export async function getDeploymentExecution(executionId) {

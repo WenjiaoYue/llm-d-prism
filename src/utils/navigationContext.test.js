@@ -21,7 +21,13 @@ test('navigation preserves global context and existing query parameters', () => 
 test('navigation preserves legacy view aliases and Optimization deep links', () => {
   assert.equal(resolveNavigationView('?view=benchmark-comparison'), 'benchmark-browser');
   assert.equal(resolveNavigationView('?view=manage-benchmarks'), 'results-store');
+  assert.equal(resolveNavigationView('?view=optimization-cluster'), 'clusters');
   assert.equal(resolveNavigationView('?view=optimization-evaluate'), 'optimization-evaluate');
+});
+
+test('navigation writes the canonical Clusters view id', () => {
+  const params = new URLSearchParams(buildNavigationSearch('?view=optimization-evaluate', 'clusters'));
+  assert.equal(params.get('view'), 'clusters');
 });
 
 test('navigation applies an explicit Catalog workload selection', () => {

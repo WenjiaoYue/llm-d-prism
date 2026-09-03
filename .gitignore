@@ -61,6 +61,7 @@ scripts/*
 !scripts/dev-target-node.sh
 .dev-pids/
 .dev-logs/
+.dev-tools/
 .kube/cache/
 tests/
 !tests/

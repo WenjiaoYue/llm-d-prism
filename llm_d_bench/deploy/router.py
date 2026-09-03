@@ -4,24 +4,31 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from typing import Annotated
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query
+from fastapi.responses import Response
 from pydantic import BaseModel
 
+from llm_d_bench.utils.problems import problem
 from llm_d_bench.deploy.application import deployment_run_manager
 from llm_d_bench.deploy.contracts import (
     DeploymentCaseStatus,
+    DeploymentMetadataUpdateRequest,
     DeploymentRunCreateRequest,
     DeploymentRunStatus,
     DeploymentStatus,
 )
 from llm_d_bench.deploy.endpoint import DeploymentEndpointResolutionError
 from llm_d_bench.deploy.executions import (
+    DeploymentExecutionConflictError,
     DeploymentExecutionNotFoundError,
+    delete_execution as delete_execution_record,
     ensure_execution_endpoint,
     find_execution_context,
     list_execution_contexts,
     serving_metadata,
+    update_execution_metadata,
 )
 from llm_d_bench.utils.kubernetes import PortForwardError
 
@@ -138,10 +145,19 @@ async def list_runs(query: str = ""):
 @router.get("/executions")
 async def list_executions(
     status: DeploymentStatus | None = None,
+    statuses: Annotated[list[DeploymentStatus] | None, Query()] = None,
     cluster_id: str = "",
+    query: str = "",
+    limit: Annotated[int, Query(ge=1, le=500)] = 200,
 ):
     """List deployment executions without creating endpoint port-forwards."""
-    contexts = list_execution_contexts(status=status, cluster_id=cluster_id)
+    contexts = list_execution_contexts(
+        status=status,
+        statuses=statuses,
+        cluster_id=cluster_id,
+        query=query,
+        limit=limit,
+    )
     return {"items": [context.api_payload() for context in contexts]}
 
 
@@ -152,6 +168,54 @@ async def get_execution(execution_id: str):
     if context is None:
         raise HTTPException(status_code=404, detail="deployment execution not found")
     return context.api_payload()
+
+
+@router.patch("/executions/{execution_id}")
+async def patch_execution(execution_id: str, request: DeploymentMetadataUpdateRequest):
+    """Update a deployment's descriptive metadata; runtime facts stay immutable."""
+    try:
+        context = await update_execution_metadata(execution_id, request)
+    except DeploymentExecutionNotFoundError as error:
+        return problem(404, "Deployment not found", str(error), "deployment_not_found")
+    logger.info(
+        "event=deployment_metadata_updated execution_id=%s fields=%s",
+        execution_id,
+        ",".join(
+            name
+            for name, value in (
+                ("display_name", request.display_name),
+                ("description", request.description),
+            )
+            if value is not None
+        ),
+    )
+    return context.api_payload()
+
+
+@router.delete("/executions/{execution_id}", status_code=204)
+async def delete_execution(execution_id: str, delete_namespace: bool = True):
+    """Remove a deployment's Prism records, optionally cleaning its cluster resources."""
+    logger.info(
+        "event=deployment_delete_started execution_id=%s delete_namespace=%s",
+        execution_id,
+        delete_namespace,
+    )
+    try:
+        await delete_execution_record(execution_id, delete_namespace=delete_namespace)
+    except DeploymentExecutionNotFoundError as error:
+        return problem(404, "Deployment not found", str(error), "deployment_not_found")
+    except DeploymentExecutionConflictError as error:
+        logger.info(
+            "event=deployment_delete_blocked execution_id=%s code=%s", execution_id, error.code
+        )
+        return problem(409, "Deployment cannot be deleted", str(error), error.code)
+    except PortForwardError as error:
+        logger.warning(
+            "event=deployment_delete_cleanup_failed execution_id=%s error=%s", execution_id, error
+        )
+        return problem(502, "Deployment cleanup failed", str(error), "deployment_cleanup_failed")
+    logger.info("event=deployment_deleted execution_id=%s", execution_id)
+    return Response(status_code=204)
 
 
 @router.post("/executions/{execution_id}/endpoint")
@@ -294,6 +358,8 @@ def _deployment_payload(case, execution):
         "case_id": case.id if case else None,
         "execution_id": case.execution_id if case else None,
         "name": serving["name"],
+        "display_name": execution.metadata.display_name if execution else "",
+        "description": execution.metadata.description if execution else "",
         "status": case.status.value if case else None,
         "namespace": execution.namespace if execution else None,
         "endpoint": execution.endpoint.url if execution and execution.endpoint else None,

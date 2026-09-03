@@ -6,8 +6,16 @@ import json
 import shutil
 import threading
 from pathlib import Path
+from uuid import uuid4
 
-from llm_d_bench.deploy.contracts import DeploymentCase, DeploymentExecution, DeploymentRun
+from llm_d_bench.deploy.contracts import (
+    DeploymentCase,
+    DeploymentExecution,
+    DeploymentMetadata,
+    DeploymentMetadataUpdateRequest,
+    DeploymentRun,
+    utcnow,
+)
 
 
 class DeploymentRunStoreError(Exception):
@@ -69,14 +77,46 @@ class JsonDeploymentRunStore:
         run = self.get_run(run_id)
         return next((case for case in run.cases if case.id == case_id), None) if run else None
 
-    def save_execution(self, execution: DeploymentExecution) -> DeploymentExecution:
+    def save_execution(
+        self, execution: DeploymentExecution, *, preserve_metadata: bool = True
+    ) -> DeploymentExecution:
+        """Persist a deployment execution produced by lifecycle code.
+
+        Lifecycle writers rebuild an execution from provider output and never
+        own user metadata, so the persisted metadata is carried forward unless a
+        caller explicitly takes ownership of it.
+        """
         with self._lock:
-            self._write(self._execution_path(execution.execution_id), execution.model_dump(mode="json"))
+            path = self._execution_path(execution.execution_id)
+            if preserve_metadata:
+                persisted = self._load(path, DeploymentExecution) if path.exists() else None
+                if persisted is not None:
+                    execution.metadata = persisted.metadata
+            self._write(path, execution.model_dump(mode="json"))
+            return execution
+
+    def update_execution_metadata(
+        self, execution_id: str, request: DeploymentMetadataUpdateRequest
+    ) -> DeploymentExecution:
+        """Apply an allowlisted metadata patch as one locked read-modify-write."""
+        with self._lock:
+            path = self._execution_path(execution_id)
+            execution = self._load(path, DeploymentExecution) if path.exists() else None
+            if execution is None:
+                raise DeploymentRunStoreError(f"deployment execution not found: {execution_id}")
+            execution.metadata = request.apply(execution.metadata or DeploymentMetadata())
+            execution.updated_at = utcnow()
+            self._write(path, execution.model_dump(mode="json"))
             return execution
 
     def get_execution(self, execution_id: str) -> DeploymentExecution | None:
         path = self._execution_path(execution_id)
         return self._load(path, DeploymentExecution) if path.exists() else None
+
+    def delete_execution(self, execution_id: str) -> None:
+        """Remove one execution record without touching its sibling executions."""
+        with self._lock:
+            self._execution_path(execution_id).unlink(missing_ok=True)
 
     def delete_run(self, run_id: str) -> None:
         with self._lock:
@@ -107,4 +147,10 @@ class JsonDeploymentRunStore:
 
     @staticmethod
     def _write(path: Path, payload: dict) -> None:
-        path.write_text(json.dumps(payload, ensure_ascii=True, indent=2), encoding="utf-8")
+        """Write a record atomically so an interrupted write cannot truncate it."""
+        temporary = path.with_suffix(f".{uuid4()}.tmp")
+        try:
+            temporary.write_text(json.dumps(payload, ensure_ascii=True, indent=2), encoding="utf-8")
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)

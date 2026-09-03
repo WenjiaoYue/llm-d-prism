@@ -26,6 +26,7 @@ from llm_d_bench.configuration.service import get_configuration_artifact
 from llm_d_bench.deploy.application import deployment_run_manager
 from llm_d_bench.deploy.capabilities import provider_capability
 from llm_d_bench.deploy.contracts import DeployableConfiguration, DeploymentRunCreateRequest, DeploymentStatus, RuntimeBinding
+from llm_d_bench.deploy.usage import register_usage_probe
 from llm_d_bench.evaluate.models import BenchmarkSource, ConcurrencyStage, EvaluationCreateRequest, RateStage, SharedPrefixWorkloadSpec, WorkloadMatrixPoint
 from llm_d_bench.monitoring.deployment import service as deployment_monitoring
 from llm_d_bench.monitoring.profiling.service import (
@@ -1325,6 +1326,36 @@ def _migrate_legacy_records() -> None:
 
 
 _migrate_legacy_records()
+
+_TERMINAL_EVALUATE_STATUSES = {"succeeded", "failed", "cancelled"}
+
+
+def _deployment_usage_reason(execution_id: str) -> str | None:
+    """Report why a deployment must not be deleted yet, if anything still uses it.
+
+    Only unfinished work blocks deletion. Finished benchmarks keep their
+    ``deployment_execution_id`` purely as a historical reference and stay
+    readable after the deployment record is gone.
+    """
+    for record in _records("benchmark"):
+        if (
+            record.get("deployment_execution_id") == execution_id
+            and record.get("status") not in _TERMINAL_EVALUATE_STATUSES
+        ):
+            return f"benchmark run {record['id']} is {record.get('status')} against this deployment"
+    for workflow in _records("workflow"):
+        if workflow.get("status") in _TERMINAL_EVALUATE_STATUSES:
+            continue
+        for case in workflow.get("cases", []):
+            if (
+                case.get("execution_id") == execution_id
+                and case.get("status") not in _TERMINAL_EVALUATE_STATUSES
+            ):
+                return f"evaluation {workflow['id']} is {workflow.get('status')} against this deployment"
+    return None
+
+
+register_usage_probe("evaluate", _deployment_usage_reason)
 
 
 def _metric_summary(result_root: Path, pattern: str = "summary_lifecycle_metrics.json") -> dict:

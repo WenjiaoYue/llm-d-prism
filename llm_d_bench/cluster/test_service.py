@@ -41,6 +41,20 @@ def _slice(node: str, *devices: tuple[str, str]) -> dict:
     }
 
 
+def _memory_slice(node: str, *memory_values: str) -> dict:
+    return {
+        "spec": {
+            "driver": "gpu.intel.com",
+            "nodeName": node,
+            "pool": {"name": node},
+            "devices": [
+                {"name": f"gpu-{index}", "capacity": {"memory": {"value": value}}}
+                for index, value in enumerate(memory_values, start=1)
+            ],
+        }
+    }
+
+
 def test_hardware_summary_counts_only_unallocated_devices_in_configured_scope(monkeypatch):
     slices = [
         _slice("node-a", ("gpu-a1", "0000:01:00.0"), ("gpu-a2", "0000:02:00.0")),
@@ -66,6 +80,117 @@ def test_hardware_summary_counts_only_unallocated_devices_in_configured_scope(mo
     assert hardware["availableGpuCount"] == 2
     assert hardware["configuredGpuLimit"] == 2
     assert hardware["usableGpuCount"] == 1
+
+
+def test_hardware_summary_reports_usage_and_vram():
+    nodes = [{"name": "node-a", "cpu": 16, "memoryBytes": 64 * 1024**3, "gpuCount": 4, "gpu": True}]
+    hardware = service._hardware_summary(
+        nodes,
+        allocated_gpu_count=1,
+        vram_bytes=192 * 1024**3,
+        node_usage={"cpuMillicores": 4000, "memoryBytes": 16 * 1024**3},
+    )
+
+    assert hardware["cpuUsagePercent"] == 25
+    assert hardware["memoryUsagePercent"] == 25
+    assert hardware["gpuUsagePercent"] == 25
+    assert hardware["vramBytes"] == 192 * 1024**3
+    assert hardware["vramUsagePercent"] is None
+
+
+def test_hardware_summary_prefers_prometheus_gpu_and_vram_metrics():
+    hardware = service._hardware_summary(
+        [{"name": "node-a", "cpu": 16, "memoryBytes": 64 * 1024**3, "gpuCount": 4, "gpu": True}],
+        allocated_gpu_count=1,
+        vram_bytes=0,
+        prometheus_metrics={
+            "gpuUsagePercent": 72.34,
+            "vramBytes": 96 * 1024**3,
+            "vramUsagePercent": 55.55,
+        },
+    )
+
+    assert hardware["gpuUsagePercent"] == 72.3
+    assert hardware["vramBytes"] == 96 * 1024**3
+    assert hardware["vramUsagePercent"] == 55.5
+
+
+def test_resource_slice_gpu_vram_bytes():
+    assert service._resource_slice_gpu_vram_bytes([_memory_slice("node-a", "48Gi", "512Mi")]) == int(48.5 * 1024**3)
+
+
+def test_resource_slice_gpu_vram_bytes_counts_only_worker_nodes():
+    slices = [_memory_slice("worker-a", "48Gi"), _memory_slice("control-plane", "48Gi")]
+
+    assert service._resource_slice_gpu_vram_bytes(slices, {"worker-a"}) == 48 * 1024**3
+
+
+def test_prometheus_device_values_filter_workers_and_dedupe_by_device():
+    samples = [
+        {"metric": {"node": "worker-a", "pci_bdf": "0000:01:00.0", "job": "xpumd-a"}, "value": [1, "51539607552"]},
+        {"metric": {"node": "worker-a", "pci_bdf": "0000:01:00.0", "job": "xpumd-b"}, "value": [1, "51539607552"]},
+        {"metric": {"node": "control-plane", "pci_bdf": "0000:02:00.0", "job": "xpumd"}, "value": [1, "51539607552"]},
+    ]
+
+    values = service._latest_device_values(samples, {"worker-a"}, {})
+
+    assert values == {("worker-a", "0000:01:00.0"): 51539607552.0}
+
+
+def test_instance_to_node_maps_prometheus_instance_label_via_node_uname_info():
+    samples = [
+        {"metric": {"instance": "172.19.0.2:9100", "nodename": "worker-a"}, "value": [1, "1"]},
+        {"metric": {"instance": "172.19.0.3:9100", "node": "worker-b"}, "value": [1, "1"]},
+        {"metric": {"instance": "172.19.0.4:9100"}, "value": [1, "1"]},
+    ]
+
+    mapping = service._instance_to_node(samples)
+
+    assert mapping == {"172.19.0.2:9100": "worker-a", "172.19.0.3:9100": "worker-b"}
+
+
+def test_latest_node_percent_values_falls_back_to_instance_mapping_and_filters_workers():
+    samples = [
+        {"metric": {"instance": "172.19.0.2:9100"}, "value": [1, "38.4"]},
+        {"metric": {"instance": "172.19.0.9:9100"}, "value": [1, "99.9"]},
+        {"metric": {"node": "worker-b"}, "value": [1, "150"]},
+    ]
+    instance_to_node = {"172.19.0.2:9100": "worker-a", "172.19.0.9:9100": "control-plane"}
+
+    values = service._latest_node_percent_values(samples, instance_to_node, {"worker-a", "worker-b"})
+
+    assert values == {"worker-a": 38.4, "worker-b": 100.0}
+
+
+def test_annotate_node_usage_falls_back_to_prometheus_cpu_and_memory_when_metrics_api_missing():
+    nodes = [{"name": "worker-a", "cpu": 8, "memoryBytes": 32 * 1024**3, "gpuCount": 0, "gpu": False}]
+
+    annotated = service._annotate_node_usage(
+        nodes,
+        {},
+        {"nodeCpu": {"worker-a": 38.4}, "nodeMemory": {"worker-a": 21.2}},
+    )
+
+    assert annotated[0]["cpuUsagePercent"] == 38.4
+    assert annotated[0]["memoryUsagePercent"] == 21.2
+
+
+def test_annotate_node_usage_adds_per_worker_utilization():
+    nodes = [{"name": "worker-a", "cpu": 8, "memoryBytes": 32 * 1024**3, "gpuCount": 2, "gpu": True}]
+    annotated = service._annotate_node_usage(
+        nodes,
+        {"worker-a": {"cpuMillicores": 2000, "memoryBytes": 8 * 1024**3}},
+        {
+            "nodeGpu": {"worker-a": 62.34},
+            "nodeVram": {"worker-a": {"totalBytes": 48 * 1024**3, "usedBytes": 12 * 1024**3}},
+        },
+    )
+
+    assert annotated[0]["cpuUsagePercent"] == 25
+    assert annotated[0]["memoryUsagePercent"] == 25
+    assert annotated[0]["gpuUsagePercent"] == 62.3
+    assert annotated[0]["vramBytes"] == 48 * 1024**3
+    assert annotated[0]["vramUsagePercent"] == 25
 
 
 def test_hardware_summary_uses_node_with_pci_identity_not_pci_alone(monkeypatch):

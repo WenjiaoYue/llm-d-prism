@@ -55,18 +55,28 @@ class NodeSummary(StrictModel):
     os_image: str = Field(alias="osImage")
     ready: bool
     cpu: float = 0.0
+    cpu_usage_percent: float | None = Field(default=None, alias="cpuUsagePercent")
     memory_bytes: int = Field(default=0, alias="memoryBytes")
+    memory_usage_percent: float | None = Field(default=None, alias="memoryUsagePercent")
     gpu: bool = False
     gpu_count: int = Field(default=0, alias="gpuCount")
+    gpu_usage_percent: float | None = Field(default=None, alias="gpuUsagePercent")
+    vram_bytes: int = Field(default=0, alias="vramBytes")
+    vram_usage_percent: float | None = Field(default=None, alias="vramUsagePercent")
     role: str = "worker"
 
 
 class ClusterHardwareSummary(StrictModel):
     nodes: int = 0
     cpu_cores: float = Field(default=0.0, alias="cpuCores")
+    cpu_usage_percent: float | None = Field(default=None, alias="cpuUsagePercent")
     memory_bytes: int = Field(default=0, alias="memoryBytes")
+    memory_usage_percent: float | None = Field(default=None, alias="memoryUsagePercent")
     gpu_nodes: int = Field(default=0, alias="gpuNodes")
     gpu_count: int = Field(default=0, alias="gpuCount")
+    gpu_usage_percent: float | None = Field(default=None, alias="gpuUsagePercent")
+    vram_bytes: int = Field(default=0, alias="vramBytes")
+    vram_usage_percent: float | None = Field(default=None, alias="vramUsagePercent")
     allocated_gpu_count: int = Field(default=0, alias="allocatedGpuCount")
     available_gpu_count: int = Field(default=0, alias="availableGpuCount")
     usable_gpu_count: int = Field(default=0, alias="usableGpuCount")

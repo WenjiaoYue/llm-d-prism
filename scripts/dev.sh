@@ -15,6 +15,11 @@
 #   scripts/dev.sh stop      # stop all services started by this script
 #   scripts/dev.sh restart   # stop then start
 #   scripts/dev.sh status    # show which services are running
+#   scripts/dev.sh install-node  # install a supported Node.js into .dev-tools/
+#
+# When the system Node.js is missing or older than NODE_MIN_MAJOR, 'start'
+# downloads an official Node.js build into .dev-tools/ (checksum-verified) and
+# uses it for this script's services only. Set NODE_AUTO_INSTALL=0 to opt out.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -28,6 +33,22 @@ VITE_HOST="${VITE_HOST:-0.0.0.0}"
 
 # Minimum Node.js major version.
 NODE_MIN_MAJOR="${NODE_MIN_MAJOR:-22}"
+
+# Set NODE_AUTO_INSTALL=0 to disable downloading a local Node.js toolchain when
+# the system one is missing or too old.
+NODE_AUTO_INSTALL="${NODE_AUTO_INSTALL:-1}"
+
+# Pin an exact version (e.g. v22.23.2) to skip the release-index lookup.
+NODE_INSTALL_VERSION="${NODE_INSTALL_VERSION:-}"
+
+# Used when nodejs.org/dist/index.json cannot be reached.
+NODE_FALLBACK_VERSION="${NODE_FALLBACK_VERSION:-v22.23.2}"
+
+NODE_DIST_URL="${NODE_DIST_URL:-https://nodejs.org/dist}"
+
+# Node.js installed by this script lives here, never outside the repository.
+TOOLS_DIR="$ROOT_DIR/.dev-tools"
+LOCAL_NODE_DIR="$TOOLS_DIR/node"
 
 # Minimum Rust toolchain version (warn + upgrade hint when lower).
 RUST_MIN_VERSION="${RUST_MIN_VERSION:-1.80.0}"
@@ -86,6 +107,189 @@ ver_lt() {
     [[ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -n1)" == "$1" ]] && [[ "$1" != "$2" ]]
 }
 
+# ---- Node.js toolchain -------------------------------------------------------
+# node_major — major version of the node on PATH, or empty when unavailable.
+node_major() {
+    command -v node >/dev/null 2>&1 || return 0
+    node --version 2>/dev/null | sed 's/^v//' | cut -d. -f1
+}
+
+node_is_supported() {
+    local major
+    major="$(node_major)"
+    [[ -n "$major" ]] && [[ "$major" -ge "$NODE_MIN_MAJOR" ]]
+}
+
+# activate_local_node — put a previously downloaded toolchain on PATH. Never
+# downloads anything, so it is safe to call from read-only commands.
+activate_local_node() {
+    [[ -x "$LOCAL_NODE_DIR/bin/node" ]] || return 1
+    case ":$PATH:" in
+        *":$LOCAL_NODE_DIR/bin:"*) ;;
+        *) PATH="$LOCAL_NODE_DIR/bin:$PATH"; export PATH ;;
+    esac
+    return 0
+}
+
+# node_platform — Node.js release suffix for this machine, empty when the
+# platform has no official prebuilt binary.
+node_platform() {
+    local os arch
+    case "$(uname -s)" in
+        Linux)  os="linux" ;;
+        Darwin) os="darwin" ;;
+        *)      return 1 ;;
+    esac
+    case "$(uname -m)" in
+        x86_64|amd64)  arch="x64" ;;
+        aarch64|arm64) arch="arm64" ;;
+        *)             return 1 ;;
+    esac
+    printf '%s-%s\n' "$os" "$arch"
+}
+
+# resolve_node_version — newest release matching NODE_MIN_MAJOR, preferring LTS.
+resolve_node_version() {
+    if [[ -n "$NODE_INSTALL_VERSION" ]]; then
+        printf '%s\n' "$NODE_INSTALL_VERSION"
+        return 0
+    fi
+    local index
+    index="$(curl --proto '=https' --tlsv1.2 -sSf -m 20 "$NODE_DIST_URL/index.json" 2>/dev/null || true)"
+    if [[ -n "$index" ]] && command -v python3 >/dev/null 2>&1; then
+        local resolved
+        resolved="$(printf '%s' "$index" | python3 -c "
+import json, sys
+major = int(sys.argv[1])
+try:
+    releases = json.load(sys.stdin)
+except ValueError:
+    sys.exit(1)
+matching = [r for r in releases if r['version'].lstrip('v').split('.')[0].isdigit()
+            and int(r['version'].lstrip('v').split('.')[0]) == major]
+lts = [r for r in matching if r.get('lts')]
+chosen = (lts or matching)
+if not chosen:
+    sys.exit(1)
+print(chosen[0]['version'])
+" "$NODE_MIN_MAJOR" 2>/dev/null || true)"
+        if [[ -n "$resolved" ]]; then
+            printf '%s\n' "$resolved"
+            return 0
+        fi
+    fi
+    printf '%s\n' "$NODE_FALLBACK_VERSION"
+}
+
+node_manual_hint() {
+    warn "  Install Node.js >= $NODE_MIN_MAJOR.x manually, for example:"
+    echo "    curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.1/install.sh | bash"
+    echo '    export NVM_DIR="$HOME/.nvm" && . "$NVM_DIR/nvm.sh"'
+    echo "    nvm install $NODE_MIN_MAJOR && nvm use $NODE_MIN_MAJOR"
+}
+
+# install_node — download an official Node.js build into .dev-tools and put it
+# on PATH. The tarball is verified against the signed SHASUMS256.txt listing.
+install_node() {
+    local platform version tarball url workdir
+    if ! platform="$(node_platform)"; then
+        fail "no official Node.js binary for $(uname -s)/$(uname -m)"
+        node_manual_hint
+        return 1
+    fi
+    for tool in curl tar; do
+        command -v "$tool" >/dev/null 2>&1 || { fail "$tool is required to install Node.js"; return 1; }
+    done
+    command -v sha256sum >/dev/null 2>&1 || command -v shasum >/dev/null 2>&1 || {
+        fail "sha256sum or shasum is required to verify the Node.js download"
+        return 1
+    }
+
+    version="$(resolve_node_version)"
+    tarball="node-$version-$platform.tar.xz"
+    url="$NODE_DIST_URL/$version/$tarball"
+    log "installing Node.js $version into $LOCAL_NODE_DIR ..."
+
+    mkdir -p "$TOOLS_DIR"
+    workdir="$(mktemp -d "$TOOLS_DIR/node-download.XXXXXX")"
+    # shellcheck disable=SC2064
+    trap "rm -rf '$workdir'" RETURN
+
+    if ! curl --proto '=https' --tlsv1.2 -fL --progress-bar -m 600 -o "$workdir/$tarball" "$url"; then
+        fail "failed to download $url"
+        node_manual_hint
+        return 1
+    fi
+    if ! curl --proto '=https' --tlsv1.2 -fL -sS -m 60 -o "$workdir/SHASUMS256.txt" "$NODE_DIST_URL/$version/SHASUMS256.txt"; then
+        fail "failed to download the checksum list for $version"
+        return 1
+    fi
+
+    local expected actual
+    expected="$(awk -v file="$tarball" '$2 == file {print $1}' "$workdir/SHASUMS256.txt")"
+    if [[ -z "$expected" ]]; then
+        fail "$tarball is not listed in SHASUMS256.txt"
+        return 1
+    fi
+    if command -v sha256sum >/dev/null 2>&1; then
+        actual="$(sha256sum "$workdir/$tarball" | awk '{print $1}')"
+    else
+        actual="$(shasum -a 256 "$workdir/$tarball" | awk '{print $1}')"
+    fi
+    if [[ "$expected" != "$actual" ]]; then
+        fail "checksum mismatch for $tarball (expected $expected, got $actual)"
+        return 1
+    fi
+
+    if ! tar -xJf "$workdir/$tarball" -C "$workdir"; then
+        fail "failed to extract $tarball"
+        return 1
+    fi
+
+    local target="$TOOLS_DIR/node-$version-$platform"
+    rm -rf "$target"
+    mv "$workdir/node-$version-$platform" "$target"
+    ln -sfn "$target" "$LOCAL_NODE_DIR"
+
+    activate_local_node || { fail "installed Node.js is not executable at $LOCAL_NODE_DIR/bin/node"; return 1; }
+    log "Node.js ready: $(node --version) (npm $(npm --version 2>/dev/null || echo '?'))"
+    warn "this toolchain is local to the repository; other shells still use the system Node.js"
+    return 0
+}
+
+# ensure_node — guarantee a supported Node.js is on PATH for this script run.
+ensure_node() {
+    if node_is_supported; then
+        return 0
+    fi
+
+    local previous
+    previous="$(node_major)"
+
+    if activate_local_node && node_is_supported; then
+        log "using the repository-local Node.js $(node --version)"
+    else
+        if [[ "$NODE_AUTO_INSTALL" != "1" ]]; then
+            fail "node $(node --version 2>/dev/null || echo 'MISSING') is older than the required $NODE_MIN_MAJOR.x (NODE_AUTO_INSTALL=0)"
+            node_manual_hint
+            return 1
+        fi
+        if [[ -n "$previous" ]]; then
+            warn "node v$previous.x is too old (required >= $NODE_MIN_MAJOR.x) — installing a local toolchain"
+        else
+            warn "node is missing (required >= $NODE_MIN_MAJOR.x) — installing a local toolchain"
+        fi
+        install_node || return 1
+    fi
+
+    # Native addons are compiled against a specific Node ABI, so a major-version
+    # switch invalidates whatever is already in node_modules.
+    if [[ -n "$previous" && -d node_modules ]]; then
+        warn "Node.js major changed v$previous -> $(node --version) — run 'npm install' if dependencies misbehave"
+    fi
+    return 0
+}
+
 # ---- venv setup ---------------------------------------------------------------
 # ensure_venv — create the virtualenv and install Python deps when missing.
 ensure_venv() {
@@ -118,6 +322,9 @@ cmd_check() {
     local ok=1
     log "Checking environment..."
 
+    # Pick up a toolchain a previous run installed, without downloading here.
+    activate_local_node >/dev/null 2>&1 || true
+
     if command -v node >/dev/null 2>&1; then
         local node_major
         node_major="$(node --version | sed 's/^v//' | cut -d. -f1)"
@@ -125,10 +332,12 @@ cmd_check() {
             log "  node:     $(node --version)"
         else
             fail "  node:     $(node --version) (required >= $NODE_MIN_MAJOR.x)"
+            warn "  Run 'scripts/dev.sh install-node' (or 'start') to install it locally."
             ok=0
         fi
     else
         fail "  node:     MISSING (required >= $NODE_MIN_MAJOR.x)"
+        warn "  Run 'scripts/dev.sh install-node' (or 'start') to install it locally."
         ok=0
     fi
     command -v npm  >/dev/null 2>&1 && log "  npm:      $(npm --version)"  || { fail "  npm:      MISSING"; ok=0; }
@@ -227,6 +436,7 @@ wait_for_http() {
 }
 
 cmd_start() {
+    ensure_node || exit 1
     ensure_venv || exit 1
 
     # Remember what was requested so we can report any port that got shifted.
@@ -307,18 +517,24 @@ cmd_status() {
 
 # ---- dispatch ----------------------------------------------------------------
 case "${1:-}" in
-    check)   cmd_check ;;
-    start)   cmd_start ;;
-    stop)    cmd_stop ;;
-    restart) cmd_stop; cmd_start ;;
-    status)  cmd_status ;;
+    check)       cmd_check ;;
+    start)       cmd_start ;;
+    stop)        cmd_stop ;;
+    restart)     cmd_stop; cmd_start ;;
+    status)      cmd_status ;;
+    install-node) ensure_node ;;
     *)
-        echo "Usage: $0 {check|start|stop|restart|status}"
+        echo "Usage: $0 {check|start|stop|restart|status|install-node}"
         echo
         echo "Ports (configurable via environment):"
         echo "  FRONTEND_PORT   (default 5173)  Vite frontend"
         echo "  SERVER_PORT     (default 3000)  Express API server"
         echo "  BACKEND_PORT    (default 8081)  FastAPI backend"
+        echo
+        echo "Node.js toolchain:"
+        echo "  NODE_MIN_MAJOR        (default 22)   minimum supported major version"
+        echo "  NODE_AUTO_INSTALL     (default 1)    set to 0 to never download Node.js"
+        echo "  NODE_INSTALL_VERSION  (default auto) pin an exact version, e.g. v22.23.2"
         exit 1
         ;;
 esac

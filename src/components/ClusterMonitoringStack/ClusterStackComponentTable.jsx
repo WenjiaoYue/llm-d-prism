@@ -7,23 +7,19 @@
 //     https://www.apache.org/licenses/LICENSE-2.0
 
 import React from 'react';
-import { AlertTriangle, CheckCircle2, CircleHelp, XCircle } from 'lucide-react';
-import { Badge, EmptyState, Panel, StatusChip } from '../ui';
+import { Badge, EmptyState, Panel } from '../ui';
 
-const STATUS_ICONS = {
-    ready: CheckCircle2,
-    external: CheckCircle2,
-    degraded: AlertTriangle,
-    missing: XCircle,
+const STATUS_DOT_CLASSES = {
+    ready: 'bg-emerald-400',
+    external: 'bg-sky-400',
+    progressing: 'bg-cyan-400',
+    degraded: 'bg-amber-400',
+    missing: 'bg-red-400',
 };
 
-const STATUS_COLORS = {
-    ready: 'text-emerald-400',
-    external: 'text-sky-400',
-    progressing: 'text-cyan-400',
-    degraded: 'text-amber-400',
-    missing: 'text-red-400',
-};
+function statusDotClass(status) {
+    return STATUS_DOT_CLASSES[status] || 'bg-slate-500';
+}
 
 function label(value) {
     return String(value || 'unknown').replace(/_/g, ' ');
@@ -35,10 +31,11 @@ const KIND_LABELS = {
     crd: { label: 'CRD', tone: 'warning' },
 };
 
-export function ClusterStackComponentTable({ components = [] }) {
+export function ClusterStackComponentTable({ components = [], actions }) {
     return (
         <Panel
             title={<span className="text-[11px] font-extrabold uppercase tracking-widest text-sky-400/90">Stack components</span>}
+            actions={actions}
             padding="none"
             className="overflow-hidden border-slate-800/80 bg-gradient-to-br from-slate-900 to-slate-950 shadow-xl"
         >
@@ -51,20 +48,22 @@ export function ClusterStackComponentTable({ components = [] }) {
                             <tr>
                                 <th className="px-4 py-3 font-semibold">Component</th>
                                 <th className="px-4 py-3 font-semibold">Type</th>
-                                <th className="px-4 py-3 font-semibold">Status</th>
                                 <th className="px-4 py-3 font-semibold">Ready / desired</th>
                                 <th className="px-4 py-3 font-semibold">Source</th>
                             </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-800/60">
                             {components.map((component) => {
-                                const StatusIcon = STATUS_ICONS[component.status] || CircleHelp;
                                 return (
                                     <React.Fragment key={component.name}>
                                         <tr className="transition-colors hover:bg-slate-800/20">
                                             <td className="px-4 py-3 font-medium text-slate-200">
                                                 <span className="inline-flex items-center gap-2">
-                                                    <StatusIcon className={`h-4 w-4 ${STATUS_COLORS[component.status] || 'text-slate-500'}`} aria-hidden="true" />
+                                                    <span
+                                                        className={`h-1.5 w-1.5 shrink-0 rounded-full motion-safe:animate-pulse [animation-duration:2.4s] ${statusDotClass(component.status)}`}
+                                                        title={label(component.status)}
+                                                        aria-label={label(component.status)}
+                                                    />
                                                     {label(component.name)}
                                                 </span>
                                             </td>
@@ -72,9 +71,6 @@ export function ClusterStackComponentTable({ components = [] }) {
                                                 <Badge tone={(KIND_LABELS[component.kind] || { tone: 'neutral' }).tone}>
                                                     {(KIND_LABELS[component.kind] || { label: label(component.kind) }).label}
                                                 </Badge>
-                                            </td>
-                                            <td className="px-4 py-3">
-                                                <StatusChip status={component.status} label={label(component.status)} pulse={component.status === 'progressing'} />
                                             </td>
                                             <td className="px-4 py-3">
                                                 <div className="flex min-w-28 items-center gap-2">
