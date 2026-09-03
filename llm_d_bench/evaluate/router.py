@@ -24,6 +24,7 @@ from pydantic import BaseModel, Field, model_validator
 from llm_d_bench.cluster import deployment_runtime_overrides, sessions
 from llm_d_bench.configuration.service import get_configuration_artifact
 from llm_d_bench.deploy.application import deployment_run_manager
+from llm_d_bench.deploy.capabilities import provider_capability
 from llm_d_bench.deploy.contracts import DeployableConfiguration, DeploymentRunCreateRequest, DeploymentStatus, RuntimeBinding
 from llm_d_bench.evaluate.models import BenchmarkSource, ConcurrencyStage, EvaluationCreateRequest, RateStage, SharedPrefixWorkloadSpec, WorkloadMatrixPoint
 from llm_d_bench.monitoring.deployment import service as deployment_monitoring
@@ -272,6 +273,11 @@ def _baseline_configuration(
     )
 
 
+def _supports_kubernetes_service_baseline(provider_ref: str) -> bool:
+    capability = provider_capability(provider_ref)
+    return bool(capability and capability.get("supports_kubernetes_service_baseline"))
+
+
 def _evaluation_cases(request: EvaluationCreateRequest, artifacts: dict) -> list[dict]:
     cases: list[dict] = []
     baseline_ids: dict[str, str] = {}
@@ -279,10 +285,11 @@ def _evaluation_cases(request: EvaluationCreateRequest, artifacts: dict) -> list
         artifact = artifacts[plan.configuration_artifact_id]
         if (
             "kubernetes-service" in plan.baseline_types
-            and artifact.deployable_configuration.provider_ref != "precise-prefix-cache-routing"
+            and not _supports_kubernetes_service_baseline(artifact.deployable_configuration.provider_ref)
         ):
             raise ValueError(
-                "kubernetes-service baseline is supported only for precise-prefix-cache-routing configurations"
+                "kubernetes-service baseline is not supported by this configuration's provider "
+                f"({artifact.deployable_configuration.provider_ref})"
             )
         scenarios = plan.scenarios or [None]
         for scenario_ordinal, scenario in enumerate(scenarios):
@@ -2422,10 +2429,11 @@ async def create_evaluation(request: EvaluationCreateRequest) -> dict:
             _validate_evaluation_capacity(artifact.deployable_configuration)
             if (
                 "kubernetes-service" in plan.baseline_types
-                and artifact.deployable_configuration.provider_ref != "precise-prefix-cache-routing"
+                and not _supports_kubernetes_service_baseline(artifact.deployable_configuration.provider_ref)
             ):
                 raise ValueError(
-                    "kubernetes-service baseline is supported only for precise-prefix-cache-routing configurations"
+                    "kubernetes-service baseline is not supported by this configuration's provider "
+                    f"({artifact.deployable_configuration.provider_ref})"
                 )
             artifacts[artifact_id] = artifact
     except ValueError as error:

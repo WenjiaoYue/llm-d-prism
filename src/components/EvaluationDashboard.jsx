@@ -413,8 +413,15 @@ export default function EvaluationDashboard({ onNavigate }) {
     const selectedClusterSessions = [...new Set(selectedArtifactObjects.map((artifact) => artifact.deployable_configuration?.provenance?.cluster_ref?.session_id).filter(Boolean))];
     const selectedClusterNames = [...new Set(selectedArtifactObjects.map((artifact) => artifactDetails(artifact).cluster).filter(Boolean))];
     const selectedGuides = [...new Set(selectedArtifactObjects.map((artifact) => artifact.deployable_configuration?.provider_ref).filter(Boolean))];
+    // Driven by the provider's `supports_kubernetes_service_baseline` flag from the shared
+    // backend capability registry rather than a hardcoded guide id, so any provider that
+    // exposes a same-pod baseline endpoint gets this automatically.
+    const supportsKubernetesServiceBaseline = (providerRef) => Boolean(
+        (comparisonCatalog?.guides || []).find((guide) => guide.id === providerRef)
+            ?.deploymentCapability?.supports_kubernetes_service_baseline
+    );
     const needsKubernetesServiceComparison = selectedGuides.length === 1
-        && selectedGuides[0] === 'precise-prefix-cache-routing';
+        && supportsKubernetesServiceBaseline(selectedGuides[0]);
     const comparisonGuideOptions = (comparisonCatalog?.guides || []).filter((guide) => (
         guide.deploymentCapability && !selectedGuides.includes(guide.id)
     ));
@@ -779,7 +786,7 @@ export default function EvaluationDashboard({ onNavigate }) {
                         runtime: defaultRuntime,
                         compare_configurations: true,
                         benchmark_plans: evaluationArtifactIds.map((artifactId, index) => {
-                            const requiresKubernetesService = evaluationArtifacts[index]?.deployable_configuration?.provider_ref === "precise-prefix-cache-routing";
+                            const requiresKubernetesService = supportsKubernetesServiceBaseline(evaluationArtifacts[index]?.deployable_configuration?.provider_ref);
                             const baselineTypes = [
                                 ...(requiresKubernetesService ? ["kubernetes-service"] : []),
                                 ...(includeRawVllm ? ["direct-vllm"] : []),

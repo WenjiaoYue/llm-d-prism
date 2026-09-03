@@ -458,7 +458,14 @@ class GuideAdapterDeploymentService:
         if readiness.accepted:
             endpoint_url = str(provider_execution.get("endpoint_url") or "")
             if endpoint_url:
-                endpoint = DeploymentEndpoint(url=endpoint_url)
+                baseline_endpoint_url = (
+                    str(provider_execution.get("baseline_endpoint_url") or "")
+                    or (execution.endpoint.baseline_url if execution.endpoint else None)
+                )
+                endpoint = DeploymentEndpoint(
+                    url=endpoint_url,
+                    baseline_url=baseline_endpoint_url,
+                )
                 status = DeploymentStatus.READY
         elif self._namespace_was_deleted(readiness.reasons):
             status = DeploymentStatus.CLEANED

@@ -144,6 +144,10 @@ def _write_router_values(path: Path, model_name: str = "Qwen/Qwen3-0.6B") -> Non
         "router": {
             "epp": {
                 "replicas": 1,
+                "env": [{
+                    "name": "HF_TOKEN",
+                    "valueFrom": {"secretKeyRef": {"name": "llm-d-hf-token", "key": "HF_TOKEN"}},
+                }],
                 "pluginsConfigFile": "precise-prefix-cache-routing-plugins.yaml",
                 "pluginsCustomConfig": {
                     "precise-prefix-cache-routing-plugins.yaml": yaml.safe_dump(plugins_config, sort_keys=False),
@@ -168,6 +172,7 @@ def test_patched_router_values_updates_model_name_and_peak_prefill_throughput(tm
     affinity_filter = next(item for item in plugins_config["plugins"] if item["type"] == "prefix-cache-affinity-filter")
     assert token_producer["parameters"]["modelName"] == "Qwen/Qwen3-30B-A3B"
     assert affinity_filter["parameters"]["peakPrefillThroughput"] == 12345
+    assert base["router"]["epp"]["env"][0]["valueFrom"]["secretKeyRef"]["optional"] is True
     # Unrelated plugin config (block size, render URL) survives the round-trip untouched.
     producer = next(item for item in plugins_config["plugins"] if item["type"] == "precise-prefix-cache-producer")
     assert producer["parameters"]["tokenProcessorConfig"]["blockSizeTokens"] == 64
@@ -240,6 +245,19 @@ def test_extract_calibration_chunk_size_leaves_one_token_below_max_model_len():
     assert PrecisePrefixCacheRoutingAdapter._extract_calibration_chunk_size(
         yaml.safe_dump_all(documents)
     ) == 5999
+
+
+@pytest.mark.parametrize(
+    ("output", "expected"),
+    [
+        ("PEAK_PREFILL_THROUGHPUT=9733\n", 9733),
+        ("  Measured peakPrefillThroughput = 9733 tokens/sec\n", 9733),
+        ("PEAK_PREFILL_THROUGHPUT=0\n", None),
+        ("Calibration complete.\n", None),
+    ],
+)
+def test_extract_peak_prefill_throughput_accepts_upstream_recipe_output(output: str, expected: int | None):
+    assert PrecisePrefixCacheRoutingAdapter._extract_peak_prefill_throughput(output) == expected
 
 
 def test_resolve_router_values_prefers_override_then_patched_then_derived_then_static(tmp_path: Path):

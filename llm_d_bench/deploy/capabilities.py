@@ -2,6 +2,12 @@
 
 from __future__ import annotations
 
+# `supports_kubernetes_service_baseline` declares whether a provider's `deploy()`/`readiness()`
+# populates `execution["baseline_endpoint_url"]` (a second, routing-bypassing endpoint on the
+# same already-warmed pods -- see `DeploymentEndpoint.baseline_url` in deploy/contracts.py).
+# Evaluate reads this flag instead of hardcoding a guide id, so any future provider that adds a
+# baseline endpoint automatically gets the "kubernetes-service" comparison offered/enforced --
+# no changes needed in Evaluate's router or the Prism UI.
 _PROVIDER_CAPABILITIES = {
     "optimized-baseline": {
         "label": "Optimized baseline",
@@ -9,6 +15,7 @@ _PROVIDER_CAPABILITIES = {
         "accelerators": ["xpu"],
         "model_servers": ["vllm"],
         "supports_pd": False,
+        "supports_kubernetes_service_baseline": False,
     },
     "pd-disaggregation": {
         "label": "Prefill/decode disaggregation",
@@ -16,6 +23,7 @@ _PROVIDER_CAPABILITIES = {
         "accelerators": ["xpu"],
         "model_servers": ["vllm", "vllm-rdma"],
         "supports_pd": True,
+        "supports_kubernetes_service_baseline": False,
     },
     "tiered-prefix-cache": {
         "label": "Tiered prefix cache",
@@ -32,6 +40,7 @@ _PROVIDER_CAPABILITIES = {
         "accelerators": ["xpu"],
         "model_servers": ["vllm"],
         "supports_pd": False,
+        "supports_kubernetes_service_baseline": False,
     },
     "precise-prefix-cache-routing": {
         "label": "Precise prefix-cache routing",
@@ -39,6 +48,7 @@ _PROVIDER_CAPABILITIES = {
         "accelerators": ["xpu"],
         "model_servers": ["vllm"],
         "supports_pd": False,
+        "supports_kubernetes_service_baseline": True,
     },
 }
 

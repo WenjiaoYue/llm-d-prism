@@ -37,7 +37,12 @@ from llm_d_bench.deploy.providers.guide_adapter import GuideDefinition, GuideDep
 UPSTREAM_SAMPLE_PEAK_PREFILL_THROUGHPUT = 15926
 
 _ROUTER_CHART = "oci://ghcr.io/llm-d/charts/llm-d-router-standalone"
-_ROUTER_CHART_VERSION = "v0.9.0"
+# v0.9.0's EPP strictly rejects `precise-prefix-cache-producer.kvEventsConfig.
+# podDiscoveryConfig.replaySocketPort` ("unknown field") because that key was added
+# after v0.9.0 -- but it's already present in this guide's checked-out upstream
+# router values (guides/precise-prefix-cache-routing/router/*.values.yaml on `main`).
+# v0.10.0 is the oldest published chart whose EPP image accepts it.
+_ROUTER_CHART_VERSION = "v0.10.0"
 _RELEASE_NAME = "precise-prefix-cache-routing"
 _DECODE_DEPLOYMENT = "precise-prefix-cache-routing-xpu-vllm-decode"
 
@@ -240,9 +245,26 @@ class PrecisePrefixCacheRoutingAdapter:
         output = (stdout + b"\n" + stderr).decode(errors="replace")
         if process.returncode:
             raise RuntimeError(output[-4000:].strip() or "upstream calibration recipe failed")
-        matches = re.findall(r"(?m)^PEAK_PREFILL_THROUGHPUT=(\d+)\s*$", output)
-        if not matches or int(matches[-1]) <= 0:
+        measured = self._extract_peak_prefill_throughput(output)
+        if measured is None:
             raise RuntimeError("upstream calibration recipe emitted no valid PEAK_PREFILL_THROUGHPUT value")
+        return measured
+
+    @staticmethod
+    def _extract_peak_prefill_throughput(output: str) -> int | None:
+        """Read either the recipe's machine or human-readable success output.
+
+        ``calibrate.sh`` captures the Job's ``PEAK_PREFILL_THROUGHPUT=<n>`` line
+        in a shell variable, so that machine-readable line is not forwarded to
+        the script's stdout.  The wrapper prints only the human-readable
+        ``Measured peakPrefillThroughput = <n> tokens/sec`` summary.
+        """
+        matches = re.findall(
+            r"(?m)^(?:PEAK_PREFILL_THROUGHPUT=|\s*Measured peakPrefillThroughput\s*=\s*)(\d+)(?:\s+tokens/sec)?\s*$",
+            output,
+        )
+        if not matches or int(matches[-1]) <= 0:
+            return None
         return int(matches[-1])
 
     async def _apply_calibrated_router_values(self, execution: dict[str, Any], measured: int) -> None:
@@ -330,6 +352,13 @@ class PrecisePrefixCacheRoutingAdapter:
     @staticmethod
     def _patched_router_values_content(content: str, model: str, peak_prefill_throughput: int | None) -> str:
         base = yaml.safe_load(content)
+        # Public models do not require an HF secret. Configuration deliberately
+        # does not copy/create one in that case, so the EPP must not remain in
+        # CreateContainerConfigError merely because the optional token is absent.
+        for environment in base.get("router", {}).get("epp", {}).get("env", []):
+            secret_ref = (environment.get("valueFrom") or {}).get("secretKeyRef")
+            if environment.get("name") == "HF_TOKEN" and isinstance(secret_ref, dict):
+                secret_ref["optional"] = True
         plugins_file = base["router"]["epp"]["pluginsConfigFile"]
         plugins_config = yaml.safe_load(base["router"]["epp"]["pluginsCustomConfig"][plugins_file])
         token_producer = next(item for item in plugins_config["plugins"] if item["type"] == "token-producer")
