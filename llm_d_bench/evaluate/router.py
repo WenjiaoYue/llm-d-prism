@@ -1597,6 +1597,8 @@ def _parse_xpumd_metrics(payload: str | None) -> dict | None:
         if not match or match.group(1) not in wanted:
             continue
         labels = dict(re.findall(r'(\w+)="([^"]*)"', match.group(2)))
+        if match.group(1) == "hw_gpu_utilization_ratio" and labels.get("hw_gpu_task") != "compute-all":
+            continue
         device_id = labels.get("pci_bdf") or labels.get("hw_id")
         if not device_id:
             continue

@@ -385,12 +385,19 @@ async def install(
     await _ensure_namespace(request.namespace, access_mode=request.access_mode, cluster_id=cluster_id)
     await provider.prepare_nodes(cluster_id, access_mode=request.access_mode)
     argv = provider.install_argv(request, monitoring_namespace=namespace, monitoring_release=release)
+    configure_monitoring = getattr(provider, "configure_monitoring", None)
+    post_install = (
+        (lambda: configure_monitoring(namespace, cluster_id))
+        if callable(configure_monitoring)
+        else None
+    )
     try:
         return await operations.create(
             request,
             context=snapshot.context,
             argv=argv,
             verifier=lambda ns: verify_status(request.accelerator, ns, request.access_mode, cluster_id=cluster_id),
+            post_install=post_install,
             idempotency_key=idempotency_key,
             cluster_id=cluster_id,
         )

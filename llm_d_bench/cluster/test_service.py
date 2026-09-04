@@ -137,6 +137,40 @@ def test_prometheus_device_values_filter_workers_and_dedupe_by_device():
     assert values == {("worker-a", "0000:01:00.0"): 51539607552.0}
 
 
+@pytest.mark.asyncio
+async def test_prometheus_hardware_metrics_uses_compute_engine_utilization(monkeypatch):
+    queries = []
+
+    async def fake_local_port(cluster_id):
+        assert cluster_id == "cluster-1"
+        return 19090
+
+    async def fake_query(_client, query):
+        queries.append(query)
+        if query == 'hw_gpu_utilization_ratio{hw_gpu_task="compute-all"}':
+            return [
+                {
+                    "metric": {"node": "worker-a", "pci_bdf": "0000:01:00.0"},
+                    "value": [1, "0.75"],
+                }
+            ]
+        return []
+
+    monkeypatch.setattr(service, "_prometheus_local_port", fake_local_port)
+    monkeypatch.setattr(service, "_prometheus_query", fake_query)
+
+    metrics = await service._prometheus_hardware_metrics(
+        "cluster-1",
+        {"worker-a"},
+        {("worker-a", "gpu-a"): {"node": "worker-a", "pciAddress": "0000:01:00.0"}},
+    )
+
+    assert 'hw_gpu_utilization_ratio{hw_gpu_task="compute-all"}' in queries
+    assert 'hw_gpu_utilization_ratio{hw_gpu_task="all"}' not in queries
+    assert metrics["gpuUsagePercent"] == 75
+    assert metrics["nodeGpu"] == {"worker-a": 75}
+
+
 def test_instance_to_node_maps_prometheus_instance_label_via_node_uname_info():
     samples = [
         {"metric": {"instance": "172.19.0.2:9100", "nodename": "worker-a"}, "value": [1, "1"]},

@@ -326,7 +326,7 @@ async def _prometheus_hardware_metrics(
     queries = {
         "vramBytes": "hw_memory_size_bytes",
         "vramUsedBytes": "hw_memory_usage_bytes",
-        "gpuUsagePercent": 'hw_gpu_utilization_ratio{hw_gpu_task="all"}',
+        "gpuUsagePercent": 'hw_gpu_utilization_ratio{hw_gpu_task="compute-all"}',
         "nodeCpuUsagePercent": '100 * (1 - avg by (instance) (irate(node_cpu_seconds_total{mode="idle"}[2m])))',
         "nodeMemoryUsagePercent": "100 * (1 - (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes))",
         "nodeInfo": "node_uname_info",
