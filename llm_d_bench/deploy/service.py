@@ -220,12 +220,15 @@ class GuideAdapterDeploymentService:
         namespace: str | None = self._namespace_factory(request)
         try:
             overrides["_deployment_namespace"] = namespace
+            overrides["_cluster_id"] = request.provenance.get("cluster_server_id")
             provider_artifact = await adapter.render(definition, overrides)
             artifact = self._deployment_artifact(request, artifact_input, provider_artifact)
             provider_execution = await adapter.deploy(provider_artifact, {
                 "namespace": namespace,
                 "deployment_policy": request.deployment_policy.value,
                 "model_token": model_token,
+                "provenance": request.provenance,
+                "runtime": overrides.get("runtime") or {},
             })
             provider_execution["_artifact"] = provider_artifact
             deployment_snapshot = await adapter.diagnostics(provider_execution)

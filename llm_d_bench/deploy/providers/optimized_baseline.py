@@ -23,6 +23,7 @@ from llm_d_bench.deploy.providers.guide_adapter import (
     ValidationResult,
 )
 from llm_d_bench.deploy.providers.target_node import configured_target_node
+from llm_d_bench.deploy.providers.storage_mount import resolve_mount
 
 CommandRunner = Callable[[list[str]], Awaitable[tuple[int, str, str]]]
 
@@ -113,6 +114,10 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
         if definition.guide_id != self._definition.guide_id:
             raise ValueError("adapter cannot render a different guide")
         deployment, model_id, runtime = self._deployment_parameters(overrides)
+        runtime["resolved_mount"] = await resolve_mount(
+            overrides.get("runtime") or {}, cluster_id=overrides.get("_cluster_id"),
+            namespace=overrides.get("_deployment_namespace"),
+        )
         if runtime["image_mode"] == "build-from-source":
             await self._build_image(runtime["build_source_url"], runtime["image"])
         rendered_overlay = self._render_overlay(deployment, model_id, runtime)
@@ -345,7 +350,11 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
 
     def _render_overlay(self, deployment: dict[str, int | None], model_id: str, runtime: dict[str, Any]) -> Path:
         image = runtime["image"]
-        served_model = runtime["mounted_model_path"] or model_id
+        resolved_mount = runtime.get("resolved_mount")
+        served_model = (
+            resolved_mount["mount_path"] if resolved_mount and resolved_mount["model_source"] == "shared-path"
+            else runtime["mounted_model_path"] or model_id
+        )
         rendered_overlay = (
             self._policy.rendered_overlay_root
             / f"llm-d-bench-{stable_hash({'guide': self._definition.content_hash, 'deployment': deployment, 'model_id': model_id, 'runtime': runtime})}"
@@ -377,7 +386,11 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
         if deployment["max_model_len"] is not None:
             optional_arguments.append(f'{indent}- "--max-model-len={deployment["max_model_len"]}"')
         patch = patch[:model_argument.end()] + f"\n{'\n'.join(optional_arguments)}" + patch[model_argument.end():]
-        if runtime["mount_host_path"]:
+        if resolved_mount is not None:
+            patch = self._inject_model_cache_volume(
+                patch, resolved_mount["volume_source"], read_only=resolved_mount["read_only"]
+            )
+        elif runtime["mount_host_path"]:
             patch = self._inject_model_cache_mount(
                 patch, runtime["mount_host_path"], read_only=runtime["model_source"] == "shared-path"
             )
@@ -584,6 +597,30 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
             "            type: DirectoryOrCreate\n",
             1,
         )
+
+    @staticmethod
+    def _inject_model_cache_volume(patch: str, volume_source: dict[str, Any], *, read_only: bool = True) -> str:
+        """Generalized ``_inject_model_cache_mount`` for a Storage-resolved volume.
+
+        Unlike ``_inject_model_cache_mount`` (hostPath only), this accepts any
+        Pod ``volumes[]`` body (``persistentVolumeClaim``, ``nfs``, ``hostPath``,
+        ...) so a new storage type needs no change here.
+        """
+        volume_mount_marker = "          volumeMounts:\n"
+        volumes_marker = "      volumes:\n"
+        if volume_mount_marker not in patch or volumes_marker not in patch:
+            raise ValueError("registered vLLM patch is missing volume sections")
+        patch = patch.replace(
+            volume_mount_marker,
+            f"{volume_mount_marker}            - mountPath: /model-cache\n"
+            "              name: model-cache\n"
+            f"              readOnly: {str(read_only).lower()}\n",
+            1,
+        )
+        dumped = yaml.safe_dump({"name": "model-cache", **volume_source}, sort_keys=False).rstrip("\n")
+        lines = dumped.splitlines()
+        volume_block = "\n".join([f"        - {lines[0]}", *(f"          {line}" for line in lines[1:])]) + "\n"
+        return patch.replace(volumes_marker, f"{volumes_marker}{volume_block}", 1)
 
 
 def _tree_checksum(path: Path) -> dict[str, str]:

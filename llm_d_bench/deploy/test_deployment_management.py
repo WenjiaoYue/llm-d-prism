@@ -416,6 +416,28 @@ async def test_delete_reports_missing_deployment(deployment_store):
 
 
 @pytest.mark.asyncio
+async def test_delete_run_self_heals_a_case_whose_execution_record_is_gone(
+    deployment_store, worker_factory
+):
+    """A dangling case.execution_id (record removed out of band, e.g. by a
+
+    prior cleanup that crashed before persisting) must not permanently block
+    ``delete_run``: the whole point of deleting the run is to get rid of the
+    stale reference, not to require it to still resolve.
+    """
+    service = FakeDeploymentService()
+    worker = worker_factory(service)
+    run = deployment_store.get_run("run-1")
+    run.cases[0].execution_id = "execution-vanished"
+    deployment_store.save_run(run)
+
+    await worker.delete_run("run-1")
+
+    assert service.cleaned == []
+    assert deployment_store.get_run("run-1") is None
+
+
+@pytest.mark.asyncio
 async def test_delete_endpoint_can_skip_namespace_cleanup(deployment_store, worker_factory):
     service = FakeDeploymentService()
     worker_factory(service)

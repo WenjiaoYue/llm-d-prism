@@ -26,6 +26,8 @@ import {
     Gauge,
     Rewind,
     Network,
+    HardDrive,
+    Download,
     ChevronDown
 } from 'lucide-react';
 import { cn } from '../utils/cn';
@@ -78,6 +80,8 @@ const MENU_GROUPS = [
         optimization: true,
         items: [
             { id: 'clusters', label: 'Clusters', icon: Network, view: 'clusters', iconColor: 'text-white' },
+            { id: 'storage', label: 'Storage', icon: HardDrive, view: 'storage-management', iconColor: 'text-white' },
+            { id: 'model-cache', label: 'Model cache', icon: Download, view: 'model-cache', iconColor: 'text-white' },
             { id: 'cluster-monitoring-stack', label: 'Observability', icon: Webcam, view: 'cluster-monitoring-stack', iconColor: 'text-white' }
         ]
     }

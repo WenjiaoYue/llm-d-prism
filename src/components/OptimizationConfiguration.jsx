@@ -14,6 +14,8 @@ import { checkAicSupport, searchAicCandidates } from './OptimizationWorkspace/ca
 import { loadClusterOverview, loadClusters, selectCluster } from './OptimizationWorkspace/clusterBackend';
 import { loadConfigurationCapabilities, renderConfiguration, saveConfiguration } from './OptimizationWorkspace/configurationBackend';
 import { MultiSelectDropdown } from './common/MultiSelectDropdown';
+import { listStorageVolumes } from './StorageManagement/storageManagementBackend';
+import { listModelCacheEntries } from './ModelCache/modelCacheBackend';
 
 const PREFILL_KEY = 'prism_evaluate_prefill_workloads';
 const ARTIFACT_KEY = 'prism_evaluate_configuration_artifact';
@@ -152,6 +154,21 @@ export default function OptimizationConfiguration({ onNavigate }) {
     const [modelSource, setModelSource] = useState('auto-cache');
     const [modelPath, setModelPath] = useState('/mnt/data/huggingface-cache');
     const [deploymentName, setDeploymentName] = useState('');
+    // "auto-cache" no longer accepts a free-typed path: it must come from a
+    // registered Model Cache storage volume so the model's presence there can
+    // actually be verified before allowing Generate/Deploy. `local-disk`
+    // volumes patch a raw hostPath volume into the previewed Guide manifest
+    // (see server/guidePlanning.ts); `nfs`/`dynamic-pvc` volumes patch a
+    // `persistentVolumeClaim` volume referencing the volume's already
+    // provisioned `pvcName` instead (same PVC the real deploy path resolves
+    // via `runtime.storageVolumeId` -> `storage_mount.py::resolve_mount()`).
+    const [modelCacheVolumeId, setModelCacheVolumeId] = useState('');
+    const [modelCacheVolumes, setModelCacheVolumes] = useState([]);
+    const [modelCacheVolumesLoading, setModelCacheVolumesLoading] = useState(false);
+    const [modelCacheVolumesError, setModelCacheVolumesError] = useState('');
+    const [modelCacheEntries, setModelCacheEntries] = useState([]);
+    const [modelCacheEntriesLoading, setModelCacheEntriesLoading] = useState(false);
+    const [modelCacheEntriesError, setModelCacheEntriesError] = useState('');
 
     // Guide-based state.
     const [catalog, setCatalog] = useState(null);
@@ -282,6 +299,75 @@ export default function OptimizationConfiguration({ onNavigate }) {
             });
         return () => { active = false; };
     }, [selectedClusterId]);
+
+    // Model Cache storage volumes registered for the selected cluster --
+    // "auto-cache" mode must pick one of these instead of typing a raw path,
+    // so the model's actual presence can be verified (see effect below).
+    // All volume kinds are offered: `local-disk` resolves to a raw hostPath
+    // patch, `nfs`/`dynamic-pvc` resolve to the volume's already-provisioned
+    // PVC (`pvcName`) -- both are handled by the picker/derivation below.
+    useEffect(() => {
+        if (modelSource !== 'auto-cache' || !selectedClusterId) {
+            setModelCacheVolumes([]);
+            setModelCacheVolumesError('');
+            return undefined;
+        }
+        let active = true;
+        setModelCacheVolumesLoading(true);
+        setModelCacheVolumesError('');
+        listStorageVolumes({ clusterId: selectedClusterId, purpose: 'model-cache', status: 'ready' })
+            .then((items) => {
+                if (!active) return;
+                setModelCacheVolumes(items);
+                setModelCacheVolumeId((current) => (items.some((item) => item.id === current) ? current : items[0]?.id || ''));
+            })
+            .catch((error) => {
+                if (!active) return;
+                setModelCacheVolumes([]);
+                setModelCacheVolumesError(error.message || 'Could not load Model Cache storage volumes');
+            })
+            .finally(() => active && setModelCacheVolumesLoading(false));
+        return () => { active = false; };
+    }, [modelSource, selectedClusterId]);
+
+    // Derive the hostPath (local-disk) from the selected Model Cache volume --
+    // sent as `modelPath`/`mountPath` exactly as before, just no longer
+    // hand-typed by the user. `nfs`/`dynamic-pvc` volumes have no hostPath;
+    // their PVC is referenced instead via `storageVolumeId` in the requests
+    // built below (planningRequest/candidateConfig.runtime).
+    useEffect(() => {
+        if (modelSource !== 'auto-cache') return;
+        const volume = modelCacheVolumes.find((item) => item.id === modelCacheVolumeId);
+        setModelPath(volume?.localDisk?.hostPath || '');
+    }, [modelSource, modelCacheVolumeId, modelCacheVolumes]);
+
+
+    // Verify the requested model is actually downloaded (status "ready") onto
+    // the selected storage volume -- if not, the volume cannot be used to
+    // complete this configuration until an admin downloads it via the Model
+    // Cache page (see canGenerate/publishWorkload guards below).
+    useEffect(() => {
+        if (modelSource !== 'auto-cache' || !modelCacheVolumeId) {
+            setModelCacheEntries([]);
+            setModelCacheEntriesError('');
+            return undefined;
+        }
+        let active = true;
+        setModelCacheEntriesLoading(true);
+        setModelCacheEntriesError('');
+        listModelCacheEntries({ storageVolumeId: modelCacheVolumeId })
+            .then((items) => {
+                if (!active) return;
+                setModelCacheEntries(items);
+            })
+            .catch((error) => {
+                if (!active) return;
+                setModelCacheEntries([]);
+                setModelCacheEntriesError(error.message || 'Could not check Model Cache entries for this storage volume');
+            })
+            .finally(() => active && setModelCacheEntriesLoading(false));
+        return () => { active = false; };
+    }, [modelSource, modelCacheVolumeId]);
 
     useEffect(() => {
         const requested = pendingIntent?.workloads?.[0];
@@ -438,9 +524,38 @@ export default function OptimizationConfiguration({ onNavigate }) {
         setSelection((current) => ({ ...current, accelerator, modelServer: next?.modelServers?.[0]?.id || '' }));
     };
 
+    // Model Cache validation for "auto-cache" mode: the selected storage
+    // volume can only be used once the requested model is actually present
+    // and "ready" in that volume's Model Cache entries.
+    const modelCacheValidation = useMemo(() => {
+        if (modelSource !== 'auto-cache') return { state: 'not-applicable' };
+        if (modelCacheVolumesLoading || modelCacheEntriesLoading) return { state: 'loading' };
+        if (modelCacheVolumesError) return { state: 'error', message: modelCacheVolumesError };
+        if (!modelCacheVolumeId) return { state: 'no-volume', message: 'Select a Model Cache storage volume registered for this cluster.' };
+        if (modelCacheEntriesError) return { state: 'error', message: modelCacheEntriesError };
+        const trimmed = model.trim();
+        if (!trimmed) return { state: 'no-model' };
+        const ready = modelCacheEntries.some((entry) => entry.status === 'ready' && entry.source?.huggingface?.repoId === trimmed);
+        if (!ready) {
+            return {
+                state: 'missing',
+                message: `"${trimmed}" is not cached (ready) on this storage volume. Ask an admin to download it on the Model Cache page before using this volume.`,
+            };
+        }
+        return { state: 'ready' };
+    }, [modelSource, modelCacheVolumesLoading, modelCacheEntriesLoading, modelCacheVolumesError, modelCacheVolumeId, modelCacheEntriesError, model, modelCacheEntries]);
+
+    // The volume object backing modelCacheVolumeId, when in "auto-cache" mode.
+    const selectedModelCacheVolume = useMemo(
+        () => (modelSource === 'auto-cache' ? modelCacheVolumes.find((item) => item.id === modelCacheVolumeId) || null : null),
+        [modelSource, modelCacheVolumes, modelCacheVolumeId],
+    );
+
     const canGenerate = useMemo(
         () => Boolean(connectedCluster?.sessionId && selection.guide && selection.accelerator && selection.modelServer && model.trim())
-            && (modelSource === 'huggingface' || (modelPath.startsWith('/') && !modelPath.split('/').includes('..')))
+            && (modelSource === 'huggingface'
+                || (modelSource === 'auto-cache' && modelCacheValidation.state === 'ready')
+                || (modelSource === 'shared-path' && modelPath.startsWith('/') && !modelPath.split('/').includes('..')))
             && (guideSourceMode === 'official'
                 || (guideSourceMode === 'local' && localGuidePath.trim())
                 || (guideSourceMode === 'remote' && remoteGuideRepository.trim() && remoteGuideRef.trim() && remoteGuidePath.trim()))
@@ -451,7 +566,7 @@ export default function OptimizationConfiguration({ onNavigate }) {
                 Number.isInteger(Number(prefillReplicas)) && Number(prefillReplicas) >= 1
                 && Number.isInteger(Number(prefillTensorParallelSize)) && Number(prefillTensorParallelSize) >= 1
             )),
-        [connectedCluster, selection, model, modelSource, modelPath, guideSourceMode, localGuidePath, remoteGuideRepository, remoteGuideRef, remoteGuidePath, replicas, tensorParallelSize, prefillReplicas, prefillTensorParallelSize, configurationInputErrors],
+        [connectedCluster, selection, model, modelSource, modelPath, modelCacheValidation, guideSourceMode, localGuidePath, remoteGuideRepository, remoteGuideRef, remoteGuidePath, replicas, tensorParallelSize, prefillReplicas, prefillTensorParallelSize, configurationInputErrors],
     );
 
     const requireSelectedCluster = async () => {
@@ -477,6 +592,12 @@ export default function OptimizationConfiguration({ onNavigate }) {
         model: model.trim(),
         modelSource,
         modelPath: modelSource === 'huggingface' ? '' : modelPath.trim(),
+        // `local-disk` Model Cache volumes patch a raw hostPath (modelPath above);
+        // `nfs`/`dynamic-pvc` volumes have no hostPath and instead patch a
+        // `persistentVolumeClaim` volume referencing the already-provisioned
+        // PVC -- see server/guidePlanning.ts.
+        modelStorageKind: modelSource === 'auto-cache' ? (selectedModelCacheVolume?.kind || '') : '',
+        modelPvcClaimName: modelSource === 'auto-cache' ? (selectedModelCacheVolume?.pvcName || '') : '',
         replicas: replicaCount,
         tensorParallelSize: tpCount,
         prefillReplicas: prefillReplicaCount,
@@ -516,6 +637,9 @@ export default function OptimizationConfiguration({ onNavigate }) {
             }
             if (modelSource === 'shared-path' && (!modelPath.startsWith('/') || modelPath.split('/').includes('..'))) {
                 throw new Error('Shared model path must be an absolute path available on every selected worker node');
+            }
+            if (modelSource === 'auto-cache' && modelCacheValidation.state !== 'ready') {
+                throw new Error(modelCacheValidation.message || 'Select a Model Cache storage volume that has this model ready before deploying');
             }
             const isPd = workload.guide === 'pd-disaggregation';
             const targetCluster = await requireSelectedCluster();
@@ -563,6 +687,10 @@ export default function OptimizationConfiguration({ onNavigate }) {
                         image, imageMode, buildSourceUrl,
                         modelSource,
                         mountPath: modelSource === 'huggingface' ? '' : modelPath.trim(),
+                        // The actual Deploy providers resolve this into a PVC mount
+                        // (any storage kind) via storage_mount.py::resolve_mount(),
+                        // taking priority over the hostPath-only mountPath above.
+                        storageVolumeId: modelSource === 'auto-cache' ? modelCacheVolumeId : '',
                     },
                 };
                 if (['pd-disaggregation', 'tiered-prefix-cache'].includes(workload.guide)) candidateConfig.guide_variant = deploymentVariant;
@@ -630,7 +758,11 @@ export default function OptimizationConfiguration({ onNavigate }) {
                 serving: { replicas: Number(replicas), tensor_parallel_size: Number(tensorParallelSize), max_model_len: Number(maxModelLen) },
                 prefill: isPd ? { replicas: Number(prefillReplicas), tensor_parallel_size: Number(prefillTensorParallelSize) } : null,
                 decode: { replicas: Number(replicas), tensor_parallel_size: Number(tensorParallelSize), max_model_len: Number(maxModelLen), max_num_seqs: Number(maxNumSeqs) },
-                runtime: { image, imageMode, buildSourceUrl, modelSource, mountPath: modelSource === 'huggingface' ? '' : modelPath.trim() },
+                runtime: {
+                    image, imageMode, buildSourceUrl, modelSource,
+                    mountPath: modelSource === 'huggingface' ? '' : modelPath.trim(),
+                    storageVolumeId: modelSource === 'auto-cache' ? modelCacheVolumeId : '',
+                },
             };
             const rendered = await renderConfiguration(candidateConfig, {
                 guide_ref: selection.guide,
@@ -876,10 +1008,31 @@ export default function OptimizationConfiguration({ onNavigate }) {
                     <input className={inputClass} value={deploymentName} placeholder="Optional display name"
                         onChange={(event) => setDeploymentName(event.target.value)} />
                 </div>
-                {modelSource !== 'huggingface' && <div className="sm:col-span-2">
-                    <span className={labelClass}>{modelSource === 'auto-cache' ? 'Shared Hugging Face cache root' : 'Exact shared model folder'}</span>
-                    <input className={inputClass} value={modelPath} placeholder={modelSource === 'auto-cache' ? '/mnt/data/huggingface-cache' : '/shared/models/Qwen3-32B'} onChange={(event) => setModelPath(event.target.value)} />
-                    <p className="mt-1 text-[10px] text-amber-300">{modelSource === 'auto-cache' ? 'Mounted at /model-cache and used as HF_HOME. Existing snapshots are loaded locally; missing public models are downloaded without a credential.' : 'This absolute path must contain a complete model on every eligible worker node. It is mounted read-only at /model-cache; no download is performed.'}</p>
+                {modelSource === 'shared-path' && <div className="sm:col-span-2">
+                    <span className={labelClass}>Exact shared model folder</span>
+                    <input className={inputClass} value={modelPath} placeholder="/shared/models/Qwen3-32B" onChange={(event) => setModelPath(event.target.value)} />
+                    <p className="mt-1 text-[10px] text-amber-300">This absolute path must contain a complete model on every eligible worker node. It is mounted read-only at /model-cache; no download is performed.</p>
+                </div>}
+                {modelSource === 'auto-cache' && <div className="sm:col-span-2">
+                    <span className={labelClass}>Model cache storage</span>
+                    <select className={inputClass} value={modelCacheVolumeId} disabled={modelCacheVolumesLoading || !modelCacheVolumes.length}
+                        onChange={(event) => setModelCacheVolumeId(event.target.value)}>
+                        {!modelCacheVolumes.length && <option value="">{modelCacheVolumesLoading ? 'Loading storage volumes…' : 'No Model Cache storage volume registered for this cluster'}</option>}
+                        {modelCacheVolumes.map((volume) => (
+                            <option key={volume.id} value={volume.id}>{volume.name} ({volume.kind}: {volume.localDisk?.hostPath || (volume.nfs ? `${volume.nfs.server}:${volume.nfs.path}` : volume.dynamicPvc ? volume.dynamicPvc.storageClass : volume.id)})</option>
+                        ))}
+                    </select>
+                    <p className="mt-1 text-[10px] text-amber-300">Mounted at /model-cache and used as HF_HOME. Only registered, ready Model Cache storage volumes are listed.</p>
+                    {modelCacheVolumesError && <p className="mt-1 text-[10px] text-rose-400">{modelCacheVolumesError}</p>}
+                    {modelCacheEntriesError && <p className="mt-1 text-[10px] text-rose-400">{modelCacheEntriesError}</p>}
+                    {modelCacheValidation.state === 'missing' && (
+                        <p className="mt-1 text-[10px] text-rose-400">
+                            {modelCacheValidation.message} <button type="button" className="underline" onClick={() => onNavigate?.('model-cache')}>Open Model Cache</button>
+                        </p>
+                    )}
+                    {modelCacheValidation.state === 'no-volume' && !modelCacheVolumesLoading && (
+                        <p className="mt-1 text-[10px] text-rose-400">{modelCacheValidation.message}</p>
+                    )}
                 </div>}
                 <div>
                     <span className={labelClass}>Image mode</span>
