@@ -676,9 +676,9 @@ def _annotate_node_usage(
         vram_total = int(vram.get("totalBytes") or fallback_vram_by_node.get(node_name) or 0)
         annotated.append({
             **node,
-            "cpuUsagePercent": _usage_percent(usage.get("cpuMillicores"), (node.get("cpu") or 0) * 1000)
-            if usage.get("cpuMillicores") is not None
-            else node_cpu.get(node_name),
+            "cpuUsagePercent": node_cpu.get(node_name)
+            if node_cpu.get(node_name) is not None
+            else _usage_percent(usage.get("cpuMillicores"), (node.get("cpu") or 0) * 1000),
             "memoryUsagePercent": node_memory.get(node_name)
             if node_memory.get(node_name) is not None
             else _usage_percent(usage.get("memoryBytes"), node.get("memoryBytes") or 0),
@@ -817,7 +817,7 @@ def _hardware_summary(
         if used_memory_bytes is not None and memory_bytes > 0:
             memory_usage_percent = round(min(100.0, max(0.0, float(used_memory_bytes) / memory_bytes * 100)), 1)
     prometheus_metrics = prometheus_metrics or {}
-    if cpu_usage_percent is None and prometheus_metrics.get("cpuUsagePercent") is not None:
+    if prometheus_metrics.get("cpuUsagePercent") is not None:
         cpu_usage_percent = round(min(100.0, max(0.0, float(prometheus_metrics["cpuUsagePercent"]))), 1)
     if prometheus_metrics.get("memoryUsagePercent") is not None:
         memory_usage_percent = round(min(100.0, max(0.0, float(prometheus_metrics["memoryUsagePercent"]))), 1)
