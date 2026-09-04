@@ -18,6 +18,7 @@ import { MultiSelectDropdown } from './common/MultiSelectDropdown';
 const PREFILL_KEY = 'prism_evaluate_prefill_workloads';
 const ARTIFACT_KEY = 'prism_evaluate_configuration_artifact';
 const INTENT_KEY = 'prism_evaluate_pending_intent';
+const MODEL_MARKET_DRAFT_KEY = 'prism_model_market_draft';
 
 const inputClass =
     'mt-1 h-9 w-full border border-slate-700 bg-slate-950 px-2 text-xs text-slate-100 outline-none focus:border-cyan-500';
@@ -124,6 +125,16 @@ async function resolveClusterSession(clusterId) {
 }
 
 export default function OptimizationConfiguration({ onNavigate }) {
+    const [modelMarketDraft] = useState(() => {
+        try {
+            const draft = JSON.parse(sessionStorage.getItem(MODEL_MARKET_DRAFT_KEY) || 'null');
+            sessionStorage.removeItem(MODEL_MARKET_DRAFT_KEY);
+            return draft;
+        } catch {
+            sessionStorage.removeItem(MODEL_MARKET_DRAFT_KEY);
+            return null;
+        }
+    });
     const [clusters, setClusters] = useState([]);
     const [clustersLoading, setClustersLoading] = useState(true);
     const [clusterSessionLoading, setClusterSessionLoading] = useState(false);
@@ -140,6 +151,7 @@ export default function OptimizationConfiguration({ onNavigate }) {
     const [model, setModel] = useState('Qwen/Qwen3-0.6B');
     const [modelSource, setModelSource] = useState('auto-cache');
     const [modelPath, setModelPath] = useState('/mnt/data/huggingface-cache');
+    const [deploymentName, setDeploymentName] = useState('');
 
     // Guide-based state.
     const [catalog, setCatalog] = useState(null);
@@ -193,6 +205,25 @@ export default function OptimizationConfiguration({ onNavigate }) {
             return null;
         }
     });
+    useEffect(() => {
+        if (!modelMarketDraft) return;
+        const parsedReplicas = Number(modelMarketDraft.replicas);
+        const parsedTp = Number(modelMarketDraft.tp);
+        setModel(modelMarketDraft.model || 'Qwen/Qwen3-0.6B');
+        setDeploymentName(modelMarketDraft.deployName || '');
+        setModelSource('auto-cache');
+        setModelPath('/mnt/data/huggingface-cache');
+        setSelectedClusterId(modelMarketDraft.cluster || '');
+        if (Number.isInteger(parsedReplicas) && parsedReplicas > 0) {
+            setReplicas(parsedReplicas);
+            setReplicaVariants(String(parsedReplicas));
+        }
+        if (Number.isInteger(parsedTp) && parsedTp > 0) {
+            setTensorParallelSize(parsedTp);
+            setTensorParallelVariants(String(parsedTp));
+        }
+        setMaxModelLen(modelMarketDraft.model?.includes('deepseek') ? 8192 : 4096);
+    }, [modelMarketDraft]);
     useEffect(() => {
         let active = true;
         setClustersLoading(true);
@@ -547,6 +578,7 @@ export default function OptimizationConfiguration({ onNavigate }) {
                         connection: targetCluster.transport,
                     },
                     deployment: variantPlan.deployment,
+                    deploymentName: deploymentName.trim() || undefined,
                     modelSecret: {
                         mode: 'none',
                     },
@@ -838,6 +870,11 @@ export default function OptimizationConfiguration({ onNavigate }) {
                     <span className={labelClass}>{modelSource === 'shared-path' ? 'Served model name' : 'Model ID'}</span>
                     <input className={inputClass} value={model} placeholder="Organization/model-name"
                         onChange={(event) => setModel(event.target.value)} />
+                </div>
+                <div className="sm:col-span-2">
+                    <span className={labelClass}>Deployment name</span>
+                    <input className={inputClass} value={deploymentName} placeholder="Optional display name"
+                        onChange={(event) => setDeploymentName(event.target.value)} />
                 </div>
                 {modelSource !== 'huggingface' && <div className="sm:col-span-2">
                     <span className={labelClass}>{modelSource === 'auto-cache' ? 'Shared Hugging Face cache root' : 'Exact shared model folder'}</span>

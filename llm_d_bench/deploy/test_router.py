@@ -2,16 +2,206 @@
 
 import asyncio
 import importlib
+import os
 from datetime import UTC, datetime
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
 
 from llm_d_bench.deploy.contracts import DeploymentCaseStatus, DeploymentStatus
+from llm_d_bench.deploy.standard_kubernetes_service import (
+    StandardKubernetesServiceRequest,
+    build_standard_kubernetes_service_configuration,
+)
 
 router = importlib.import_module("llm_d_bench.deploy.router")
 executions = importlib.import_module("llm_d_bench.deploy.executions")
+
+
+def test_standard_kubernetes_service_configuration_is_an_immutable_baseline_artifact():
+    request = StandardKubernetesServiceRequest(
+        model="Qwen/Qwen3-8B",
+        deployment_name="qwen3-8b-20260904",
+        cluster_session_id="a" * 36,
+        replicas=2,
+        tensor_parallel_size=4,
+        storage_type="local-cache",
+        model_cache_path="/home/user/.cache",
+        max_model_len=8192,
+        gpu_memory_utilization=0.85,
+        max_num_seqs=128,
+        max_num_batched_tokens=4096,
+        enable_prefix_caching=False,
+        enforce_eager=True,
+        use_cluster_proxy=True,
+        http_proxy="http://proxy.example:911",
+        https_proxy="http://proxy.example:911",
+        no_proxy="localhost,.svc",
+    )
+
+    configuration = build_standard_kubernetes_service_configuration(request)
+
+    assert configuration.provider_ref == "baseline-vllm"
+    assert configuration.type == "baseline"
+    assert configuration.content["model"] == {"name": "Qwen/Qwen3-8B"}
+    assert configuration.content["decode"] == {
+        "replicaCount": 2,
+        "tensorParallelSize": 4,
+        "maxModelLen": 8192,
+    }
+    assert configuration.content["runtime"] == {
+        "image": "ghcr.io/llm-d/llm-d-xpu:v0.9.0",
+        "imageMode": "pull-existing",
+        "modelSource": "auto-cache",
+        "mountPath": "/home/user/.cache",
+        "environment": {
+            "HTTP_PROXY": "http://proxy.example:911",
+            "HTTPS_PROXY": "http://proxy.example:911",
+            "NO_PROXY": "localhost,.svc,127.0.0.1,.cluster.local",
+        },
+    }
+    assert configuration.provenance["deployment_name"] == "qwen3-8b-20260904"
+    assert {item["name"]: item["value"] for item in configuration.content["customParameters"]} == {
+        "gpu-memory-utilization": "0.85",
+        "enable-prefix-caching": "false",
+        "max-num-seqs": "128",
+        "max-num-batched-tokens": "4096",
+        "enforce-eager": "true",
+    }
+
+
+def test_standard_kubernetes_service_run_keeps_the_requested_name_in_run_provenance(monkeypatch):
+    captured = {}
+
+    async def start_run(request):
+        captured["request"] = request
+        return request
+
+    monkeypatch.setattr(router.deployment_run_manager, "start_run", start_run)
+    request = StandardKubernetesServiceRequest(
+        model="Qwen/Qwen3-0.6B",
+        deployment_name="qwen3-standard",
+        cluster_session_id="a" * 36,
+        replicas=1,
+        tensor_parallel_size=1,
+    )
+
+    asyncio.run(router.create_standard_kubernetes_service_run(request))
+
+    assert captured["request"].provenance["deployment_name"] == "qwen3-standard"
+
+
+def test_baseline_vllm_renders_boolean_arguments_as_cli_flags():
+    from llm_d_bench.deploy.providers.baseline_vllm import BaselineVllmAdapter
+
+    resources = BaselineVllmAdapter._resources({
+        "model": "Qwen/Qwen3-0.6B",
+        "image": "ghcr.io/llm-d/llm-d-xpu:v0.9.0",
+        "replicas": 1,
+        "tensor_parallel_size": 1,
+        "max_model_len": 4096,
+        "mount_path": "",
+        "pvc_name": "",
+        "model_source": "huggingface",
+        "environment": {},
+        "custom_parameters": [
+            {"target": "decode", "kind": "argument", "name": "enable-prefix-caching", "value": "true"},
+            {"target": "decode", "kind": "argument", "name": "enforce-eager", "value": "false"},
+            {"target": "decode", "kind": "argument", "name": "max-num-seqs", "value": "256"},
+        ],
+    })
+
+    args = resources[1]["spec"]["template"]["spec"]["containers"][0]["args"]
+    assert "--enable-prefix-caching" in args
+    assert "--no-enforce-eager" in args
+    assert "--max-num-seqs=256" in args
+    assert not any(argument.startswith("--enable-prefix-caching=") for argument in args)
+
+
+def test_baseline_vllm_accepts_the_standard_model_market_namespace():
+    from llm_d_bench.deploy.providers.baseline_vllm import BaselineVllmAdapter
+
+    adapter = BaselineVllmAdapter(None, "llmd-", 900, None)
+
+    assert adapter._namespace({"namespace": "standard-4-1-20260904081451502388"}) == "standard-4-1-20260904081451502388"
+
+
+def test_standard_kubernetes_service_configuration_uses_named_pvc_for_model_cache():
+    request = StandardKubernetesServiceRequest(
+        model="Qwen/Qwen3-0.6B",
+        deployment_name="qwen3-pvc",
+        cluster_session_id="a" * 36,
+        replicas=1,
+        tensor_parallel_size=1,
+        storage_type="pvc",
+        pvc_name="shared-model-cache",
+    )
+
+    configuration = build_standard_kubernetes_service_configuration(request)
+
+    assert configuration.content["runtime"]["pvcName"] == "shared-model-cache"
+    assert "mountPath" not in configuration.content["runtime"]
+
+
+def test_standard_kubernetes_service_configuration_accepts_empty_pvc_name_for_local_cache():
+    request = StandardKubernetesServiceRequest(
+        model="Qwen/Qwen3-0.6B",
+        deployment_name="qwen3-local-cache",
+        cluster_session_id="a" * 36,
+        replicas=1,
+        tensor_parallel_size=1,
+        storage_type="local-cache",
+        pvc_name="",
+    )
+
+    configuration = build_standard_kubernetes_service_configuration(request)
+
+    assert configuration.content["runtime"]["mountPath"] == str(Path.home() / ".cache")
+
+
+def test_baseline_vllm_renders_model_cache_pvc():
+    from llm_d_bench.deploy.providers.baseline_vllm import BaselineVllmAdapter
+
+    resources = BaselineVllmAdapter._resources({
+        "model": "Qwen/Qwen3-0.6B",
+        "image": "ghcr.io/llm-d/llm-d-xpu:v0.9.0",
+        "replicas": 1,
+        "tensor_parallel_size": 1,
+        "max_model_len": 4096,
+        "mount_path": "",
+        "pvc_name": "shared-model-cache",
+        "model_source": "auto-cache",
+        "environment": {},
+        "custom_parameters": [],
+    })
+
+    pod_spec = resources[1]["spec"]["template"]["spec"]
+    assert pod_spec["volumes"] == [
+        {"name": "model-cache", "persistentVolumeClaim": {"claimName": "shared-model-cache"}}
+    ]
+
+
+def test_standard_kubernetes_service_configuration_inherits_backend_proxy(monkeypatch):
+    monkeypatch.setenv("HTTP_PROXY", "http://proxy.example:911")
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example:911")
+    monkeypatch.setenv("NO_PROXY", "internal.example")
+    request = StandardKubernetesServiceRequest(
+        model="Qwen/Qwen3-0.6B",
+        deployment_name="qwen3-0.6b-20260904",
+        cluster_session_id="a" * 36,
+        replicas=1,
+        tensor_parallel_size=1,
+    )
+
+    configuration = build_standard_kubernetes_service_configuration(request)
+
+    assert configuration.content["runtime"]["environment"] == {
+        "HTTP_PROXY": "http://proxy.example:911",
+        "HTTPS_PROXY": "http://proxy.example:911",
+        "NO_PROXY": "internal.example,localhost,127.0.0.1,.svc,.cluster.local",
+    }
 
 
 @pytest.mark.asyncio
@@ -110,7 +300,7 @@ async def test_list_ready_executions_is_side_effect_free_and_filtered(monkeypatc
         "display_name": "",
         "description": "",
         "model": "Qwen",
-        "backend": "vllm",
+        "backend": "vLLM",
         "guide": "optimized-baseline",
         "endpoint": "http://execution-ready.namespace.svc:8000",
         "forwarded_endpoint": None,

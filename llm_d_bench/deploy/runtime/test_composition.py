@@ -14,6 +14,7 @@ from llm_d_bench.deploy.runtime.composition import (
     RuntimeEnvironment,
     _build_precise_prefix_cache_routing_provider,
     _build_tiered_prefix_cache_provider,
+    build_namespace_factory,
 )
 
 
@@ -130,6 +131,23 @@ def test_registered_guide_allows_idempotent_namespace_cleanup(tmp_path: Path):
         "kubectl", "delete", "namespace", namespace,
         "--wait=false", "--ignore-not-found=true",
     ])
+
+
+def test_namespace_factory_uses_the_request_policy_prefix():
+    request = type("Request", (), {
+        "provenance": {"guide_id": "baseline-vllm"},
+        "deployment_policy": type("Policy", (), {
+            "value": {"namespace_policy": {"prefix": "standard-"}},
+        })(),
+        "configuration_artifacts": [type("Artifact", (), {
+            "content": '{"decode":{"replicaCount":2,"tensorParallelSize":4}}',
+        })()],
+    })()
+
+    namespace = build_namespace_factory("llmd-")(request)
+
+    assert namespace.startswith("standard-2-4-")
+    assert not namespace.startswith("llmd-")
 
 
 @pytest.mark.parametrize("command_tail", [

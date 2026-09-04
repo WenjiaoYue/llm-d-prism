@@ -66,6 +66,7 @@ const MENU_GROUPS = [
         title: "Services",
         optimization: true,
         items: [
+            { id: 'model-market', label: 'Model market', icon: Database, view: 'model-market', iconColor: 'text-white' },
             { id: 'optimization-deployments', label: 'Deployments', icon: Rocket, view: 'optimization-deployments', iconColor: 'text-white' },
             { id: 'optimization-evaluate', label: 'Evaluation', icon: Gauge, view: 'optimization-evaluate', iconColor: 'text-white' },
             { id: 'optimization-simulate', label: 'Simulation', icon: Rewind, view: 'optimization-simulate', iconColor: 'text-white' }

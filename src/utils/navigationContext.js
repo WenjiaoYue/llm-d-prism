@@ -4,6 +4,7 @@ export const OPTIMIZATION_VIEWS = new Set([
   'optimization-explore',
   'optimization-deploy',
   'optimization-simulate',
+  'model-market',
 ]);
 
 const VIEW_ALIASES = {

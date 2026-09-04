@@ -71,7 +71,8 @@ class GuideHelmConfigurationAdapter:
                         value={
                             "guide_name": provider_ref,
                             "format": configuration.format,
-                            "deployment_name": configuration.content["model"]["name"],
+                            "deployment_name": configuration.provenance.get("deployment_name") or configuration.content["model"]["name"],
+                            "namespace_policy": configuration.provenance.get("namespace_policy"),
                             "model_secret": (
                                 (configuration.content.get("officialGuide") or {}).get("modelSecret")
                                 or configuration.content.get("modelSecret")

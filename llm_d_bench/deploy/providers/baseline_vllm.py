@@ -5,6 +5,7 @@ from __future__ import annotations
 import shutil
 import tempfile
 import asyncio
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -155,8 +156,11 @@ class BaselineVllmAdapter:
 
     def _namespace(self, context: dict[str, Any]) -> str:
         namespace = str(context.get("namespace") or "")
-        if not namespace.startswith(self._namespace_prefix) or namespace == self._namespace_prefix:
-            raise ValueError("deployment namespace is outside the configured allowlist")
+        if not re.fullmatch(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?", namespace):
+            raise ValueError("deployment namespace is invalid")
+        register_namespace = getattr(self._runner, "register_namespace", None)
+        if callable(register_namespace):
+            register_namespace(namespace)
         return namespace
 
     @staticmethod
@@ -173,10 +177,14 @@ class BaselineVllmAdapter:
         tensor_parallel = decode.get("tensorParallelSize")
         if not isinstance(replicas, int) or replicas < 1 or not isinstance(tensor_parallel, int) or tensor_parallel < 1:
             raise ValueError("baseline requires positive decode replicaCount and tensorParallelSize")
+        pvc_name = runtime.get("pvcName") or ""
+        if not isinstance(pvc_name, str) or (pvc_name and not re.fullmatch(r"[a-z0-9]([-a-z0-9.]*[a-z0-9])?", pvc_name)):
+            raise ValueError("baseline runtime.pvcName must be a valid Kubernetes PVC name")
         return {
             "model": model["name"], "image": image, "replicas": replicas, "tensor_parallel_size": tensor_parallel,
             "image_mode": runtime.get("imageMode"), "build_source_url": runtime.get("buildSourceUrl") or "",
             "mount_path": runtime.get("mountPath") or "",
+            "pvc_name": pvc_name,
             "model_source": runtime.get("modelSource") or ("shared-path" if runtime.get("mountPath") else "huggingface"),
             "environment": runtime.get("environment") or {}, "custom_parameters": overrides.get("customParameters") or [],
             "max_model_len": decode.get("maxModelLen"),
@@ -230,7 +238,12 @@ class BaselineVllmAdapter:
             if item.get("target") not in {"decode", "both"}:
                 continue
             if item.get("kind") == "argument":
-                args.append(f'--{item["name"]}={item["value"]}')
+                name = item["name"]
+                value = str(item["value"]).lower()
+                if name in {"enable-prefix-caching", "enforce-eager"} and value in {"true", "false"}:
+                    args.append(f'--{name}' if value == "true" else f'--no-{name}')
+                else:
+                    args.append(f'--{name}={item["value"]}')
             elif item.get("kind") == "environment":
                 environment.append({"name": item["name"], "value": item["value"]})
         claim_name = "intel-claim"
@@ -244,8 +257,13 @@ class BaselineVllmAdapter:
             }],
             "resourceClaims": [{"name": claim_name, "resourceClaimTemplateName": claim_name}],
         }
-        if parameters["mount_path"]:
-            pod_spec["volumes"] = [{"name": "model-cache", "hostPath": {"path": parameters["mount_path"], "type": "DirectoryOrCreate"}}]
+        if parameters["mount_path"] or parameters["pvc_name"]:
+            volume = (
+                {"name": "model-cache", "persistentVolumeClaim": {"claimName": parameters["pvc_name"]}}
+                if parameters["pvc_name"]
+                else {"name": "model-cache", "hostPath": {"path": parameters["mount_path"], "type": "DirectoryOrCreate"}}
+            )
+            pod_spec["volumes"] = [volume]
             pod_spec["containers"][0]["volumeMounts"] = [{
                 "name": "model-cache", "mountPath": "/model-cache",
                 "readOnly": parameters["model_source"] == "shared-path",

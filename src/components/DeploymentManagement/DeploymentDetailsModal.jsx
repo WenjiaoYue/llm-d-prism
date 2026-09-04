@@ -26,7 +26,7 @@ export function DeploymentDetailsModal({ deployment, clusterNameById = {}, onClo
                     <span className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider ${statusTone(deployment.status)}`}>
                         {statusLabel(deployment.status)}
                     </span>
-                    <span className="font-mono text-[11px] text-slate-500">{deployment.execution_id}</span>
+                    <span className="font-mono text-[11px] text-slate-500">{deployment.pending ? 'Execution pending' : deployment.execution_id}</span>
                 </div>
 
                 <div>
@@ -52,7 +52,9 @@ export function DeploymentDetailsModal({ deployment, clusterNameById = {}, onClo
                 </dl>
 
                 <p className="rounded-lg border border-slate-800/60 bg-slate-900/40 px-3 py-2 text-[11px] text-slate-500">
-                    Runtime configuration is immutable. Model, namespace, image, topology, endpoint, and cluster cannot be edited here.
+                    {deployment.pending
+                        ? 'Prism is rendering the deployment and creating its execution record. This row refreshes automatically once the Kubernetes execution is available.'
+                        : 'Runtime configuration is immutable. Model, namespace, image, topology, endpoint, and cluster cannot be edited here.'}
                 </p>
             </div>
         </Modal>

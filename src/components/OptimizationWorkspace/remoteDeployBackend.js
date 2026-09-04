@@ -172,6 +172,36 @@ export async function searchLocalDeploymentRuns(query) {
     return payload;
 }
 
+export function pendingDeploymentExecutions(runs, executionIds = new Set()) {
+    return runs.flatMap((run) => (run.cases || [])
+        .filter((deploymentCase) => !deploymentCase.execution_id && !executionIds.has(deploymentCase.execution_id))
+        .map((deploymentCase) => {
+            const configuration = run.source_configurations?.[deploymentCase.source_configuration_ordinal] || {};
+            const content = configuration.content || {};
+            const decode = content.decode || content.serving || {};
+            const provenance = deploymentCase.create_request?.provenance || run.provenance || {};
+            return {
+                execution_id: `pending:${run.id}:${deploymentCase.id}`,
+                pending: true,
+                status: deploymentCase.status || run.status || 'queued',
+                cluster_id: provenance.cluster_server_id || run.provenance?.cluster_server_id || null,
+                cluster_session_id: provenance.cluster_session_id || run.provenance?.cluster_session_id || null,
+                name: provenance.deployment_name || provenance.model_market?.deployment_name || content.model?.name || 'Deployment',
+                display_name: provenance.deployment_name || provenance.model_market?.deployment_name || '',
+                description: deploymentCase.failure?.detail || 'Preparing deployment',
+                model: content.model?.name || null,
+                backend: 'vLLM',
+                guide: deploymentCase.provider_ref || configuration.provider_ref || null,
+                replicas: decode.replicaCount ?? null,
+                tensor_parallel_size: decode.tensorParallelSize ?? null,
+                image: content.runtime?.image || null,
+                preserve_deployment: false,
+                created_at: run.created_at,
+                updated_at: run.started_at || run.created_at,
+            };
+        }));
+}
+
 export function fetchHostFingerprint(target) {
     return post('/api/remote-deploy/fingerprint', { target });
 }
