@@ -115,6 +115,16 @@ def test_hardware_summary_prefers_prometheus_gpu_and_vram_metrics():
     assert hardware["vramUsagePercent"] == 55.5
 
 
+def test_hardware_summary_prefers_free_style_prometheus_memory_usage():
+    hardware = service._hardware_summary(
+        [{"name": "node-a", "cpu": 16, "memoryBytes": 64 * 1024**3, "gpuCount": 0, "gpu": False}],
+        node_usage={"memoryBytes": 16 * 1024**3},
+        prometheus_metrics={"memoryUsagePercent": 6.25},
+    )
+
+    assert hardware["memoryUsagePercent"] == 6.2
+
+
 def test_resource_slice_gpu_vram_bytes():
     assert service._resource_slice_gpu_vram_bytes([_memory_slice("node-a", "48Gi", "512Mi")]) == int(48.5 * 1024**3)
 
@@ -207,6 +217,18 @@ def test_annotate_node_usage_falls_back_to_prometheus_cpu_and_memory_when_metric
 
     assert annotated[0]["cpuUsagePercent"] == 38.4
     assert annotated[0]["memoryUsagePercent"] == 21.2
+
+
+def test_annotate_node_usage_prefers_free_style_prometheus_memory_usage():
+    nodes = [{"name": "worker-a", "cpu": 8, "memoryBytes": 32 * 1024**3, "gpuCount": 0, "gpu": False}]
+
+    annotated = service._annotate_node_usage(
+        nodes,
+        {"worker-a": {"memoryBytes": 8 * 1024**3}},
+        {"nodeMemory": {"worker-a": 6.2}},
+    )
+
+    assert annotated[0]["memoryUsagePercent"] == 6.2
 
 
 def test_annotate_node_usage_adds_per_worker_utilization():
