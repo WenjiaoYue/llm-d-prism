@@ -778,7 +778,7 @@ export default function OptimizationConfiguration({ onNavigate }) {
                     </div>
                     <div className="flex gap-2">
                         <button type="button" onClick={() => setClusterReloadToken((value) => value + 1)} disabled={clustersLoading} className="border border-slate-700 px-3 py-1.5 text-xs text-slate-300 disabled:opacity-50">Refresh</button>
-                        <button type="button" onClick={() => onNavigate('optimization-cluster')} className="border border-slate-700 px-3 py-1.5 text-xs text-slate-300">Manage clusters</button>
+                        <button type="button" onClick={() => onNavigate('clusters')} className="border border-slate-700 px-3 py-1.5 text-xs text-slate-300">Manage clusters</button>
                     </div>
                 </div>
                 {clustersLoading ? (
@@ -810,7 +810,7 @@ export default function OptimizationConfiguration({ onNavigate }) {
                     <div className="mt-3 border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-200">{clusterError}</div>
                 )}
                 {!clustersLoading && !clusterError && clusters.length === 0 && (
-                    <div className="mt-3 border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-100">No created clusters are available. Create one in Cluster overview first.</div>
+                    <div className="mt-3 border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-100">No created clusters are available. Create one in Cluster first.</div>
                 )}
                 {clusterSessionLoading && (
                     <div className="mt-3 flex items-center gap-2 border border-cyan-500/20 bg-cyan-500/5 p-3 text-xs text-cyan-200">

@@ -12,18 +12,44 @@ cluster, endpoints, serving metadata).
 
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import dataclass
 from typing import Any
 
 from llm_d_bench.deploy.application import deployment_run_manager
-from llm_d_bench.deploy.contracts import DeploymentStatus
+from llm_d_bench.deploy.contracts import (
+    DeploymentMetadata,
+    DeploymentMetadataUpdateRequest,
+    DeploymentStatus,
+)
+from llm_d_bench.deploy.runtime.composition import RuntimeConfigurationError
+from llm_d_bench.deploy.usage import active_usage_reason
 
 _store = deployment_run_manager.store
+# Serializes user-driven mutations of one deployment so a metadata edit and a
+# delete never interleave their read-modify-write cycles.
+_execution_locks: dict[str, asyncio.Lock] = {}
 
 
 class DeploymentExecutionNotFoundError(Exception):
     """Raised when no deployment execution matches the requested id."""
+
+
+class DeploymentExecutionConflictError(Exception):
+    """Raised when a deployment cannot be changed in its current state."""
+
+    def __init__(self, message: str, code: str = "deployment_conflict") -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def _execution_lock(execution_id: str) -> asyncio.Lock:
+    lock = _execution_locks.get(execution_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _execution_locks[execution_id] = lock
+    return lock
 
 
 @dataclass(frozen=True)
@@ -42,6 +68,8 @@ class DeploymentExecutionContext:
     cluster_session_id: str | None
     namespace: str | None
     name: str | None
+    display_name: str
+    description: str
     model: str | None
     backend: str | None
     guide: str | None
@@ -52,6 +80,7 @@ class DeploymentExecutionContext:
     image: str | None
     preserve_deployment: bool
     created_at: Any
+    updated_at: Any = None
 
     def api_payload(self) -> dict[str, Any]:
         """Project the execution for HTTP clients without leaking run/case ids."""
@@ -63,6 +92,8 @@ class DeploymentExecutionContext:
             "cluster_session_id": self.cluster_session_id,
             "namespace": self.namespace,
             "name": self.name,
+            "display_name": self.display_name,
+            "description": self.description,
             "model": self.model,
             "backend": self.backend,
             "guide": self.guide,
@@ -73,7 +104,30 @@ class DeploymentExecutionContext:
             "image": self.image,
             "preserve_deployment": self.preserve_deployment,
             "created_at": created_at.isoformat() if hasattr(created_at, "isoformat") else created_at,
+            "updated_at": _isoformat(self.updated_at),
         }
+
+    def search_haystack(self) -> str:
+        """Lower-cased text a deployment can be searched by."""
+        return " ".join(
+            value.lower()
+            for value in (
+                self.execution_id,
+                self.display_name,
+                self.description,
+                self.name,
+                self.model,
+                self.namespace,
+                self.guide,
+                self.backend,
+                self.status,
+            )
+            if value
+        )
+
+
+def _isoformat(value: Any) -> Any:
+    return value.isoformat() if hasattr(value, "isoformat") else value
 
 
 def serving_metadata(case, execution) -> dict[str, Any]:
@@ -116,6 +170,7 @@ def serving_metadata(case, execution) -> dict[str, Any]:
 
 def _context(run, case, execution) -> DeploymentExecutionContext:
     serving = serving_metadata(case, execution)
+    metadata = getattr(execution, "metadata", None) or DeploymentMetadata()
     return DeploymentExecutionContext(
         execution_id=execution.execution_id,
         run_id=run.id,
@@ -125,6 +180,8 @@ def _context(run, case, execution) -> DeploymentExecutionContext:
         cluster_session_id=_optional_str(execution.provenance.get("cluster_session_id")),
         namespace=execution.namespace,
         name=serving["name"],
+        display_name=metadata.display_name,
+        description=metadata.description,
         model=serving["model_name"],
         backend=serving["backend"],
         guide=serving["guide"],
@@ -135,6 +192,7 @@ def _context(run, case, execution) -> DeploymentExecutionContext:
         image=serving["image"],
         preserve_deployment=bool(execution.provenance.get("preserve_deployment")),
         created_at=getattr(execution, "created_at", None) or getattr(run, "created_at", None),
+        updated_at=getattr(execution, "updated_at", None),
     )
 
 
@@ -145,9 +203,16 @@ def _optional_str(value: object | None) -> str | None:
 def list_execution_contexts(
     *,
     status: DeploymentStatus | None = None,
+    statuses: list[DeploymentStatus] | None = None,
     cluster_id: str = "",
+    query: str = "",
+    limit: int | None = None,
 ) -> list[DeploymentExecutionContext]:
     """List deployment executions without creating endpoint port-forwards."""
+    wanted = {item for item in (statuses or []) if item is not None}
+    if status is not None:
+        wanted.add(status)
+    needle = query.strip().lower()
     contexts: list[DeploymentExecutionContext] = []
     for run in reversed(_store.list_runs()):
         if cluster_id and str(run.provenance.get("cluster_server_id") or "") != cluster_id:
@@ -156,11 +221,15 @@ def list_execution_contexts(
             if not case.execution_id:
                 continue
             execution = _store.get_execution(case.execution_id)
-            if execution is None or (status is not None and execution.status != status):
+            if execution is None or (wanted and execution.status not in wanted):
                 continue
-            contexts.append(_context(run, case, execution))
+            context = _context(run, case, execution)
+            if needle and needle not in context.search_haystack():
+                continue
+            contexts.append(context)
+    contexts.sort(key=lambda context: context.execution_id)
     contexts.sort(key=lambda context: str(context.created_at or ""), reverse=True)
-    return contexts
+    return contexts[:limit] if limit is not None else contexts
 
 
 def find_execution_context(execution_id: str) -> DeploymentExecutionContext | None:
@@ -198,6 +267,48 @@ def get_execution_context(execution_id: str) -> DeploymentExecutionContext:
     if context is None:
         raise DeploymentExecutionNotFoundError(f"deployment execution not found: {execution_id}")
     return context
+
+
+async def update_execution_metadata(
+    execution_id: str, request: DeploymentMetadataUpdateRequest
+) -> DeploymentExecutionContext:
+    """Edit only a deployment's descriptive metadata.
+
+    Runtime facts (model, namespace, image, topology, endpoint, cluster, status)
+    are produced by Deploy and stay immutable here.
+    """
+    async with _execution_lock(execution_id):
+        get_execution_context(execution_id)
+        _store.update_execution_metadata(execution_id, request)
+        return get_execution_context(execution_id)
+
+
+async def delete_execution(execution_id: str, *, delete_namespace: bool = True) -> None:
+    """Remove a deployment's Prism records, optionally cleaning its cluster resources first.
+
+    A deployment still used by another module is never destroyed, and cleanup
+    failures keep the records so the delete can be retried. When
+    ``delete_namespace`` is false, the Kubernetes namespace and its workloads
+    are left running and only Prism's own records are dropped.
+    """
+    async with _execution_lock(execution_id):
+        context = get_execution_context(execution_id)
+        reason = active_usage_reason(execution_id)
+        if reason:
+            raise DeploymentExecutionConflictError(reason, code="deployment_in_use")
+        try:
+            worker = deployment_run_manager.worker_for_run(context.run_id)
+            await worker.delete_case_execution(
+                context.run_id, context.case_id, delete_namespace=delete_namespace
+            )
+        except RuntimeConfigurationError as error:
+            raise DeploymentExecutionConflictError(
+                f"deployment runtime is unavailable, so cluster resources cannot be cleaned: {error}",
+                code="deployment_runtime_unavailable",
+            ) from error
+        except ValueError as error:
+            raise DeploymentExecutionConflictError(str(error)) from error
+    _execution_locks.pop(execution_id, None)
 
 
 async def ensure_execution_endpoint(execution_id: str):

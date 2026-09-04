@@ -1056,7 +1056,7 @@ export function OptimizationOverview({ onNavigateBack, onNavigate, onToggleMobil
                     <div className="text-sm text-slate-300 space-y-1">
                         <p className="font-semibold text-amber-300">Prototype — backend is mocked</p>
                         <p className="text-slate-400">
-                            Define → source candidates → deploy → Benchmark → analyze Benchmark data. Simulation is available from Optimization / Simulate & TCO.
+                            Define → source candidates → deploy → Benchmark → analyze Benchmark data. Simulation is available from Services / Simulation.
                             Missing backends are stubbed in <code className="text-slate-300 font-mono text-xs">mockBackend.js</code>;
                             hover a stage tag to see the real backend it stands in for.
                         </p>

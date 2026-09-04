@@ -244,6 +244,44 @@ class DeploymentRunWorker:
             await self.clean_case(run_id, case.id)
         self._store.delete_run(run_id)
 
+    async def delete_case_execution(self, run_id: str, case_id: str, *, delete_namespace: bool = True) -> None:
+        """Optionally clean one deployment's cluster resources, then drop its records.
+
+        When ``delete_namespace`` is true, cluster cleanup happens first: a
+        persisted record is the only handle Prism keeps on a live namespace,
+        so it is removed after the resources it points at are gone, never
+        before. When false, the namespace and its workloads are left running
+        and only Prism's own records are dropped.
+        """
+        run = self._store.get_run(run_id)
+        case = self._store.get_case(run_id, case_id)
+        if run is None or case is None:
+            raise ValueError("deployment case not found")
+        if run.status in {
+            DeploymentRunStatus.QUEUED,
+            DeploymentRunStatus.RUNNING,
+            DeploymentRunStatus.CANCELLING,
+        }:
+            raise ValueError(
+                "deployment is still being created; cancel or wait for the deployment before deleting it"
+            )
+        cleaned_statuses = {DeploymentCaseStatus.CLEANED, DeploymentCaseStatus.CLEANED_UP}
+        if delete_namespace and case.execution_id is not None and case.status not in cleaned_statuses:
+            await self.clean_case(run_id, case_id)
+        run = self._store.get_run(run_id)
+        if run is None:
+            raise ValueError("deployment run not found")
+        remaining = [item for item in run.cases if item.id != case_id]
+        if remaining:
+            run.cases = remaining
+            self._aggregate(run)
+            self._store.save_run(run)
+            if case.execution_id is not None:
+                self._store.delete_execution(case.execution_id)
+            return
+        # The run only existed to own this deployment, so it goes with it.
+        self._store.delete_run(run_id)
+
     def _require_active_cluster_session(self) -> None:
         if self._lifecycle_error:
             raise ValueError(self._lifecycle_error)

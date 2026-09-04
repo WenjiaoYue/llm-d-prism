@@ -24,6 +24,8 @@ export { StatCard } from './StatCard';
 export { Spinner, LoadingState } from './Spinner';
 export { EmptyState } from './EmptyState';
 export { PageHeader, ShareLinkButton } from './PageHeader';
+export { ModuleHeader } from './ModuleHeader';
+export { ModulePage } from './ModulePage';
 export { WellLitHeader } from './WellLitHeader';
 export { ToggleGroup } from './ToggleGroup';
 export { StatPills } from './StatPills';

@@ -40,7 +40,7 @@ async def test_deployment_run_scheduling_is_idempotent():
     await manager._run_tasks["run-1"]
 
 
-def _execution(execution_id: str, status: DeploymentStatus):
+def _execution(execution_id: str, status: DeploymentStatus, metadata=None):
     return SimpleNamespace(
         execution_id=execution_id,
         status=status,
@@ -57,7 +57,9 @@ def _execution(execution_id: str, status: DeploymentStatus):
             "cluster_session_id": "session-1",
             "preserve_deployment": True,
         },
+        metadata=metadata,
         created_at=datetime.now(UTC),
+        updated_at=None,
     )
 
 
@@ -105,6 +107,8 @@ async def test_list_ready_executions_is_side_effect_free_and_filtered(monkeypatc
         "cluster_session_id": "session-1",
         "namespace": "namespace",
         "name": "qwen",
+        "display_name": "",
+        "description": "",
         "model": "Qwen",
         "backend": "vllm",
         "guide": "optimized-baseline",
@@ -115,6 +119,7 @@ async def test_list_ready_executions_is_side_effect_free_and_filtered(monkeypatc
         "image": None,
         "preserve_deployment": True,
         "created_at": ready.created_at.isoformat(),
+        "updated_at": None,
     }
 
 

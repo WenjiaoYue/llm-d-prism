@@ -658,7 +658,7 @@ export default function OptimizationEvaluateWorkspaceV2({ onNavigate }) {
                     </p>
                 </div>
                 <button
-                    onClick={() => onNavigate("optimization-cluster")}
+                    onClick={() => onNavigate("clusters")}
                     className="inline-flex h-9 items-center gap-2 border border-slate-700 px-3 text-xs"
                 >
                     <Server className="h-4 w-4" />
@@ -725,11 +725,11 @@ export default function OptimizationEvaluateWorkspaceV2({ onNavigate }) {
                         <div>
                             <p className="text-sm font-semibold text-amber-100">No cluster connected</p>
                             <p className="mt-0.5 text-xs text-amber-200/80">
-                                Evaluate deploys and benchmarks on a connected cluster. Connect one in Cluster overview to enable deploy and benchmark.
+                                Evaluate deploys and benchmarks on a connected cluster. Connect one in Cluster to enable deploy and benchmark.
                             </p>
                         </div>
                     </div>
-                    <button type="button" onClick={() => onNavigate("optimization-cluster")} className="inline-flex h-9 items-center gap-2 border border-amber-500/50 bg-amber-500/10 px-3 text-xs text-amber-100 hover:border-amber-400">
+                    <button type="button" onClick={() => onNavigate("clusters")} className="inline-flex h-9 items-center gap-2 border border-amber-500/50 bg-amber-500/10 px-3 text-xs text-amber-100 hover:border-amber-400">
                         <Server className="h-4 w-4" /> Connect cluster
                     </button>
                 </div>

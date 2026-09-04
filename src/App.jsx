@@ -27,6 +27,7 @@ import PrefixCacheOffloadingDashboard from './components/PrefixCacheOffloadingDa
 import PdDisaggregationDashboard from './components/PdDisaggregationDashboard';
 import ClusterMonitoringStackDashboard from './components/ClusterMonitoringStack/ClusterMonitoringStackDashboard';
 import OptimizationClusterOverview from './components/OptimizationClusterOverview';
+import DeploymentManagementPage from './components/DeploymentManagement/DeploymentManagementPage';
 import SubmitValidationPage from './components/DataConnections/SubmitValidationPage';
 import OptimizationEvaluateWorkspace from './components/OptimizationEvaluateWorkspaceV2';
 import EvaluationDashboard from './components/EvaluationDashboard';
@@ -39,6 +40,18 @@ import { WorkflowProvider } from './components/OptimizationWorkspace/WorkflowCon
 import LeftNavigation from './components/LeftNavigation';
 import { useDashboardState } from './hooks/useDashboardState';
 import { useDashboardData } from './hooks/useDashboardData';
+
+const VIEW_ALIASES = {
+  'benchmark-comparison': 'benchmark-browser',
+  'manage-benchmarks': 'results-store',
+  simulation: 'optimization-simulate',
+  'opt-simulation': 'optimization-simulate',
+  'optimization-cluster': 'clusters',
+};
+
+function resolveView(view) {
+  return VIEW_ALIASES[view] || view;
+}
 
 function App() {
   const mainRef = useRef(null);
@@ -76,11 +89,7 @@ function App() {
     // Legacy 'benchmark-comparison' deep links land on the Benchmark Browser,
     // where the comparison renders inline once brv02 runs are submitted.
     const view = params.get('view') || 'home';
-    if (view === 'benchmark-comparison') return 'benchmark-browser';
-    if (view === 'manage-benchmarks') return 'results-store';
-    if (view === 'simulation') return 'optimization-simulate';
-    if (view === 'opt-simulation') return 'optimization-simulate';
-    return view;
+    return resolveView(view);
   });
 
   const [navigationParams, setNavigationParams] = useState(() => {
@@ -97,7 +106,8 @@ function App() {
 
   const [isMobileNavOpen, setIsMobileNavOpen] = useState(false);
   const [isSidebarExpanded, setIsSidebarExpanded] = useState(() => {
-    return localStorage.getItem('prism_sidebar_expanded') === 'true';
+    const saved = localStorage.getItem('prism_sidebar_expanded');
+    return saved !== null ? saved === 'true' : true;
   });
   const [bypassLoading, setBypassLoading] = useState(false);
 
@@ -125,27 +135,28 @@ function App() {
   }, []);
 
   useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const requestedView = params.get('view');
+    if (!requestedView) return;
+    const resolvedView = resolveView(requestedView);
+    if (resolvedView === requestedView) return;
+    params.set('view', resolvedView);
+    window.history.replaceState({}, '', `${window.location.pathname}?${params.toString()}`);
+  }, []);
+
+  useEffect(() => {
     const onPopState = () => {
       const params = new URLSearchParams(window.location.search);
       const view = params.get('view') || 'home';
-      if (view === 'benchmark-comparison') {
-        setCurrentView('benchmark-browser');
-      } else if (view === 'manage-benchmarks') {
-        setCurrentView('results-store');
-      } else if (view === 'simulation') {
-        setCurrentView('optimization-simulate');
-      } else if (view === 'opt-simulation') {
-        setCurrentView('optimization-simulate');
-      } else {
-        setCurrentView(view);
-      }
+      setCurrentView(resolveView(view));
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
 
-  const handleNavigate = (view, extraParams = {}) => {
+  const handleNavigate = (requestedView, extraParams = {}) => {
+    const view = resolveView(requestedView);
     if (currentView !== 'submit-benchmarks') {
       localStorage.setItem('prism_previous_view', currentView);
     }
@@ -239,8 +250,17 @@ function App() {
   return (
     <ErrorBoundary>
       <div className="min-h-screen bg-slate-950 w-full overflow-hidden font-sans relative flex flex-col">
+        <a
+          href="https://llm-d.ai"
+          target="_blank"
+          rel="noopener noreferrer"
+          className="fixed left-4 top-5 z-[60] hidden items-center md:inline-flex"
+          aria-label="llm-d"
+        >
+          <img src="https://llm-d.ai/img/llm-d-logotype-and-icon.png" alt="llm-d" className="h-6 w-auto object-contain" />
+        </a>
         <LeftNavigation currentView={currentView} onNavigate={handleNavigate} isMobileOpen={isMobileNavOpen} optimizationEnabled={optimizationEnabled} isExpanded={isSidebarExpanded} onExpandedChange={setIsSidebarExpanded} />
-        <main ref={mainRef} className={`relative flex h-screen min-w-0 flex-1 flex-col overflow-y-auto transition-[margin] duration-300 ${isSidebarExpanded ? 'md:ml-[22rem]' : 'md:ml-24'}`}>
+        <main ref={mainRef} className={`relative flex h-screen min-w-0 flex-1 flex-col overflow-y-auto transition-[margin] duration-300 ${isSidebarExpanded ? 'md:ml-[18rem]' : 'md:ml-24'}`}>
           {/* Top Spark Progress Bar */}
           {showOverlays && (
             <div className="fixed top-0 left-0 right-0 h-1 bg-slate-900 z-[9999] pointer-events-none">
@@ -286,7 +306,8 @@ function App() {
             {currentView === 'pd-disaggregation' && <PdDisaggregationDashboard onNavigateBack={() => handleNavigate('home')} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} />}
             {currentView === 'regressions-analysis' && <RegressionsAnalysisDashboard onNavigateBack={() => handleNavigate('home')} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} />}
             {currentView === 'cluster-monitoring-stack' && <ClusterMonitoringStackDashboard onNavigateBack={() => handleNavigate('home')} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} initialClusterId={navigationParams.clusterId} initialProfileDeployment={navigationParams.profileDeployment} />}
-            {currentView === 'optimization-cluster' && <OptimizationClusterOverview onNavigate={handleNavigate} onNavigateBack={() => handleNavigate('home')} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} />}
+            {currentView === 'clusters' && <OptimizationClusterOverview onNavigate={handleNavigate} onNavigateBack={() => handleNavigate('home')} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} />}
+            {currentView === 'optimization-deployments' && <DeploymentManagementPage onNavigate={handleNavigate} />}
             {currentView === 'optimization-evaluate' && <EvaluationDashboard onNavigate={handleNavigate} />}
             {currentView === 'optimization-evaluation-details' && <OptimizationEvaluationDetails onNavigate={handleNavigate} />}
             {currentView === 'optimization-explore' && <OptimizationConfiguration onNavigate={handleNavigate} />}

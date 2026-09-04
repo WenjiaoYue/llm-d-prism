@@ -14,10 +14,11 @@ import {
     BarChart3,
     CheckCircle2,
     Gauge,
+    Gpu,
     RefreshCw,
     X,
 } from 'lucide-react';
-import { Badge, Button, EmptyState, LoadingState, SectionLabel, ToggleGroup } from '../ui';
+import { Button, EmptyState, LoadingState, SectionLabel, ToggleGroup } from '../ui';
 import { ClusterStackComponentTable } from './ClusterStackComponentTable';
 import { ClusterStackOperationProgress } from './ClusterStackOperationProgress';
 import { InstallAcceleratorModal } from './InstallAcceleratorModal';
@@ -30,14 +31,9 @@ import { useAcceleratorObservability } from './useAcceleratorObservability';
 
 const ACTIVE_OPERATION_STATUSES = new Set(['queued', 'running']);
 
-const STATUS_META = {
-    ready: { tone: 'success', label: 'Active' },
-    installing: { tone: 'info', label: 'Installing' },
-    absent: { tone: 'warning', label: 'Not installed' },
-    degraded: { tone: 'danger', label: 'Degraded' },
-    unreachable: { tone: 'danger', label: 'Unreachable' },
-    unsupported: { tone: 'danger', label: 'Unsupported' },
-    unknown: { tone: 'neutral', label: 'Unknown' },
+const ACCESS_MODE_LABELS = {
+    dra: 'DRA',
+    plugin: 'Intel device plugin',
 };
 
 function display(value) {
@@ -188,65 +184,48 @@ export function AcceleratorObservabilityPanel({ clusterId }) {
 
     const accessModes = (snapshot?.access_modes || []).map((entry) => ({
         value: entry.mode,
-        label: display(entry.mode),
+        label: ACCESS_MODE_LABELS[entry.mode] || display(entry.mode),
         disabled: !entry.available,
     }));
     const effectiveAccessMode = accessMode || snapshot?.access_mode || 'dra';
     const unavailableMessages = (snapshot?.access_modes || [])
         .filter((entry) => entry.mode === effectiveAccessMode && !entry.available && entry.message)
         .map((entry) => entry.message);
-    const statusMeta = STATUS_META[snapshot?.status] || STATUS_META.unknown;
     const canInstall = !operationId && ['absent', 'degraded', 'ready'].includes(snapshot?.status);
 
-    const tabOptions = capabilities.map((entry) => ({
-        value: entry.type,
-        label: entry.display_name,
-    }));
+    const tabOptions = [
+        ...capabilities.map((entry) => ({
+            value: entry.type,
+            label: entry.display_name,
+        })),
+        { value: '__nvidia_gpu_placeholder__', label: 'NVIDIA GPU', disabled: true },
+    ];
 
     if (!clusterId) {
         return (
-            <section className="relative overflow-hidden rounded-2xl border border-slate-800/80 bg-gradient-to-br from-slate-900/80 via-slate-900/40 to-slate-950/90 p-5 shadow-xl backdrop-blur-xl">
-                <div className="relative">
-                    <div className="mb-4">
-                        <SectionLabel tone="emerald">Accelerator Observability services</SectionLabel>
-                    </div>
-                    <EmptyState
-                        icon={<Gauge className="h-10 w-10" />}
-                        title="No ready cluster selected"
-                        message="Accelerator observability requires a ready Kubernetes cluster. No status is shown until a ready cluster is available."
-                    />
-                </div>
-            </section>
+            <div>
+                <EmptyState
+                    icon={<Gauge className="h-10 w-10" />}
+                    title="No ready cluster selected"
+                    message="Accelerator observability requires a ready Kubernetes cluster. No status is shown until a ready cluster is available."
+                />
+            </div>
         );
     }
 
     return (
-        <section className="relative overflow-hidden rounded-2xl border border-emerald-500/20 bg-gradient-to-br from-slate-900/80 via-slate-900/40 to-slate-950/90 p-5 shadow-2xl backdrop-blur-xl">
-            <div className="absolute -top-24 -right-24 w-64 h-64 bg-emerald-500/10 rounded-full blur-3xl pointer-events-none" />
+        <div>
+            <div className="mb-4" role="tablist" aria-label="Accelerator type">
+                <ToggleGroup options={tabOptions} value={activeType} onChange={selectAccelerator} activeClassName="bg-sky-500/20 dark:bg-sky-500/20 text-white ring-1 ring-sky-400/30 shadow-none" />
+            </div>
 
-            <div className="relative">
-                <div className="mb-4 flex flex-wrap items-end justify-between gap-3">
-                    <div>
-                        <SectionLabel tone="emerald">Accelerator Observability services</SectionLabel>
-                    </div>
-                    <span className="hidden text-[10px] font-mono uppercase tracking-wider text-slate-600 sm:block">
-                        {activeType ? '1' : '0'} of {capabilities.length || 1} available
-                    </span>
+            {capabilitiesError && (
+                <div className="rounded-xl border border-red-500/40 bg-red-950/60 p-4 text-xs text-red-200">
+                    {capabilitiesError.message || 'Unable to load accelerator capabilities'}
                 </div>
+            )}
 
-                {capabilities.length > 1 && (
-                    <div className="mb-4" role="tablist" aria-label="Accelerator type">
-                        <ToggleGroup options={tabOptions} value={activeType} onChange={selectAccelerator} />
-                    </div>
-                )}
-
-                {capabilitiesError && (
-                    <div className="rounded-xl border border-red-500/40 bg-red-950/60 p-4 text-xs text-red-200">
-                        {capabilitiesError.message || 'Unable to load accelerator capabilities'}
-                    </div>
-                )}
-
-                {status.loading && !snapshot ? (
+            {status.loading && !snapshot ? (
                     <LoadingState label="Discovering accelerator observability…" />
                 ) : status.error ? (
                     <div className="rounded-xl border border-red-500/40 bg-red-950/60 p-4">
@@ -265,100 +244,71 @@ export function AcceleratorObservabilityPanel({ clusterId }) {
                     </div>
                 ) : snapshot ? (
                     <>
-                        <div className="rounded-xl border border-slate-800/80 bg-slate-950/55 p-4">
-                            <div className="flex flex-wrap items-start justify-between gap-4">
-                                <div className="flex items-start gap-3">
-                                    <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-emerald-500/25 bg-emerald-500/10">
-                                        <Gauge className="h-5 w-5 text-emerald-300" />
-                                    </span>
-                                    <div>
-                                        <div className="flex flex-wrap items-center gap-2">
-                                            <h3 className="text-sm font-bold text-white">Intel GPU</h3>
-                                            <Badge tone={statusMeta.tone} size="xs">{statusMeta.label}</Badge>
-                                        </div>
-                                        <p className="mt-1 text-xs leading-relaxed text-slate-400">
-                                            {snapshot.message || 'Intel GPU telemetry collected through the xpumd DaemonSet.'}
-                                        </p>
-                                    </div>
-                                </div>
+                        {snapshot.status !== 'ready' && (
+                            <div className="rounded-xl border border-slate-800/80 bg-slate-950/55 p-4">
+                                <p className="text-xs leading-relaxed text-slate-400">
+                                    {snapshot.message || 'Intel GPU telemetry collected through the xpumd DaemonSet.'}
+                                </p>
                             </div>
+                        )}
 
-                            <div className="mt-4 grid grid-cols-1 gap-6 lg:grid-cols-2">
-                                <div className="relative rounded-xl border border-slate-800/80 bg-slate-950/55 p-4 shadow-inner">
-                                    <SectionLabel tone="emerald">Observability UI</SectionLabel>
-                                    <p className="mt-1 text-xs text-slate-500">
-                                        Open the Prometheus and Grafana web UIs for this accelerator through a forwarded tunnel.
-                                    </p>
-                                    {snapshot.cluster_reachable !== false && (
-                                        <div className="mt-3 flex flex-wrap items-center gap-2">
-                                            <Button
-                                                variant="outline"
-                                                size="sm"
-                                                onClick={() => openLink('prometheus')}
-                                                isLoading={openingLink === 'prometheus'}
-                                                disabled={openingLink !== null}
-                                            >
-                                                <Activity className="h-3.5 w-3.5 text-orange-300" /> Prometheus
-                                            </Button>
-                                            <Button
-                                                variant="outline"
-                                                size="sm"
-                                                onClick={() => openLink('grafana')}
-                                                isLoading={openingLink === 'grafana'}
-                                                disabled={openingLink !== null}
-                                            >
-                                                <BarChart3 className="h-3.5 w-3.5 text-blue-300" /> Grafana
-                                            </Button>
-                                            {linksError && (
-                                                <span className="flex items-center gap-1.5 text-[11px] text-red-300/90">
-                                                    <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-                                                    {linksError}
-                                                </span>
-                                            )}
-                                        </div>
-                                    )}
-                                </div>
-
-                                <div className="relative rounded-xl border border-slate-800/80 bg-slate-950/55 p-4 shadow-inner">
-                                    <SectionLabel tone="emerald">GPU access mode</SectionLabel>
-                                    <p className="mt-1 text-xs text-slate-500">
-                                        Detected from the environment. Choose the access mode used to expose Intel GPU metrics.
-                                    </p>
-                                    <div className="mt-3">
-                                        <ToggleGroup
-                                            options={accessModes}
-                                            value={effectiveAccessMode}
-                                            onChange={(mode) => setAccessMode(mode)}
-                                            fullWidth
-                                        />
-                                        {unavailableMessages.length > 0 && (
-                                            <div className="mt-2 space-y-1.5">
-                                                {unavailableMessages.map((message, index) => (
-                                                    <div key={`${message}-${index}`} className="flex items-start gap-2 text-[11px] text-amber-300/90">
-                                                        <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                                                        <span>{message}</span>
-                                                    </div>
-                                                ))}
+                        <div className="mt-4">
+                            <SectionLabel tone="sky">GPU access mode</SectionLabel>
+                            <p className="mt-1 text-xs text-slate-500">
+                                Detected from the environment. Choose the access mode used to expose Intel GPU metrics.
+                            </p>
+                            <div className="mt-3">
+                                <ToggleGroup
+                                    options={accessModes}
+                                    value={effectiveAccessMode}
+                                    onChange={(mode) => setAccessMode(mode)}
+                                    fullWidth
+                                    activeClassName="bg-sky-500/20 dark:bg-sky-500/20 text-white ring-1 ring-sky-400/30 shadow-none"
+                                />
+                                {unavailableMessages.length > 0 && (
+                                    <div className="mt-2 space-y-1.5">
+                                        {unavailableMessages.map((message, index) => (
+                                            <div key={`${message}-${index}`} className="flex items-start gap-2 text-[11px] text-amber-300/90">
+                                                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                                                <span>{message}</span>
                                             </div>
-                                        )}
+                                        ))}
                                     </div>
-                                </div>
+                                )}
                             </div>
                         </div>
 
-                        {snapshot?.status === 'ready' && !operationId && (
-                            <div className="mt-4 flex flex-col justify-between gap-4 rounded-xl border border-slate-800/80 bg-slate-950/55 p-4 shadow-inner sm:flex-row sm:items-center">
-                                <div>
-                                    <SectionLabel tone="emerald">Accelerator lifecycle</SectionLabel>
-                                    <p className="mt-1 text-xs text-slate-500">
-                                        Reinstalling removes the existing xpumd release and deletes its namespace, permanently deleting collected metrics.
-                                    </p>
+                        <div className="relative mt-4 rounded-xl border border-slate-800/80 bg-slate-950/55 p-4 shadow-inner">
+                            <SectionLabel tone="sky">Observability UI</SectionLabel>
+                            {snapshot.cluster_reachable !== false && (
+                                <div className="mt-3 flex flex-wrap items-center gap-2">
+                                    <Button
+                                        variant="outline"
+                                        size="sm"
+                                        onClick={() => openLink('prometheus')}
+                                        isLoading={openingLink === 'prometheus'}
+                                        disabled={openingLink !== null}
+                                    >
+                                        <Activity className="h-3.5 w-3.5 text-orange-300" /> Prometheus
+                                    </Button>
+                                    <Button
+                                        variant="outline"
+                                        size="sm"
+                                        onClick={() => openLink('grafana')}
+                                        isLoading={openingLink === 'grafana'}
+                                        disabled={openingLink !== null}
+                                    >
+                                        <BarChart3 className="h-3.5 w-3.5 text-blue-300" /> Grafana
+                                    </Button>
+                                    {linksError && (
+                                        <span className="flex items-center gap-1.5 text-[11px] text-red-300/90">
+                                            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                                            {linksError}
+                                        </span>
+                                    )}
                                 </div>
-                                <Button variant="outline" size="sm" onClick={() => setInstallOpen(true)}>
-                                    <RefreshCw className="h-3.5 w-3.5 text-emerald-300" /> Reinstall
-                                </Button>
-                            </div>
-                        )}
+                            )}
+                        </div>
 
                         {installSuccess && (
                             <div className="mt-3 flex items-start justify-between gap-3 rounded-xl border border-emerald-500/35 bg-emerald-950/50 p-4">
@@ -386,7 +336,14 @@ export function AcceleratorObservabilityPanel({ clusterId }) {
                         </div>
 
                         <div className="mt-4">
-                            <ClusterStackComponentTable components={snapshot.components} />
+                            <ClusterStackComponentTable
+                                components={snapshot.components}
+                                actions={snapshot.status === 'ready' && !operationId ? (
+                                    <Button variant="sky" size="sm" onClick={() => setInstallOpen(true)}>
+                                        <RefreshCw className="h-3.5 w-3.5" /> Reinstall
+                                    </Button>
+                                ) : null}
+                            />
                         </div>
 
                         {snapshot.status === 'absent' && !operationId && (
@@ -423,7 +380,6 @@ export function AcceleratorObservabilityPanel({ clusterId }) {
                         action={<Button variant="outline" onClick={refreshStatus}>Retry</Button>}
                     />
                 )}
-            </div>
 
             <InstallAcceleratorModal
                 isOpen={installOpen}
@@ -435,6 +391,6 @@ export function AcceleratorObservabilityPanel({ clusterId }) {
                 onClose={() => setInstallOpen(false)}
                 onOperationStarted={startOperation}
             />
-        </section>
+        </div>
     );
 }

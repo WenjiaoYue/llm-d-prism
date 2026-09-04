@@ -6,19 +6,9 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
+from llm_d_bench.utils.problems import problem
 
-def problem(status: int, title: str, detail: object, code: str) -> JSONResponse:
-    return JSONResponse(
-        status_code=status,
-        content={
-            "type": "about:blank",
-            "status": status,
-            "title": title,
-            "detail": detail,
-            "code": code,
-        },
-        media_type="application/problem+json",
-    )
+__all__ = ["install_problem_handlers", "problem"]
 
 
 def install_problem_handlers(app: FastAPI) -> None:

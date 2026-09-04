@@ -35,6 +35,7 @@ import {
     Clock3,
     Download,
     FileJson,
+    Rewind,
     Gauge,
     Info,
     MessageSquareText,
@@ -55,7 +56,8 @@ import {
     Input,
     Label,
     Modal,
-    PageHeader,
+    ModuleHeader,
+    ModulePage,
     Panel,
     Select,
     Spinner,
@@ -554,7 +556,7 @@ function responseStatusGuidance(statusCode) {
     return 'Inspect the response and task log for this status code.';
 }
 
-export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav, embedded = false }) {
+export default function SimulationDashboard({ onToggleMobileNav, embedded = false }) {
     const [backends, setBackends] = useState([]);
     const [scenarios, setScenarios] = useState(FALLBACK_SCENARIOS);
     const [datasets, setDatasets] = useState([]);
@@ -1855,31 +1857,31 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
     };
 
     return (
-        <div className={`${embedded ? '' : 'min-h-screen'} bg-slate-950 text-slate-100`}>
-            {!embedded && <PageHeader
-                title="Simulation"
-                subtitle="Replay production traces against an OpenAI-compatible inference endpoint"
-                onNavigateBack={onNavigateBack}
-                onToggleMobileNav={onToggleMobileNav}
-                actions={
-                    <div className="flex items-center gap-2">
-                        <Button variant="outline" size="sm" onClick={refreshAll} disabled={catalogLoading || listLoading}>
-                            <RefreshCw className="h-3.5 w-3.5" /> Refresh
-                        </Button>
-                        <Button size="sm" onClick={openNewTask}>
-                            <Plus className="h-3.5 w-3.5" /> New Task
-                        </Button>
-                    </div>
-                }
-            />}
-
-            <div className={`w-full space-y-5 px-6 lg:px-8 lg:pl-28 ${embedded ? '' : 'py-6'}`}>
+        <ModulePage className={embedded ? 'min-h-0' : undefined} contentClassName={`space-y-5 ${embedded ? 'py-0' : ''}`}>
+                {!embedded && (
+                    <ModuleHeader
+                        icon={Rewind}
+                        title="Simulation"
+                        description="Replay production traces against an OpenAI-compatible inference endpoint."
+                        onToggleMobileNav={onToggleMobileNav}
+                        actions={
+                            <div className="flex items-center gap-2">
+                                <Button variant="outline" size="icon" onClick={refreshAll} disabled={catalogLoading || listLoading} title="Refresh" aria-label="Refresh simulation data">
+                                    <RefreshCw className={`h-4 w-4 ${catalogLoading || listLoading ? 'animate-spin' : ''}`} />
+                                </Button>
+                                <Button variant="sky" size="sm" onClick={openNewTask}>
+                                    <Plus className="h-3.5 w-3.5" /> New Task
+                                </Button>
+                            </div>
+                        }
+                    />
+                )}
                 {embedded && (
                     <div className="flex justify-end gap-2">
-                        <Button variant="outline" size="sm" onClick={refreshAll} disabled={catalogLoading || listLoading}>
-                            <RefreshCw className="h-3.5 w-3.5" /> Refresh
+                        <Button variant="outline" size="icon" onClick={refreshAll} disabled={catalogLoading || listLoading} title="Refresh" aria-label="Refresh simulation data">
+                            <RefreshCw className={`h-4 w-4 ${catalogLoading || listLoading ? 'animate-spin' : ''}`} />
                         </Button>
-                        <Button size="sm" onClick={openNewTask}>
+                        <Button variant="sky" size="sm" onClick={openNewTask}>
                             <Plus className="h-3.5 w-3.5" /> New Task
                         </Button>
                     </div>
@@ -2085,7 +2087,7 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
                                 icon={<Activity className="h-8 w-8" />}
                                 title="No simulation tasks found"
                                 message={statusFilter || search || activeAdvancedFilterCount > 0 ? 'Adjust the filters or create a new task.' : 'Create a task to replay a production trace.'}
-                                action={<Button onClick={openNewTask}><Plus className="h-3.5 w-3.5" /> New Task</Button>}
+                                action={<Button variant="sky" onClick={openNewTask}><Plus className="h-3.5 w-3.5" /> New Task</Button>}
                             />
                         </div>
                     ) : (
@@ -2432,6 +2434,7 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
                             <div className="flex gap-2">
                                 <Button variant="secondary" size="sm" onClick={() => setIsAdvancedOpen(false)}>Cancel</Button>
                                 <Button
+                                    variant="sky"
                                     size="sm"
                                     disabled={advancedDateInvalid}
                                     onClick={() => {
@@ -2521,11 +2524,11 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
                                     </Button>
                                 )}
                                 {wizardStep < TASK_WIZARD_STEPS.length - 1 ? (
-                                    <Button onClick={advanceWizard} disabled={downloading}>
+                                    <Button variant="sky" onClick={advanceWizard} disabled={downloading}>
                                         Next <ArrowRight className="h-3.5 w-3.5" />
                                     </Button>
                                 ) : (
-                                    <Button onClick={startTask} isLoading={submitting}>
+                                    <Button variant="sky" onClick={startTask} isLoading={submitting}>
                                         <Play className="h-3.5 w-3.5" /> Create Task
                                     </Button>
                                 )}
@@ -2879,7 +2882,7 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
                                                             {formatBytes(selectedDataset.size_bytes) && ` · ${formatBytes(selectedDataset.size_bytes)}`}
                                                         </p>
                                                     </div>
-                                                    {!isPublicDataset && <Button className="w-full sm:w-auto" onClick={downloadDataset} isLoading={downloading} variant={selectedDataset.downloaded ? 'secondary' : 'primary'}>
+                                                    {!isPublicDataset && <Button className="w-full sm:w-auto" onClick={downloadDataset} isLoading={downloading} variant={selectedDataset.downloaded ? 'secondary' : 'sky'}>
                                                         <Download className="h-3.5 w-3.5" />
                                                         {selectedDataset.downloaded ? 'Download again' : 'Download dataset'}
                                                     </Button>}
@@ -3922,7 +3925,6 @@ export default function SimulationDashboard({ onNavigateBack, onToggleMobileNav,
                         )}
                     </Modal>
                 </div>
-            </div>
-        </div>
+        </ModulePage>
     );
 }

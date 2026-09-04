@@ -1,5 +1,5 @@
 export const OPTIMIZATION_VIEWS = new Set([
-  'optimization-cluster',
+  'clusters',
   'optimization-evaluate',
   'optimization-explore',
   'optimization-deploy',
@@ -9,6 +9,7 @@ export const OPTIMIZATION_VIEWS = new Set([
 const VIEW_ALIASES = {
   'benchmark-comparison': 'benchmark-browser',
   'manage-benchmarks': 'results-store',
+  'optimization-cluster': 'clusters',
 };
 
 export function resolveNavigationView(search) {
@@ -19,9 +20,10 @@ export function resolveNavigationView(search) {
 
 export function buildNavigationSearch(search, view, extraParams = {}) {
   const params = new URLSearchParams(search);
-  params.set('view', view);
+  const resolvedView = VIEW_ALIASES[view] || view;
+  params.set('view', resolvedView);
 
-  if (view === 'submit-benchmarks' && extraParams.intent) {
+  if (resolvedView === 'submit-benchmarks' && extraParams.intent) {
     params.set('intent', extraParams.intent);
   } else {
     params.delete('intent');

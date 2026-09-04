@@ -17,7 +17,7 @@ import { cn } from '../../utils/cn';
 
 // Segmented control for metric/mode selectors (e.g. TTFT | TPOT | E2E).
 // options: [{ value, label, disabled? }]
-export function ToggleGroup({ options, value, onChange, size = 'sm', fullWidth = false, className }) {
+export function ToggleGroup({ options, value, onChange, size = 'sm', fullWidth = false, className, activeClassName }) {
     return (
         <div
             role="group"
@@ -41,7 +41,7 @@ export function ToggleGroup({ options, value, onChange, size = 'sm', fullWidth =
                             size === 'xs' ? 'px-2 py-0.5 text-[10px]' : 'px-3 py-1 text-xs',
                             fullWidth && 'flex-1',
                             isActive
-                                ? 'bg-white dark:bg-slate-700 text-slate-900 dark:text-white shadow-sm'
+                                ? cn('bg-white dark:bg-slate-700 text-slate-900 dark:text-white shadow-sm', activeClassName)
                                 : 'text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200',
                             opt.disabled && 'opacity-40 pointer-events-none'
                         )}

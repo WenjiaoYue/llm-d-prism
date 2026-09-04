@@ -7,70 +7,87 @@
 //     https://www.apache.org/licenses/LICENSE-2.0
 
 import React from 'react';
-import { Activity, Boxes, PackageCheck, Workflow } from 'lucide-react';
-import { StatusChip } from '../ui';
+import { Boxes } from 'lucide-react';
 
-function display(value) {
-    return String(value || 'unknown').replace(/_/g, ' ');
+const STATUS_DOT_CLASSES = {
+    ready: 'bg-emerald-400',
+    external: 'bg-sky-400',
+    installing: 'bg-amber-400',
+    progressing: 'bg-amber-400',
+    pending: 'bg-amber-400',
+    absent: 'bg-amber-400',
+    degraded: 'bg-red-400',
+    unreachable: 'bg-red-400',
+    failed: 'bg-red-400',
+    inactive: 'bg-slate-500',
+    neutral: 'bg-slate-500',
+};
+
+function statusDotClass(status) {
+    return STATUS_DOT_CLASSES[status] || 'bg-slate-500';
 }
 
-export function ClusterStackSummary({ snapshot, operation }) {
-    const components = snapshot?.components || [];
-    const readyCount = components.filter((component) =>
-        ['ready', 'external'].includes(component.status)
-    ).length;
-    const release = snapshot?.release;
-    const activeOperation = operation || (snapshot?.active_operation_id
-        ? { operation_id: snapshot.active_operation_id, status: 'running' }
-        : null);
+function StackStatusLabel({ status, label }) {
+    return (
+        <span className="inline-flex items-center gap-1.5 whitespace-nowrap text-[10px] font-bold uppercase tracking-wider text-slate-400">
+            <span className={`h-1.5 w-1.5 shrink-0 rounded-full motion-safe:animate-pulse [animation-duration:2.4s] ${statusDotClass(status)}`} aria-hidden="true" />
+            {label}
+        </span>
+    );
+}
 
-    const cards = [
-        {
-            label: 'Stack status',
-            icon: Activity,
-            accent: 'text-cyan-300 bg-cyan-500/10 border-cyan-500/20',
-            value: <StatusChip status={snapshot?.status} label={display(snapshot?.status)} pulse={snapshot?.status === 'installing'} />,
-            detail: snapshot?.message || 'No status message',
-        },
-        {
-            label: 'Ready components',
-            icon: Boxes,
-            accent: 'text-emerald-300 bg-emerald-500/10 border-emerald-500/20',
-            value: <span className="font-mono">{readyCount}<span className="text-slate-500"> / {components.length}</span></span>,
-            detail: 'Required and discovered services',
-        },
-        {
-            label: 'Helm release',
-            icon: PackageCheck,
-            accent: 'text-sky-300 bg-sky-500/10 border-sky-500/20',
-            value: <span className="font-mono">{release?.name || '—'}</span>,
-            detail: `${display(release?.status)} · revision ${release?.revision ?? '—'}`,
-        },
-        {
-            label: 'Active operation',
-            icon: Workflow,
-            accent: 'text-violet-300 bg-violet-500/10 border-violet-500/20',
-            value: activeOperation ? display(activeOperation.status) : 'None',
-            detail: activeOperation?.operation_id ? activeOperation.operation_id.slice(0, 12) : 'No mutation in progress',
-        },
-    ];
+function StackMetricCard({ icon, title, value, unit, status, detail }) {
+    return (
+        <div className="flex h-full flex-col gap-3 rounded-xl border border-slate-700/60 bg-slate-800/60 p-4 text-left shadow-lg backdrop-blur-xl">
+            <div className="flex items-center justify-between gap-3">
+                <div className="flex min-w-0 items-center gap-1.5 text-xs font-medium text-slate-400">
+                    <span className="shrink-0 text-slate-400">{icon}</span>
+                    <span className="truncate">{title}</span>
+                </div>
+                {status && <StackStatusLabel status={status.status} label={status.label} />}
+            </div>
+            <h3 className="truncate text-3xl font-bold leading-none text-white">
+                {value}
+                {unit && <span className="ml-1 align-baseline text-sm font-semibold text-slate-400">{unit}</span>}
+            </h3>
+            {detail && <p className="truncate text-[10px] text-slate-500" title={detail}>{detail}</p>}
+        </div>
+    );
+}
+
+export function ClusterStackSummary({ snapshot }) {
+    const components = snapshot?.components || [];
+    const managed = components.filter((component) => component.source === 'llmd');
+    const external = components.filter((component) => component.source === 'cluster');
+    const managedReady = managed.filter((component) => component.status === 'ready').length;
+    const externalReady = external.filter((component) => ['ready', 'external'].includes(component.status)).length;
 
     return (
         <section>
-            <div className="mb-3 text-[10px] font-extrabold uppercase tracking-widest text-emerald-400/90">Live infrastructure state</div>
-            <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-                {cards.map(({ label, icon, accent, value, detail }) => (
-                    <div key={label} className="group relative overflow-hidden rounded-xl border border-slate-800/80 bg-gradient-to-br from-slate-900 to-slate-950 p-4 shadow-lg transition-all hover:-translate-y-0.5 hover:border-slate-700">
-                        <div className="flex items-center justify-between">
-                            <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500">{label}</span>
-                            <span className={`flex h-8 w-8 items-center justify-center rounded-lg border ${accent}`}>
-                                {React.createElement(icon, { className: 'h-4 w-4' })}
-                            </span>
-                        </div>
-                        <div className="mt-3 min-h-7 text-lg font-bold text-white">{value}</div>
-                        <div className="mt-2 truncate text-[10px] text-slate-500" title={detail}>{detail}</div>
-                    </div>
-                ))}
+            <div className="mb-3 text-[10px] font-extrabold uppercase tracking-widest text-sky-400/90">Live state</div>
+            <div className="grid gap-3 sm:grid-cols-2">
+                <StackMetricCard
+                    icon={<Boxes size={13} />}
+                    title="Managed components"
+                    value={managedReady}
+                    unit={`/ ${managed.length}`}
+                    status={{
+                        status: managed.length > 0 && managedReady === managed.length ? 'ready' : 'progressing',
+                        label: managed.length > 0 && managedReady === managed.length ? 'ready' : 'partial',
+                    }}
+                    detail="Installed by the llm-d observability stack"
+                />
+                <StackMetricCard
+                    icon={<Boxes size={13} />}
+                    title="External components"
+                    value={externalReady}
+                    unit={`/ ${external.length}`}
+                    status={{
+                        status: external.length > 0 && externalReady === external.length ? 'external' : 'progressing',
+                        label: external.length > 0 && externalReady === external.length ? 'external' : 'partial',
+                    }}
+                    detail="Reused from shared cluster-scoped resources"
+                />
             </div>
         </section>
     );

@@ -15,7 +15,7 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { ChevronDown, Check } from 'lucide-react';
 
-export const MultiSelectDropdown = ({ label, options, selected = new Set(), onChange, counts, formatLabel, labelSuffix, emptyLabel = 'All', clearLabel }) => {
+export const MultiSelectDropdown = ({ label, options, selected = new Set(), onChange, counts, formatLabel, labelSuffix, emptyLabel = 'All', clearLabel, className = '' }) => {
     const [isOpen, setIsOpen] = useState(false);
     const containerRef = useRef(null);
 
@@ -38,7 +38,7 @@ export const MultiSelectDropdown = ({ label, options, selected = new Set(), onCh
             <button 
                 type="button"
                 onClick={() => setIsOpen(!isOpen)}
-                className="w-full bg-[#0b0f17] border border-slate-800/40 text-slate-300 text-xs rounded-xl px-3 py-2 flex items-center justify-between hover:border-slate-700/45 hover:bg-[#101622] transition-all duration-200"
+                className={`w-full bg-[#0b0f17] border border-slate-800/40 text-slate-300 text-xs rounded-xl px-3 py-2 flex items-center justify-between hover:border-slate-700/45 hover:bg-[#101622] transition-all duration-200 ${className}`}
                 title={`${label}: ${selectedCount > 0 ? [...safeSelected].join(', ') : 'All'}`}
             >
                 <div className="flex items-center gap-2 truncate pr-2">

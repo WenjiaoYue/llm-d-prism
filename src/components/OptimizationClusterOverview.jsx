@@ -1,9 +1,10 @@
 import { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Activity, AlertCircle, BarChart3, Boxes, Check, CheckCircle2, ChevronDown, Copy, Cpu, GitBranch, Gpu, Loader2, MemoryStick, MoreVertical, Pause, Play, Plus, RefreshCw, Rocket, Server, Trash2, Upload, Webcam } from 'lucide-react';
-import { Badge, Button, EmptyState, Input, Label, Modal, SectionLabel, Select, StatCard, StatusChip, Textarea, WellLitHeader } from './ui';
+import { Activity, AlertCircle, BarChart3, Boxes, Check, ChevronDown, Copy, Cpu, GitBranch, Gpu, Loader2, MemoryStick, MoreVertical, Network, PanelLeftClose, PanelLeftOpen, Pause, Play, Plus, RefreshCw, Rocket, Server, Trash2, Upload, Webcam } from 'lucide-react';
+import { Button, EmptyState, Input, Label, Modal, SectionLabel, Select, Textarea, ModuleHeader, ModulePage } from './ui';
 import { getClusterDeploymentMonitoring, manageDeploymentMonitoring } from './ClusterMonitoringStack/clusterMonitoringStackBackend';
 import { getClusterStackLinks } from './ClusterMonitoringStack/clusterMonitoringStackBackend';
+import { connectDeploymentExecution } from './OptimizationWorkspace/remoteDeployBackend';
 
 const CENTRAL_NAMESPACE = 'llm-d-monitoring';
 const GRAFANA_PERFORMANCE_DASHBOARD = '/d/llm-d-performance/llm-d-performance-dashboard';
@@ -40,27 +41,58 @@ function formatBytes(bytes) {
     return `${value % 1 === 0 ? value : value.toFixed(1)} ${units[unit]}`;
 }
 
+function splitMetricValue(value) {
+    const text = String(value ?? '');
+    const match = text.match(/^([\d.]+)\s+(.+)$/);
+    return match ? { value: match[1], unit: match[2] } : { value: text, unit: '' };
+}
+
+function formatUsagePercent(value) {
+    return typeof value === 'number' && Number.isFinite(value) ? `${value.toFixed(value % 1 === 0 ? 0 : 1)}%` : '—';
+}
+
+function UtilizationBar({ capacity, value }) {
+    const hasValue = typeof value === 'number' && Number.isFinite(value);
+    const width = hasValue ? Math.min(100, Math.max(0, value)) : 0;
+    return (
+        <div className="min-w-[8rem]">
+            <div className="flex items-center justify-between gap-2 text-[10px] font-medium text-slate-400">
+                <span className="truncate text-slate-300">{capacity}</span>
+                <span>{formatUsagePercent(value)}</span>
+            </div>
+            <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-slate-800">
+                <div
+                    className="h-full rounded-full bg-gradient-to-r from-cyan-500 to-emerald-400 transition-[width]"
+                    style={{ width: `${width}%` }}
+                />
+            </div>
+        </div>
+    );
+}
+
 function formatCores(value) {
     if (value == null || Number.isNaN(Number(value))) return '0';
     const num = Number(value);
     return Number.isInteger(num) ? String(num) : String(Math.round(num * 100) / 100);
 }
 
-function statusTone(status) {
+function componentMetricStatus(status) {
     switch (status) {
         case 'ready':
+            return { status: 'ready', label: 'Ready' };
         case 'external':
-            return 'success';
+            return { status: 'external', label: 'External' };
         case 'installing':
         case 'progressing':
+            return { status, label: status === 'installing' ? 'Installing' : 'Progressing' };
         case 'absent':
-            return 'warning';
+            return { status: 'absent', label: 'Not installed' };
         case 'degraded':
         case 'unreachable':
         case 'failed':
-            return 'danger';
+            return { status, label: status.charAt(0).toUpperCase() + status.slice(1) };
         default:
-            return 'neutral';
+            return { status: 'neutral', label: status || 'Unknown' };
     }
 }
 
@@ -96,6 +128,66 @@ function MonitoringMenuItem({ onClick, disabled, icon, label, danger = false }) 
     );
 }
 
+function statusDotClass(status) {
+    return {
+        ready: 'bg-emerald-400',
+        external: 'bg-sky-400',
+        installing: 'bg-amber-400',
+        progressing: 'bg-amber-400',
+        pending: 'bg-amber-400',
+        absent: 'bg-amber-400',
+        degraded: 'bg-red-400',
+        unreachable: 'bg-red-400',
+        failed: 'bg-red-400',
+        inactive: 'bg-slate-500',
+        neutral: 'bg-slate-500',
+    }[status] || 'bg-slate-500';
+}
+
+function MetricStatusLabel({ status, label }) {
+    return (
+        <span className="inline-flex items-center gap-1.5 whitespace-nowrap text-[10px] font-bold uppercase tracking-wider text-slate-400">
+            <span className={`h-1.5 w-1.5 shrink-0 rounded-full motion-safe:animate-pulse [animation-duration:2.4s] ${statusDotClass(status)}`} aria-hidden="true" />
+            {label}
+        </span>
+    );
+}
+
+function ClusterMetricCard({ icon, title, value, unit, status, usagePercent, showUsageBar = false }) {
+    const hasUsage = typeof usagePercent === 'number' && Number.isFinite(usagePercent);
+    const usageWidth = hasUsage ? Math.min(100, Math.max(0, usagePercent)) : 0;
+    return (
+        <div className="flex h-full flex-col gap-3 rounded-xl border border-slate-700/60 bg-slate-800/60 p-4 text-left shadow-lg backdrop-blur-xl">
+            <div className="flex items-center justify-between gap-3">
+                <div className="flex min-w-0 items-center gap-1.5 text-xs font-medium text-slate-400">
+                    <span className="shrink-0 text-slate-400">{icon}</span>
+                    <span className="truncate">{title}</span>
+                </div>
+                <MetricStatusLabel status={status.status} label={status.label} />
+            </div>
+            <h3 className="truncate text-3xl font-bold leading-none text-white">
+                {value}
+                {unit && <span className="ml-1 align-baseline text-sm font-semibold text-slate-400">{unit}</span>}
+            </h3>
+            {usagePercent !== undefined && (
+                <div className="mt-auto space-y-1">
+                    <p className="text-right text-[10px] font-medium uppercase tracking-wider text-slate-500">
+                        Usage {formatUsagePercent(usagePercent)}
+                    </p>
+                    {showUsageBar && (
+                        <div className="h-1.5 overflow-hidden rounded-full bg-slate-900/80">
+                            <div
+                                className="h-full rounded-full bg-gradient-to-r from-cyan-500 to-emerald-400 transition-[width]"
+                                style={{ width: `${usageWidth}%` }}
+                            />
+                        </div>
+                    )}
+                </div>
+            )}
+        </div>
+    );
+}
+
 const MONITORING_TONE_CLASSES = {
     ready: 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20',
     inactive: 'border-slate-700 bg-slate-800 text-slate-400 hover:bg-slate-800/60',
@@ -128,7 +220,7 @@ function deploymentChip(status) {
     }
 }
 
-export default function OptimizationClusterOverview({ onNavigate, onNavigateBack, onToggleMobileNav }) {
+export default function OptimizationClusterOverview({ onNavigate, onToggleMobileNav }) {
     const [clusters, setClusters] = useState([]);
     const [selectedId, setSelectedId] = useState('');
     const [overview, setOverview] = useState(null);
@@ -140,11 +232,14 @@ export default function OptimizationClusterOverview({ onNavigate, onNavigateBack
     const [form, setForm] = useState({ name: '', description: '', file: null });
     const [openActions, setOpenActions] = useState(null);
     const [clusterSearch, setClusterSearch] = useState('');
+    const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
     const [deleteTarget, setDeleteTarget] = useState(null);
     const [deleting, setDeleting] = useState(false);
     const [deleteError, setDeleteError] = useState('');
     const [deployments, setDeployments] = useState([]);
     const [copiedEndpoint, setCopiedEndpoint] = useState('');
+    const [connectingEndpoint, setConnectingEndpoint] = useState('');
+    const [connectEndpointError, setConnectEndpointError] = useState('');
     const [deploymentMonitoring, setDeploymentMonitoring] = useState({ items: [] });
     const [monitoringAction, setMonitoringAction] = useState('');
     const [monitoringError, setMonitoringError] = useState('');
@@ -221,7 +316,7 @@ export default function OptimizationClusterOverview({ onNavigate, onNavigateBack
             }
         };
         poll();
-        const interval = window.setInterval(poll, 15000);
+        const interval = window.setInterval(poll, 5000);
         return () => { cancelled = true; window.clearInterval(interval); };
     }, [selectedId]);
 
@@ -357,14 +452,46 @@ export default function OptimizationClusterOverview({ onNavigate, onNavigateBack
         setCopiedEndpoint(value);
         window.setTimeout(() => setCopiedEndpoint((current) => (current === value ? '' : current)), 2000);
     };
+    const connectLocalEndpoint = async (executionId) => {
+        if (!executionId) return;
+        setConnectingEndpoint(executionId);
+        setConnectEndpointError('');
+        try {
+            const result = await connectDeploymentExecution(executionId);
+            const forwarded = result?.forwarded_endpoint || result?.endpoint;
+            if (forwarded) {
+                setDeployments((current) => current.map((item) => (
+                    item.execution_id === executionId ? { ...item, forwarded_endpoint: forwarded } : item
+                )));
+            }
+        } catch (error) {
+            setConnectEndpointError(error.message || 'Unable to connect to deployment endpoint');
+        } finally {
+            setConnectingEndpoint('');
+        }
+    };
     const nodesReady = nodes.filter((node) => node.ready).length;
     const nodesTotal = nodes.length;
-    const nodesTone = nodesTotal === 0 ? 'neutral' : nodesReady === nodesTotal ? 'success' : 'danger';
-    const cpuTone = (hardware.cpuCores ?? 0) > 0 ? 'success' : 'danger';
-    const memoryTone = (hardware.memoryBytes ?? 0) > 0 ? 'success' : 'danger';
-    const gpuTone = (hardware.gpuCount ?? 0) > 0 ? 'success' : 'neutral';
-    const pluginTone = statusTone(components.intelDevicePlugin?.status);
-    const monitoringTone = statusTone(components.monitoring?.status);
+    const workersMetric = nodesTotal === 0
+        ? { status: 'absent', label: 'No workers' }
+        : nodesReady === nodesTotal
+            ? { status: 'ready', label: 'Ready' }
+            : { status: 'failed', label: 'Not ready' };
+    const cpuMetric = (hardware.cpuCores ?? 0) > 0
+        ? { status: 'ready', label: 'Available' }
+        : { status: 'failed', label: 'Unavailable' };
+    const memoryMetric = (hardware.memoryBytes ?? 0) > 0
+        ? { status: 'ready', label: 'Available' }
+        : { status: 'failed', label: 'Unavailable' };
+    const gpuMetric = (hardware.gpuCount ?? 0) > 0
+        ? { status: 'ready', label: 'Available' }
+        : { status: 'inactive', label: 'None' };
+    const vramMetric = (hardware.vramBytes ?? 0) > 0
+        ? { status: 'ready', label: 'Available' }
+        : { status: 'inactive', label: 'Unknown' };
+    const monitoringMetric = componentMetricStatus(components.monitoring?.status);
+    const memoryDisplay = splitMetricValue(formatBytes(hardware.memoryBytes));
+    const vramDisplay = splitMetricValue(formatBytes(hardware.vramBytes));
     const readyClusters = clusters.filter((cluster) => cluster.ready);
     const selectedCluster = readyClusters.find((cluster) => cluster.id === selectedId) || overview?.cluster || null;
     const searchQuery = clusterSearch.trim().toLowerCase();
@@ -374,26 +501,32 @@ export default function OptimizationClusterOverview({ onNavigate, onNavigateBack
     const orderedClusters = [...filteredClusters].sort((a, b) => (a.id === selectedId ? -1 : b.id === selectedId ? 1 : 0));
 
     return (
-        <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col items-center pt-16 w-full font-sans relative overflow-hidden bg-[radial-gradient(#334155_1.2px,transparent_1.2px)] bg-[size:24px_24px] bg-repeat">
-            <div className="absolute top-0 -left-1/4 w-1/2 h-1/2 bg-cyan-600/20 rounded-full blur-3xl pointer-events-none animate-pulse" />
-            <div className="absolute bottom-0 -right-1/4 w-1/2 h-1/2 bg-emerald-600/20 rounded-full blur-3xl pointer-events-none animate-pulse" style={{ animationDelay: '2s' }} />
-
-            <WellLitHeader
-                pageTitle="Cluster overview"
-                badgeLabel=""
-                onNavigateBack={onNavigateBack}
-                onToggleMobileNav={onToggleMobileNav}
-                extraActions={
-                    <Button variant="secondary" size="sm" onClick={() => loadClusters()} disabled={clustersLoading} title="Refresh cluster list">
-                        <RefreshCw className={clustersLoading ? 'animate-spin' : ''} size={14} />
-                        Refresh
-                    </Button>
-                }
-            />
-
-            <main className="w-full px-6 py-8 z-10 relative">
-                <div className="grid gap-6 lg:grid-cols-[320px_1fr]">
-                    <aside className="space-y-6">
+        <ModulePage>
+                <ModuleHeader
+                    icon={Network}
+                    title="Clusters"
+                    description="Register Kubernetes clusters and keep their connectivity, capacity, and readiness up to date."
+                    onToggleMobileNav={onToggleMobileNav}
+                    className="mb-6"
+                    actions={
+                        <Button variant="secondary" size="icon" onClick={() => loadClusters()} disabled={clustersLoading} title="Refresh" aria-label="Refresh cluster list">
+                            <RefreshCw className={clustersLoading ? 'animate-spin' : ''} size={16} />
+                        </Button>
+                    }
+                />
+                {selectedId && (
+                    <div className="mb-6 flex w-full items-end justify-between gap-4">
+                        <Button variant="secondary" size="icon" onClick={() => setSidebarCollapsed((current) => !current)} title={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'} aria-label={sidebarCollapsed ? 'Expand sidebar' : 'Collapse sidebar'}>
+                            {sidebarCollapsed ? <PanelLeftOpen size={16} /> : <PanelLeftClose size={16} />}
+                        </Button>
+                        <div className="min-w-0 text-right">
+                            <h3 className="truncate text-3xl font-bold text-white">{selectedCluster?.name || selectedId}</h3>
+                            {selectedCluster?.description && <p className="mt-2 text-sm text-slate-400">{selectedCluster.description}</p>}
+                        </div>
+                    </div>
+                )}
+                <div className={`grid gap-6 ${sidebarCollapsed ? 'lg:grid-cols-1' : 'lg:grid-cols-[260px_1fr]'}`}>
+                    {!sidebarCollapsed && <aside className="space-y-6">
                         <section className="relative overflow-hidden border border-slate-800/80 rounded-2xl bg-gradient-to-br from-slate-900/90 via-slate-900/50 to-slate-950/90 p-6 shadow-2xl backdrop-blur-xl">
                             <div className="flex items-center gap-2 text-cyan-400 font-semibold text-xs mb-3">
                                 <Upload size={16} />
@@ -412,9 +545,9 @@ export default function OptimizationClusterOverview({ onNavigate, onNavigateBack
                                     ))}
                                 </Select>
                                 <Button
-                                    variant="primary"
+                                    variant="sky"
                                     size="md"
-                                    className="shrink-0 bg-gradient-to-r from-cyan-600 to-blue-600 hover:from-cyan-500 hover:to-blue-500 text-white border-none shadow-md"
+                                    className="shrink-0"
                                     disabled={!selectedId}
                                     onClick={() => onNavigate?.('optimization-deploy')}
                                 >
@@ -425,7 +558,7 @@ export default function OptimizationClusterOverview({ onNavigate, onNavigateBack
 
                 <section className="relative overflow-hidden border border-slate-800/80 rounded-2xl bg-gradient-to-br from-slate-900/90 via-slate-900/50 to-slate-950/90 shadow-2xl backdrop-blur-xl">
                     <div className="relative p-6">
-                        <SectionLabel>Clusters</SectionLabel>
+                        <SectionLabel>{`Clusters (${clusters.length})`}</SectionLabel>
                         <div className="mt-3 flex items-center gap-2">
                             <Input
                                 value={clusterSearch}
@@ -434,14 +567,14 @@ export default function OptimizationClusterOverview({ onNavigate, onNavigateBack
                                 aria-label="Search clusters by name"
                                 className="flex-1 py-1.5 text-xs"
                             />
-                            <Button size="sm" onClick={openCreate}><Plus size={14} />Add</Button>
+                            <Button variant="sky" size="sm" onClick={openCreate}><Plus size={14} />Add</Button>
                         </div>
                         {!clusters.length && !clustersLoading ? (
                             <EmptyState
                                 icon={<Server size={28} />}
                                 title="No clusters yet"
                                 message="Upload a kubeconfig to manage your first cluster."
-                                action={<Button size="sm" onClick={openCreate}><Plus size={14} />Add</Button>}
+                                action={<Button variant="sky" size="sm" onClick={openCreate}><Plus size={14} />Add</Button>}
                             />
                         ) : !filteredClusters.length ? (
                             <p className="mt-4 rounded-xl border border-slate-800/60 bg-slate-950/40 px-5 py-6 text-center text-sm text-slate-500">
@@ -461,9 +594,15 @@ export default function OptimizationClusterOverview({ onNavigate, onNavigateBack
                                             className={`cursor-pointer rounded-xl border transition-all p-3 ${isSelected ? 'bg-slate-800 border-cyan-500 shadow-md shadow-cyan-950/50 text-white' : 'bg-slate-950/50 border-slate-800/80 text-slate-300 hover:bg-slate-800/60 hover:border-slate-700'}`}
                                         >
                                             <div className="flex items-center justify-between gap-3">
-                                                <span className="font-bold text-xs font-sans text-slate-100 truncate" title={cluster.description || cluster.name}>{cluster.name}</span>
+                                                <div className="flex min-w-0 items-center gap-2">
+                                                    <span
+                                                        className={`h-2 w-2 shrink-0 rounded-full motion-safe:animate-pulse [animation-duration:2.4s] ${statusDotClass(cluster.ready ? 'ready' : 'failed')}`}
+                                                        title={cluster.ready ? 'Ready' : 'Not ready'}
+                                                        aria-label={cluster.ready ? 'Ready' : 'Not ready'}
+                                                    />
+                                                    <span className="font-bold text-xs font-sans text-slate-100 truncate" title={cluster.description || cluster.name}>{cluster.name}</span>
+                                                </div>
                                                 <div className="flex items-center gap-2 shrink-0">
-                                                    <StatusChip status={cluster.ready ? 'ready' : 'failed'} label={cluster.ready ? 'Ready' : 'Not ready'} />
                                                     <button
                                                         type="button"
                                                         onClick={(event) => {
@@ -518,7 +657,7 @@ export default function OptimizationClusterOverview({ onNavigate, onNavigateBack
                         )}
                     </div>
                 </section>
-                    </aside>
+                    </aside>}
                     <div className="space-y-6 min-w-0">
                 {error && (
                     <div role="alert" className="rounded-2xl border border-red-500/30 bg-red-500/10 px-5 py-4 text-sm text-red-300 flex items-start gap-2">
@@ -529,45 +668,47 @@ export default function OptimizationClusterOverview({ onNavigate, onNavigateBack
 
                 {selectedId && <>
                     <section className="flex flex-col gap-3">
-                        <StatCard compact icon={<Server size={16} />} title={null} value={selectedCluster?.name || selectedId} tone="info" className="w-full border-cyan-500/40 bg-gradient-to-br from-cyan-600/25 via-slate-900/80 to-slate-950 shadow-[0_0_25px_rgba(6,182,212,0.25)]">
-                            {selectedCluster?.description && <p className="mt-1 text-xs text-cyan-100/80">{selectedCluster.description}</p>}
-                        </StatCard>
                         <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
-                            <StatCard compact icon={<Server size={16} />} title="Workers" value={`${nodesReady}/${nodesTotal}`} tone={nodesTone} className="h-full" />
-                            <StatCard compact icon={<Cpu size={16} />} title="CPU" value={`${formatCores(hardware.cpuCores)} cores`} tone={cpuTone} className="h-full" />
-                            <StatCard compact icon={<MemoryStick size={16} />} title="Memory" value={formatBytes(hardware.memoryBytes)} tone={memoryTone} className="h-full" />
-                            <StatCard compact icon={<Gpu size={16} />} title="GPU" value={hardware.gpuCount ?? 0} tone={gpuTone} className="h-full" />
-                            <StatCard compact icon={<CheckCircle2 size={16} />} title="Intel device plugin" value={`${components.intelDevicePlugin?.ready ?? 0}/${components.intelDevicePlugin?.desired ?? 0}`} tone={pluginTone} className="h-full" aside={components.intelDevicePlugin?.status && <StatusChip status={components.intelDevicePlugin.status} />} />
-                            <StatCard compact icon={<CheckCircle2 size={16} />} title="Monitoring" value={`${components.monitoring?.ready ?? 0}/${components.monitoring?.desired ?? 0}`} tone={monitoringTone} className="h-full" aside={components.monitoring?.status && <StatusChip status={components.monitoring.status} />} />
+                            <ClusterMetricCard icon={<Server size={13} />} title="Workers" value={nodesReady} unit={`/ ${nodesTotal}`} status={workersMetric} />
+                            <ClusterMetricCard icon={<Cpu size={13} />} title="CPU" value={formatCores(hardware.cpuCores)} unit="cores" status={cpuMetric} usagePercent={hardware.cpuUsagePercent} showUsageBar />
+                            <ClusterMetricCard icon={<MemoryStick size={13} />} title="Memory" value={memoryDisplay.value} unit={memoryDisplay.unit} status={memoryMetric} usagePercent={hardware.memoryUsagePercent} showUsageBar />
+                            <ClusterMetricCard icon={<Gpu size={13} />} title="GPU" value={hardware.gpuCount ?? 0} status={gpuMetric} usagePercent={hardware.gpuUsagePercent} showUsageBar />
+                            <ClusterMetricCard icon={<MemoryStick size={13} />} title="VRAM" value={vramDisplay.value} unit={vramDisplay.unit} status={vramMetric} usagePercent={hardware.vramUsagePercent} showUsageBar />
+                            <ClusterMetricCard icon={<Activity size={13} />} title="Monitoring" value={components.monitoring?.ready ?? 0} unit={`/ ${components.monitoring?.desired ?? 0}`} status={monitoringMetric} />
                         </div>
                     </section>
 
                     <section className="relative overflow-hidden border border-slate-800/80 rounded-2xl bg-gradient-to-br from-slate-900/90 via-slate-900/50 to-slate-950/90 shadow-2xl backdrop-blur-xl">
                         <div className="relative p-6">
-                            <SectionLabel>Workers</SectionLabel>
+                            <SectionLabel>{`Workers (${nodesTotal})`}</SectionLabel>
                             <div className="mt-2 overflow-x-auto rounded-xl border border-slate-800/60">
-                                <table className="w-full min-w-[52rem] text-left text-sm">
+                                <table className="w-full min-w-[56rem] text-left text-sm">
                                     <thead className="bg-slate-950/60 text-slate-400">
                                         <tr>
                                             <th className="px-5 py-3 text-[10px] font-semibold uppercase tracking-wider">Node</th>
-                                            <th className="px-5 py-3 text-[10px] font-semibold uppercase tracking-wider">Status</th>
                                             <th className="px-5 py-3 text-[10px] font-semibold uppercase tracking-wider">CPU</th>
                                             <th className="px-5 py-3 text-[10px] font-semibold uppercase tracking-wider">Memory</th>
                                             <th className="px-5 py-3 text-[10px] font-semibold uppercase tracking-wider">GPU</th>
-                                            <th className="px-5 py-3 text-[10px] font-semibold uppercase tracking-wider">Kubelet</th>
-                                            <th className="px-5 py-3 text-[10px] font-semibold uppercase tracking-wider">OS image</th>
+                                            <th className="px-5 py-3 text-[10px] font-semibold uppercase tracking-wider">VRAM</th>
                                         </tr>
                                     </thead>
                                     <tbody className="divide-y divide-slate-800/70">
                                         {nodes.map((node) => (
                                             <tr key={node.name} className="transition-colors hover:bg-slate-800/40">
-                                                <td className="px-5 py-3 font-mono text-xs text-slate-200">{node.name}</td>
-                                                <td className="px-5 py-3"><StatusChip status={node.ready ? 'ready' : 'failed'} label={node.ready ? 'Ready' : 'Not ready'} /></td>
-                                                <td className="px-5 py-3 text-slate-300">{formatCores(node.cpu)}</td>
-                                                <td className="px-5 py-3 text-slate-300">{formatBytes(node.memoryBytes)}</td>
-                                                <td className="px-5 py-3 text-slate-300">{node.gpu ? node.gpuCount || 'Yes' : '—'}</td>
-                                                <td className="px-5 py-3 text-slate-400">{node.version}</td>
-                                                <td className="px-5 py-3 text-slate-400">{node.osImage}</td>
+                                                <td className="px-5 py-3 font-mono text-xs text-slate-200">
+                                                    <span className="inline-flex items-center gap-2">
+                                                        <span
+                                                            className={`h-1.5 w-1.5 shrink-0 rounded-full motion-safe:animate-pulse [animation-duration:2.4s] ${statusDotClass(node.ready ? 'ready' : 'failed')}`}
+                                                            title={node.ready ? 'Ready' : 'Not ready'}
+                                                            aria-label={node.ready ? 'Ready' : 'Not ready'}
+                                                        />
+                                                        {node.name}
+                                                    </span>
+                                                </td>
+                                                <td className="px-5 py-3"><UtilizationBar capacity={`${formatCores(node.cpu)} cores`} value={node.cpuUsagePercent} /></td>
+                                                <td className="px-5 py-3"><UtilizationBar capacity={formatBytes(node.memoryBytes)} value={node.memoryUsagePercent} /></td>
+                                                <td className="px-5 py-3"><UtilizationBar capacity={node.gpu ? `${node.gpuCount || 0} GPU` : '—'} value={node.gpuUsagePercent} /></td>
+                                                <td className="px-5 py-3"><UtilizationBar capacity={formatBytes(node.vramBytes)} value={node.vramUsagePercent} /></td>
                                             </tr>
                                         ))}
                                     </tbody>
@@ -580,10 +721,7 @@ export default function OptimizationClusterOverview({ onNavigate, onNavigateBack
                     <section className="relative overflow-hidden border border-slate-800/80 rounded-2xl bg-gradient-to-br from-slate-900/90 via-slate-900/50 to-slate-950/90 shadow-2xl backdrop-blur-xl">
                         <div className="relative p-6">
                             <div className="flex flex-wrap items-center justify-between gap-2">
-                                <SectionLabel>Available deployments</SectionLabel>
-                                {availableDeployments.length > 0 && (
-                                    <Badge tone="success" size="sm">{availableDeployments.length} deployment{availableDeployments.length === 1 ? '' : 's'}</Badge>
-                                )}
+                                <SectionLabel>Available deployments{availableDeployments.length > 0 ? ` (${availableDeployments.length})` : ''}</SectionLabel>
                             </div>
                             {!availableDeployments.length ? (
                                 <EmptyState
@@ -614,15 +752,19 @@ export default function OptimizationClusterOverview({ onNavigate, onNavigateBack
                                             {linksError}
                                         </p>
                                     )}
+                                    {connectEndpointError && (
+                                        <p role="alert" className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-sm text-rose-400">
+                                            {connectEndpointError}
+                                        </p>
+                                    )}
                                     <div className="overflow-x-auto rounded-xl border border-slate-800/60">
                                         <table className="w-full min-w-[58rem] text-left text-sm">
                                             <thead className="bg-slate-950/60 text-slate-400">
                                                 <tr>
                                                     <th className="px-5 py-3 text-[10px] font-semibold uppercase tracking-wider">Deployment</th>
                                                     <th className="px-5 py-3 text-[10px] font-semibold uppercase tracking-wider">Namespace</th>
-                                                    <th className="px-5 py-3 text-[10px] font-semibold uppercase tracking-wider">Status</th>
-                                                    <th className="px-5 py-3 text-[10px] font-semibold uppercase tracking-wider">Replicas</th>
                                                     <th className="px-5 py-3 text-[10px] font-semibold uppercase tracking-wider">Endpoint</th>
+                                                    <th className="px-5 py-3 text-[10px] font-semibold uppercase tracking-wider">Local endpoint</th>
                                                     <th className="px-5 py-3 text-[10px] font-semibold uppercase tracking-wider">Monitoring</th>
                                                 </tr>
                                             </thead>
@@ -635,10 +777,33 @@ export default function OptimizationClusterOverview({ onNavigate, onNavigateBack
                                                             const installingEnabled = monitoringStackReady && mon.status !== 'enabled';
                                                             return (
                                                                 <tr key={deployment.execution_id || `${deployment.run_id}-${deployment.case_id}`} className="transition-colors hover:bg-slate-800/40">
-                                                                    <td className="px-5 py-3 font-mono text-xs text-slate-200">{deployment.name || deployment.guide || '—'}</td>
-                                                                    <td className="px-5 py-3 font-mono text-xs text-slate-400">{deployment.namespace || '—'}</td>
-                                                                    <td className="px-5 py-3"><StatusChip status={chip.status} label={chip.label} /></td>
-                                                                    <td className="px-5 py-3 text-slate-400">{deployment.replicas ?? '—'}</td>
+                                                                    <td className="px-5 py-3 font-mono text-xs text-slate-200">
+                                                                        <span className="inline-flex items-center gap-2">
+                                                                            <span
+                                                                                className={`h-1.5 w-1.5 shrink-0 rounded-full motion-safe:animate-pulse [animation-duration:2.4s] ${statusDotClass(chip.status)}`}
+                                                                                title={chip.label}
+                                                                                aria-label={chip.label}
+                                                                            />
+                                                                            {deployment.display_name || deployment.name || deployment.guide || '—'}
+                                                                        </span>
+                                                                    </td>
+                                                                    <td className="px-5 py-3">
+                                                                        {deployment.namespace ? (
+                                                                            <div className="flex items-center gap-2">
+                                                                                <span className="font-mono text-xs text-slate-400">{deployment.namespace}</span>
+                                                                                <button
+                                                                                    type="button"
+                                                                                    onClick={() => copyEndpoint(deployment.namespace)}
+                                                                                    className="inline-flex shrink-0 items-center gap-1 rounded-md border border-slate-700 px-2 py-1 text-[10px] font-medium text-slate-300 transition-colors hover:border-emerald-500/40 hover:text-slate-100"
+                                                                                    title="Copy namespace"
+                                                                                >
+                                                                                    {copiedEndpoint === deployment.namespace ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                                                                                </button>
+                                                                            </div>
+                                                                        ) : (
+                                                                            <span className="text-slate-500">—</span>
+                                                                        )}
+                                                                    </td>
                                                                     <td className="px-5 py-3">
                                                                         {deployment.endpoint ? (
                                                                             <div className="flex items-center gap-2">
@@ -650,9 +815,36 @@ export default function OptimizationClusterOverview({ onNavigate, onNavigateBack
                                                                                     title="Copy endpoint"
                                                                                 >
                                                                                     {copiedEndpoint === deployment.endpoint ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
-                                                                                    {copiedEndpoint === deployment.endpoint ? 'Copied' : 'Copy'}
                                                                                 </button>
                                                                             </div>
+                                                                        ) : (
+                                                                            <span className="text-slate-500">—</span>
+                                                                        )}
+                                                                    </td>
+                                                                    <td className="px-5 py-3">
+                                                                        {deployment.forwarded_endpoint ? (
+                                                                            <div className="flex items-center gap-2">
+                                                                                <span className="min-w-0 max-w-[14rem] truncate font-mono text-xs text-slate-300" title={deployment.forwarded_endpoint}>{deployment.forwarded_endpoint}</span>
+                                                                                <button
+                                                                                    type="button"
+                                                                                    onClick={() => copyEndpoint(deployment.forwarded_endpoint)}
+                                                                                    className="inline-flex shrink-0 items-center gap-1 rounded-md border border-slate-700 px-2 py-1 text-[10px] font-medium text-slate-300 transition-colors hover:border-emerald-500/40 hover:text-slate-100"
+                                                                                    title="Copy local endpoint"
+                                                                                >
+                                                                                    {copiedEndpoint === deployment.forwarded_endpoint ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                                                                                </button>
+                                                                            </div>
+                                                                        ) : deployment.execution_id ? (
+                                                                            <button
+                                                                                type="button"
+                                                                                onClick={() => connectLocalEndpoint(deployment.execution_id)}
+                                                                                disabled={connectingEndpoint === deployment.execution_id}
+                                                                                className="inline-flex shrink-0 items-center gap-1 rounded-md border border-slate-700 px-2 py-1 text-[10px] font-medium text-slate-300 transition-colors hover:border-emerald-500/40 hover:text-slate-100 disabled:cursor-not-allowed disabled:opacity-50"
+                                                                                title="Open a local port-forward to this deployment"
+                                                                            >
+                                                                                {connectingEndpoint === deployment.execution_id ? <Loader2 className="w-3 h-3 animate-spin" /> : null}
+                                                                                Connect
+                                                                            </button>
                                                                         ) : (
                                                                             <span className="text-slate-500">—</span>
                                                                         )}
@@ -700,7 +892,7 @@ export default function OptimizationClusterOverview({ onNavigate, onNavigateBack
                                                                                                                 clusterId: selectedId,
                                                                                                                 profileDeployment: {
                                                                                                                     execution_id: deployment.execution_id,
-                                                                                                                    name: deployment.name || deployment.guide || '—',
+                                                                                                                    name: deployment.display_name || deployment.name || deployment.guide || '—',
                                                                                                                     namespace: deployment.namespace,
                                                                                                                 },
                                                                                                             });
@@ -779,7 +971,7 @@ export default function OptimizationClusterOverview({ onNavigate, onNavigateBack
             size="md"
             footer={<>
                 <Button variant="secondary" onClick={() => setShowCreate(false)}>Cancel</Button>
-                <Button type="submit" form="cluster-create-form" isLoading={creating} disabled={!form.name.trim() || !form.file}>Create</Button>
+                <Button variant="sky" type="submit" form="cluster-create-form" isLoading={creating} disabled={!form.name.trim() || !form.file}>Create</Button>
             </>}
         >
             <form id="cluster-create-form" onSubmit={submitCreate} className="space-y-4">
@@ -822,7 +1014,6 @@ export default function OptimizationClusterOverview({ onNavigate, onNavigateBack
                     {deleteError && <p role="alert" className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-sm text-rose-400">{deleteError}</p>}
                 </div>
             </Modal>
-            </main>
-        </div>
+        </ModulePage>
     );
 }

@@ -24,7 +24,7 @@ import {
     Webcam,
     X,
 } from 'lucide-react';
-import { Badge, Button, EmptyState, Input, Label, LoadingState, SectionLabel, Select, WellLitHeader } from '../ui';
+import { Badge, Button, EmptyState, Input, LoadingState, SectionLabel, Select, ModuleHeader, ModulePage } from '../ui';
 import { cn } from '../../utils/cn';
 import { AcceleratorObservabilityPanel } from './AcceleratorObservabilityPanel';
 import { DeploymentObservabilityPanel } from './DeploymentObservabilityPanel';
@@ -45,7 +45,7 @@ const SERVICE_TABS = [
     { value: 'deployment', label: 'Deployments', icon: Rocket },
 ];
 
-export default function ClusterMonitoringStackDashboard({ onNavigateBack, onToggleMobileNav, initialClusterId, initialProfileDeployment }) {
+export default function ClusterMonitoringStackDashboard({ onToggleMobileNav, initialClusterId, initialProfileDeployment }) {
     const [namespaceInput, setNamespaceInput] = useState(DEFAULT_NAMESPACE);
     const [namespace, setNamespace] = useState(DEFAULT_NAMESPACE);
     const [clusters, setClusters] = useState([]);
@@ -219,9 +219,6 @@ export default function ClusterMonitoringStackDashboard({ onNavigateBack, onTogg
     };
 
     const context = snapshot?.cluster?.context || 'Current kube context';
-    const lastRefresh = status.lastUpdated
-        ? status.lastUpdated.toLocaleTimeString()
-        : 'Not refreshed';
     const unhealthyStack = snapshot && ['absent', 'degraded', 'unreachable', 'unsupported'].includes(snapshot.status);
     const unhealthyDetails = snapshot?.components
         ?.filter((component) => ['degraded', 'missing'].includes(component.status))
@@ -229,113 +226,84 @@ export default function ClusterMonitoringStackDashboard({ onNavigateBack, onTogg
         .filter(Boolean) || [];
 
     return (
-        <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col items-center pt-16 md:pl-24 w-full font-sans relative overflow-hidden bg-[radial-gradient(#334155_1.2px,transparent_1.2px)] bg-[size:24px_24px] bg-repeat">
-            <div className="absolute top-0 -left-1/4 w-1/2 h-1/2 bg-cyan-600/20 rounded-full blur-3xl pointer-events-none animate-pulse" />
-            <div className="absolute bottom-0 -right-1/4 w-1/2 h-1/2 bg-emerald-600/20 rounded-full blur-3xl pointer-events-none animate-pulse" style={{ animationDelay: '2s' }} />
-
-            <WellLitHeader
-                pageTitle="Observability"
-                badgeLabel=""
-                onNavigateBack={onNavigateBack}
-                onToggleMobileNav={onToggleMobileNav}
-                extraActions={(
-                    <Button variant="secondary" size="sm" onClick={refreshStatus} isLoading={status.loading}>
-                        <RefreshCw className="h-3.5 w-3.5" />
-                        Refresh
-                    </Button>
-                )}
-            />
-
-            <main className="w-full max-w-none px-6 py-8 flex flex-col space-y-6 z-10 relative">
-                <section className="relative overflow-hidden border border-slate-800/80 rounded-2xl bg-gradient-to-br from-slate-900/90 via-slate-900/50 to-slate-950/90 p-5 shadow-2xl backdrop-blur-xl group transition-all duration-500 hover:border-cyan-500/30">
-                    <div className="absolute -top-24 -right-24 w-64 h-64 bg-cyan-500/10 rounded-full blur-3xl group-hover:bg-cyan-500/20 transition-all duration-700 pointer-events-none" />
-                    <div className="relative flex flex-col gap-6">
-                        <div className="flex flex-col justify-between gap-5 lg:flex-row lg:items-start">
-                            <div className="min-w-0">
-                                <SectionLabel>Overview</SectionLabel>
-                                <div className="flex items-start gap-4">
-                                    <div className="hidden sm:flex h-12 w-12 shrink-0 items-center justify-center rounded-xl border border-cyan-500/20 bg-cyan-500/10 shadow-[0_0_24px_rgba(34,211,238,0.08)]">
-                                        <Webcam className="h-6 w-6 text-cyan-300" />
-                                    </div>
-                                    <div>
-                                        <h1 className="text-xl font-bold tracking-tight text-white">Cluster observability control plane</h1>
-                                    </div>
-                                </div>
-                                <div className="mt-3 flex flex-wrap items-center gap-2 text-[10px]">
-                                    <span className="inline-flex items-center gap-1.5 rounded-md border border-slate-700/70 bg-slate-950/50 px-2.5 py-1.5 font-mono text-slate-300">
-                                        <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
-                                        {context}
-                                    </span>
-                                    <Badge tone={status.stale ? 'warning' : 'success'} size="xs">
-                                        {status.stale ? 'Stale snapshot' : 'Auto refresh · 5s'}
-                                    </Badge>
-                                    <span className="text-slate-500">Updated {lastRefresh}</span>
-                                </div>
-                            </div>
-                            <div className="w-full sm:w-96 shrink-0 rounded-2xl border-2 border-dashed border-slate-800 bg-slate-950/40 p-5 transition-all hover:border-cyan-500/50">
-                                <div className="flex items-center gap-2 text-cyan-400 font-semibold text-xs mb-3">
-                                    <Upload size={16} />
-                                    <span className="tracking-wide">Target cluster</span>
-                                </div>
-                                <div className="flex items-center gap-2">
-                                    <Select
-                                        id="observability-cluster"
-                                        value={clusterId}
-                                        onChange={(event) => setClusterId(event.target.value)}
-                                        disabled={clusters.length === 0}
-                                        className="flex-1"
+        <ModulePage contentClassName="flex flex-col space-y-6">
+                <ModuleHeader
+                    icon={Webcam}
+                    title="Observability"
+                    description="Install and monitor the cluster observability stack powering metrics, dashboards, and accelerator profiling."
+                    onToggleMobileNav={onToggleMobileNav}
+                    actions={(
+                        <>
+                            <span className="hidden md:inline-flex items-center gap-1.5 rounded-md border border-slate-700/70 bg-slate-950/50 px-2.5 py-1.5 font-mono text-[10px] text-slate-300">
+                                <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
+                                {context}
+                            </span>
+                            <Button variant="secondary" size="icon" onClick={refreshStatus} disabled={status.loading} title="Refresh" aria-label="Refresh observability status">
+                                <RefreshCw className={cn('h-4 w-4', status.loading && 'animate-spin')} />
+                            </Button>
+                        </>
+                    )}
+                />
+                <section>
+                    <div className="mb-4 flex flex-wrap items-start justify-between gap-3 border-b border-slate-800/80 pb-4">
+                        <div
+                            className="inline-flex flex-wrap items-center gap-1 rounded-2xl border border-slate-800/80 bg-slate-900/50 p-1.5 backdrop-blur-xl"
+                            role="tablist"
+                            aria-label="Observability service"
+                        >
+                            {SERVICE_TABS.map((tab) => {
+                                const active = tab.value === activeServiceTab;
+                                const Icon = tab.icon;
+                                return (
+                                    <button
+                                        key={tab.value}
+                                        type="button"
+                                        role="tab"
+                                        aria-selected={active}
+                                        onClick={() => setActiveServiceTab(tab.value)}
+                                        className={cn(
+                                            'inline-flex items-center gap-2 rounded-xl px-4 py-2 text-sm font-semibold transition-all duration-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500/50',
+                                            active
+                                                ? 'bg-sky-500/20 text-white shadow-[0_0_18px_rgba(56,189,248,0.18)] ring-1 ring-sky-400/30'
+                                                : 'text-slate-400 hover:bg-slate-800/60 hover:text-slate-100'
+                                        )}
                                     >
-                                        {clusters.length === 0 && <option value="">No ready clusters</option>}
-                                        {clusters.map((cluster) => (
-                                            <option key={cluster.id} value={cluster.id}>
-                                                {cluster.name || cluster.id}
-                                            </option>
-                                        ))}
-                                    </Select>
-                                </div>
-                                {clustersError && (
-                                    <p className="mt-2 flex items-center gap-1.5 text-[11px] text-red-300/90">
-                                        <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-                                        {clustersError.message || 'Unable to load clusters'}
-                                    </p>
-                                )}
-                            </div>
+                                        <Icon className={cn('h-4 w-4', active ? 'text-white' : 'text-slate-500')} />
+                                        {tab.label}
+                                    </button>
+                                );
+                            })}
                         </div>
 
-                    </div>
-                </section>
-
-                <section>
-                    <div className="mb-3">
-                        <SectionLabel tone="violet">Observability services</SectionLabel>
-                    </div>
-                    <div
-                        className="mb-4 inline-flex flex-wrap items-center gap-1 rounded-2xl border border-slate-800/80 bg-slate-900/50 p-1.5 backdrop-blur-xl"
-                        role="tablist"
-                        aria-label="Observability service"
-                    >
-                        {SERVICE_TABS.map((tab) => {
-                            const active = tab.value === activeServiceTab;
-                            const Icon = tab.icon;
-                            return (
-                                <button
-                                    key={tab.value}
-                                    type="button"
-                                    role="tab"
-                                    aria-selected={active}
-                                    onClick={() => setActiveServiceTab(tab.value)}
-                                    className={cn(
-                                        'inline-flex items-center gap-2 rounded-xl px-4 py-2 text-sm font-semibold transition-all duration-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500/50',
-                                        active
-                                            ? 'bg-gradient-to-r from-cyan-500/20 to-emerald-500/15 text-white shadow-[0_0_18px_rgba(34,211,238,0.18)] ring-1 ring-cyan-400/30'
-                                            : 'text-slate-400 hover:bg-slate-800/60 hover:text-slate-100'
-                                    )}
+                        <div className="flex min-w-0 flex-col items-stretch gap-1 sm:items-end">
+                            <div className="flex items-center gap-2.5 rounded-2xl border border-slate-800/80 bg-slate-900/50 p-1.5 pl-3 backdrop-blur-xl transition-colors hover:border-cyan-500/40">
+                                <span className="inline-flex shrink-0 items-center gap-1.5 text-xs font-semibold tracking-wide text-cyan-400">
+                                    <Upload size={14} />
+                                    <span className="hidden sm:inline">Target cluster</span>
+                                </span>
+                                <Select
+                                    id="observability-cluster"
+                                    aria-label="Target cluster"
+                                    value={clusterId}
+                                    onChange={(event) => setClusterId(event.target.value)}
+                                    disabled={clusters.length === 0}
+                                    className="w-full min-w-0 sm:w-56"
                                 >
-                                    <Icon className={cn('h-4 w-4', active ? 'text-cyan-300' : 'text-slate-500')} />
-                                    {tab.label}
-                                </button>
-                            );
-                        })}
+                                    {clusters.length === 0 && <option value="">No ready clusters</option>}
+                                    {clusters.map((cluster) => (
+                                        <option key={cluster.id} value={cluster.id}>
+                                            {cluster.name || cluster.id}
+                                        </option>
+                                    ))}
+                                </Select>
+                            </div>
+                            {clustersError && (
+                                <p className="flex items-center gap-1.5 text-[11px] text-red-300/90">
+                                    <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                                    {clustersError.message || 'Unable to load clusters'}
+                                </p>
+                            )}
+                        </div>
                     </div>
                 </section>
 
@@ -355,13 +323,25 @@ export default function ClusterMonitoringStackDashboard({ onNavigateBack, onTogg
                         </section>
                     ) : (
                     <>
-                <section className="relative overflow-hidden rounded-2xl border border-slate-800/80 bg-gradient-to-br from-slate-900/80 via-slate-900/40 to-slate-950/90 p-5 shadow-xl backdrop-blur-xl">
-                    <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+                <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+                        <form onSubmit={applyNamespace} className="relative rounded-xl border border-slate-800/80 bg-slate-950/55 p-4 shadow-inner">
+                            <div className="absolute right-3 top-3 text-cyan-400/20">
+                                <Sparkles className="h-5 w-5" />
+                            </div>
+                            <SectionLabel tone="sky">Namespace</SectionLabel>
+                            <div className="mt-3 flex items-center gap-3">
+                                <Input
+                                    id="monitoring-namespace"
+                                    value={namespaceInput}
+                                    onChange={(event) => setNamespaceInput(event.target.value)}
+                                    placeholder={DEFAULT_NAMESPACE}
+                                    className="flex-1"
+                                />
+                                <Button type="submit" variant="secondary" size="sm">Inspect</Button>
+                            </div>
+                        </form>
                         <div className="relative rounded-xl border border-slate-800/80 bg-slate-950/55 p-4 shadow-inner">
-                            <SectionLabel tone="sky">Observability UI</SectionLabel>
-                            <p className="mt-1 text-xs text-slate-500">
-                                Open the Prometheus and Grafana web UIs for this namespace through a forwarded tunnel.
-                            </p>
+                            <SectionLabel tone="sky">GUIs</SectionLabel>
                             <div className="mt-3 flex flex-wrap items-center gap-2">
                                 <Button
                                     variant="outline"
@@ -389,43 +369,7 @@ export default function ClusterMonitoringStackDashboard({ onNavigateBack, onTogg
                                 )}
                             </div>
                         </div>
-                        <form onSubmit={applyNamespace} className="relative rounded-xl border border-slate-800/80 bg-slate-950/55 p-4 shadow-inner">
-                            <div className="absolute right-3 top-3 text-cyan-400/20">
-                                <Sparkles className="h-5 w-5" />
-                            </div>
-                            <SectionLabel tone="sky">Observability target</SectionLabel>
-                            <div className="flex-1">
-                                <Label htmlFor="monitoring-namespace">Observability namespace</Label>
-                                <Input
-                                    id="monitoring-namespace"
-                                    value={namespaceInput}
-                                    onChange={(event) => setNamespaceInput(event.target.value)}
-                                    placeholder={DEFAULT_NAMESPACE}
-                                />
-                            </div>
-                            <div className="mt-3 flex items-center justify-between gap-3">
-                                <span className="text-[10px] leading-relaxed text-slate-500">
-                                    Uses the active kube context. No kubeconfig is accepted from the browser.
-                                </span>
-                                <Button type="submit" variant="secondary" size="sm">Inspect</Button>
-                            </div>
-                        </form>
-                    </div>
-
-                    {snapshot?.status === 'ready' && !operationId && (
-                        <div className="mt-4 flex flex-col justify-between gap-4 rounded-xl border border-slate-800/80 bg-slate-950/55 p-4 shadow-inner sm:flex-row sm:items-center">
-                            <div>
-                                <SectionLabel tone="sky">Stack lifecycle</SectionLabel>
-                                <p className="mt-1 text-xs text-slate-500">
-                                    Reinstalling removes the existing release and deletes the monitoring namespace, permanently deleting collected metrics.
-                                </p>
-                            </div>
-                            <Button variant="outline" size="sm" onClick={openReinstall}>
-                                <RefreshCw className="h-3.5 w-3.5 text-emerald-300" /> Reinstall stack
-                            </Button>
-                        </div>
-                    )}
-                </section>
+                </div>
 
                 {status.error && (
                     <div
@@ -527,12 +471,12 @@ export default function ClusterMonitoringStackDashboard({ onNavigateBack, onTogg
                                 </div>
                             </div>
                             {snapshot.status === 'absent' && !operationId ? (
-                                <Button size="sm" onClick={openInstall}>
+                                <Button variant="sky" size="sm" onClick={openInstall}>
                                     Install stack
                                 </Button>
                             ) : snapshot.status === 'degraded' && !operationId ? (
-                                <Button size="sm" onClick={openReinstall}>
-                                    Reinstall stack
+                                <Button variant="sky" size="sm" onClick={openReinstall}>
+                                    Reinstall
                                 </Button>
                             ) : (
                                 <Button variant="secondary" size="sm" onClick={refreshStatus} isLoading={status.loading}>
@@ -547,13 +491,20 @@ export default function ClusterMonitoringStackDashboard({ onNavigateBack, onTogg
                     <LoadingState label="Discovering observability infrastructure…" />
                 ) : snapshot ? (
                     <>
-                        <ClusterStackSummary snapshot={snapshot} operation={operation} />
+                        <ClusterStackSummary snapshot={snapshot} />
                         <ClusterStackOperationProgress
                             operation={operation}
                             error={operationError}
                             onRetryPreflight={snapshot.status === 'absent' ? openInstall : null}
                         />
-                        <ClusterStackComponentTable components={snapshot.components} />
+                        <ClusterStackComponentTable
+                            components={snapshot.components}
+                            actions={snapshot.status === 'ready' && !operationId ? (
+                                <Button variant="sky" size="sm" onClick={openReinstall}>
+                                    <RefreshCw className="h-3.5 w-3.5" /> Reinstall
+                                </Button>
+                            ) : null}
+                        />
 
                         {snapshot.status === 'absent' && !operationId && (
                             <div className="relative overflow-hidden rounded-2xl border border-cyan-500/20 bg-gradient-to-br from-cyan-950/40 via-slate-900/80 to-slate-950 p-2 shadow-xl">
@@ -561,7 +512,7 @@ export default function ClusterMonitoringStackDashboard({ onNavigateBack, onTogg
                                     icon={<CloudCog className="h-10 w-10" />}
                                     title="Observability stack is not installed"
                                     message="Run mandatory preflight checks, review the installation plan, then install Prometheus and Grafana infrastructure."
-                                    action={<Button onClick={openInstall}>Install observability stack</Button>}
+                                    action={<Button variant="sky" onClick={openInstall}>Install observability stack</Button>}
                                 />
                             </div>
                         )}
@@ -572,7 +523,7 @@ export default function ClusterMonitoringStackDashboard({ onNavigateBack, onTogg
                                     icon={<AlertTriangle className="h-10 w-10" />}
                                     title="Observability stack is degraded"
                                     message="Review component diagnostics, or reinstall the stack. Reinstalling removes the existing release and deletes stored metrics."
-                                    action={<Button onClick={openReinstall}>Reinstall stack</Button>}
+                                    action={<Button variant="sky" onClick={openReinstall}>Reinstall</Button>}
                                 />
                             </div>
                         )}
@@ -608,7 +559,6 @@ export default function ClusterMonitoringStackDashboard({ onNavigateBack, onTogg
                         />
                     )
                 )}
-            </main>
 
             <InstallClusterStackModal
                 isOpen={installOpen}
@@ -618,6 +568,6 @@ export default function ClusterMonitoringStackDashboard({ onNavigateBack, onTogg
                 onClose={() => setInstallOpen(false)}
                 onOperationStarted={startOperation}
             />
-        </div>
+        </ModulePage>
     );
 }
