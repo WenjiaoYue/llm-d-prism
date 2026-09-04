@@ -84,7 +84,6 @@ DEFAULT_RUNTIME_ENVIRONMENT = {
     "LLM_D_BENCH_RETAIN_NAMESPACE_ON_FAILURE": "true",
 }
 
-
 @dataclass(frozen=True)
 class RegisteredGuideRuntime:
     """Immutable deployment metadata for one server-approved Guide."""
@@ -176,6 +175,7 @@ class RestrictedKubectlRunner:
         self._kubectl_path = kubectl_path
         self._namespace_prefix = namespace_prefix
         self._restored_namespaces: set[str] = set()
+        self._registered_namespaces: set[str] = set()
         self._timeout_seconds = timeout_seconds
         self._environment = {**os.environ, "KUBECONFIG": kubeconfig} if kubeconfig else None
         self._evidence: list[CommandEvidence] = []
@@ -183,8 +183,15 @@ class RestrictedKubectlRunner:
     def register_restored_namespace(self, namespace: str) -> None:
         self._restored_namespaces.add(namespace)
 
+    def register_namespace(self, namespace: str) -> None:
+        self._registered_namespaces.add(namespace)
+
     def allows_namespace(self, namespace: str) -> bool:
-        return namespace.startswith(self._namespace_prefix) or namespace in self._restored_namespaces
+        return (
+            namespace.startswith(self._namespace_prefix)
+            or namespace in self._registered_namespaces
+            or namespace in self._restored_namespaces
+        )
 
     async def __call__(self, command: list[str]) -> tuple[int, str, str]:
         self._validate(command)
@@ -843,14 +850,25 @@ def _build_precise_prefix_cache_routing_provider(settings: RuntimeEnvironment) -
 def build_namespace_factory(namespace_prefix: str):
     """Build DNS-safe namespaces unique to one Guide deployment request."""
     def namespace_factory(request) -> str:
-        guide_id = str(request.provenance["guide_id"])
+        policy = request.deployment_policy.value.get("namespace_policy") or {}
+        requested_prefix = policy.get("prefix") if isinstance(policy, dict) else None
         artifact = request.configuration_artifacts[0]
         content = json.loads(artifact.content or "{}")
-        decode = content.get("decode") if isinstance(content, dict) else {}
-        prefill = content.get("prefill") if isinstance(content, dict) else {}
-        replicas = int(decode.get("replicaCount", prefill.get("replicaCount", 1))) if isinstance(decode, dict) and isinstance(prefill, dict) else 1
-        tensor_parallelism = int(decode.get("tensorParallelSize", prefill.get("tensorParallelSize", 1))) if isinstance(decode, dict) and isinstance(prefill, dict) else 1
+        decode = content.get("decode") if isinstance(content, dict) else None
+        prefill = content.get("prefill") if isinstance(content, dict) else None
+        decode = decode if isinstance(decode, dict) else {}
+        prefill = prefill if isinstance(prefill, dict) else {}
+        replicas = int(decode.get("replicaCount", prefill.get("replicaCount", 1)))
+        tensor_parallelism = int(decode.get("tensorParallelSize", prefill.get("tensorParallelSize", 1)))
         timestamp = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S%f")
+        if requested_prefix is not None:
+            if not isinstance(requested_prefix, str) or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*-", requested_prefix):
+                raise RuntimeConfigurationError("deployment namespace policy prefix is invalid")
+            suffix = f"{replicas}-{tensor_parallelism}-{timestamp}"
+            if len(requested_prefix) + len(suffix) > 63:
+                raise RuntimeConfigurationError("deployment namespace policy prefix leaves no space for the namespace suffix")
+            return f"{requested_prefix}{suffix}"
+        guide_id = str(request.provenance["guide_id"])
         suffix = f"-{replicas}-{tensor_parallelism}-{timestamp}"
         available_guide_length = 63 - len(namespace_prefix) - len(suffix)
         normalized_guide_id = re.sub(r"[^a-z0-9-]+", "-", guide_id.lower()).strip("-")

@@ -3,6 +3,8 @@ import { CheckCircle2, ChevronLeft, ChevronRight, RefreshCw, Rocket, Search, Ser
 import {
     deleteDeploymentExecution,
     listDeploymentExecutions,
+    pendingDeploymentExecutions,
+    searchLocalDeploymentRuns,
     updateDeploymentMetadata,
 } from '../OptimizationWorkspace/remoteDeployBackend';
 import { manageDeploymentMonitoring } from '../ClusterMonitoringStack/clusterMonitoringStackBackend';
@@ -95,13 +97,19 @@ export function DeploymentManagementPage({ onNavigate } = {}) {
 
         if (loadedOnceRef.current) setRefreshing(true);
         try {
-            const results = await listDeploymentExecutions({
+            const executions = await listDeploymentExecutions({
                 query,
                 statuses: [...statuses],
                 clusterId,
                 signal: controller.signal,
             });
             if (requestRef.current !== requestId) return;
+            const runs = await searchLocalDeploymentRuns(query);
+            if (requestRef.current !== requestId) return;
+            const pending = pendingDeploymentExecutions(runs, new Set(executions.map((item) => item.execution_id)))
+                .filter((item) => !clusterId || item.cluster_id === clusterId)
+                .filter((item) => statuses.size === 0 || statuses.has(item.status));
+            const results = [...pending, ...executions];
             setItems(results);
             setError('');
             loadedOnceRef.current = true;
@@ -165,6 +173,7 @@ export function DeploymentManagementPage({ onNavigate } = {}) {
     };
 
     const handleSave = async ({ displayName, description }) => {
+        if (selected.pending) return;
         const executionId = selected.execution_id;
         setMutatingId(executionId);
         try {
@@ -178,6 +187,7 @@ export function DeploymentManagementPage({ onNavigate } = {}) {
     };
 
     const handleDelete = async ({ deleteNamespace = false } = {}) => {
+        if (selected.pending) return;
         const executionId = selected.execution_id;
         setMutatingId(executionId);
         try {

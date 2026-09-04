@@ -153,7 +153,7 @@ def serving_metadata(case, execution) -> dict[str, Any]:
     backend = (
         "sglang"
         if "sglang" in manifest_ref or "sglang" in provider_ref
-        else "vllm"
+        else "vLLM"
         if "vllm" in manifest_ref or provider_ref == "optimized-baseline"
         else None
     )

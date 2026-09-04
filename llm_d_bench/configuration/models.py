@@ -146,6 +146,7 @@ class RenderOptions(BaseModel):
     cluster_ref: ClusterReference
     deployment: DeploymentContract
     model_secret: ModelSecretConfiguration = Field(default_factory=ModelSecretConfiguration, alias="modelSecret")
+    deployment_name: str | None = Field(default=None, min_length=1, max_length=120, alias="deploymentName")
 
     @model_validator(mode="after")
     def source_matches_provider(self) -> RenderOptions:

@@ -31,6 +31,10 @@ from llm_d_bench.deploy.executions import (
     update_execution_metadata,
 )
 from llm_d_bench.utils.kubernetes import PortForwardError
+from llm_d_bench.deploy.standard_kubernetes_service import (
+    StandardKubernetesServiceRequest,
+    build_standard_kubernetes_service_configuration,
+)
 
 router = APIRouter(prefix="/api/v1/deployments", tags=["deployments"])
 _store = deployment_run_manager.store
@@ -113,6 +117,24 @@ async def create_run(request: DeploymentRunCreateRequest):
         return await deployment_run_manager.start_run(request)
     except ValueError as error:
         raise HTTPException(status_code=503, detail=str(error)) from error
+
+
+@router.post("/standard-vllm-runs")
+async def create_standard_kubernetes_service_run(request: StandardKubernetesServiceRequest):
+    """Create the current vLLM implementation of a Standard service run."""
+    try:
+        configuration = build_standard_kubernetes_service_configuration(request)
+        return await deployment_run_manager.start_run(DeploymentRunCreateRequest(
+            configurations=[configuration],
+            provenance={
+                "deployment_source": {"kind": "standard-kubernetes-service"},
+                "cluster_session_id": request.cluster_session_id,
+                "deployment_name": request.deployment_name,
+                "model_market": {"deployment_name": request.deployment_name},
+            },
+        ))
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
 
 
 def _list_runs(query: str = ""):

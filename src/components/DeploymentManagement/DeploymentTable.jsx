@@ -40,38 +40,40 @@ function RowActions({ item, busy, onInspect, onEdit, onDelete, onNavigate }) {
     const name = deploymentTitle(item);
     return (
         <div className="flex items-center justify-end gap-1">
-            {busy && <Loader2 size={14} className="mr-1 animate-spin text-cyan-300" aria-hidden="true" />}
-            <DeploymentMonitoringButton deployment={item} onNavigate={onNavigate} />
-            <button
-                type="button"
-                onClick={() => onInspect(item)}
-                disabled={busy}
-                aria-label={`View details of ${name}`}
-                title="View details"
-                className="rounded-lg p-1.5 text-slate-400 transition hover:bg-slate-800/70 hover:text-slate-100 disabled:opacity-40"
-            >
-                <Info size={14} />
-            </button>
-            <button
-                type="button"
-                onClick={() => onEdit(item)}
-                disabled={busy}
-                aria-label={`Edit description of ${name}`}
-                title="Edit name and description"
-                className="rounded-lg p-1.5 text-slate-400 transition hover:bg-slate-800/70 hover:text-cyan-300 disabled:opacity-40"
-            >
-                <Pencil size={14} />
-            </button>
-            <button
-                type="button"
-                onClick={() => onDelete(item)}
-                disabled={busy || Boolean(blocked)}
-                aria-label={`Delete ${name}`}
-                title={blocked || 'Delete deployment'}
-                className="rounded-lg p-1.5 text-slate-400 transition hover:bg-rose-500/10 hover:text-rose-300 disabled:opacity-40"
-            >
-                <Trash2 size={14} />
-            </button>
+            <>
+                {busy && <Loader2 size={14} className="mr-1 animate-spin text-cyan-300" aria-hidden="true" />}
+                {!item.pending && <DeploymentMonitoringButton deployment={item} onNavigate={onNavigate} />}
+                <button
+                    type="button"
+                    onClick={() => onInspect(item)}
+                    disabled={busy}
+                    aria-label={`View details of ${name}`}
+                    title="View details"
+                    className="rounded-lg p-1.5 text-slate-400 transition hover:bg-slate-800/70 hover:text-slate-100 disabled:opacity-40"
+                >
+                    <Info size={14} />
+                </button>
+                {!item.pending && <button
+                    type="button"
+                    onClick={() => onEdit(item)}
+                    disabled={busy}
+                    aria-label={`Edit description of ${name}`}
+                    title="Edit name and description"
+                    className="rounded-lg p-1.5 text-slate-400 transition hover:bg-slate-800/70 hover:text-cyan-300 disabled:opacity-40"
+                >
+                    <Pencil size={14} />
+                </button>}
+                {!item.pending && <button
+                    type="button"
+                    onClick={() => onDelete(item)}
+                    disabled={busy || Boolean(blocked)}
+                    aria-label={`Delete ${name}`}
+                    title={blocked || 'Delete deployment'}
+                    className="rounded-lg p-1.5 text-slate-400 transition hover:bg-rose-500/10 hover:text-rose-300 disabled:opacity-40"
+                >
+                    <Trash2 size={14} />
+                </button>}
+            </>
         </div>
     );
 }

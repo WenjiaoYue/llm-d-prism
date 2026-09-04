@@ -28,6 +28,7 @@ import PdDisaggregationDashboard from './components/PdDisaggregationDashboard';
 import ClusterMonitoringStackDashboard from './components/ClusterMonitoringStack/ClusterMonitoringStackDashboard';
 import OptimizationClusterOverview from './components/OptimizationClusterOverview';
 import DeploymentManagementPage from './components/DeploymentManagement/DeploymentManagementPage';
+import ModelMarketPage from './components/ModelMarketPage';
 import SubmitValidationPage from './components/DataConnections/SubmitValidationPage';
 import OptimizationEvaluateWorkspace from './components/OptimizationEvaluateWorkspaceV2';
 import EvaluationDashboard from './components/EvaluationDashboard';
@@ -308,6 +309,7 @@ function App() {
             {currentView === 'cluster-monitoring-stack' && <ClusterMonitoringStackDashboard onNavigateBack={() => handleNavigate('home')} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} initialClusterId={navigationParams.clusterId} initialProfileDeployment={navigationParams.profileDeployment} />}
             {currentView === 'clusters' && <OptimizationClusterOverview onNavigate={handleNavigate} onNavigateBack={() => handleNavigate('home')} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} />}
             {currentView === 'optimization-deployments' && <DeploymentManagementPage onNavigate={handleNavigate} />}
+            {currentView === 'model-market' && <ModelMarketPage onNavigate={handleNavigate} />}
             {currentView === 'optimization-evaluate' && <EvaluationDashboard onNavigate={handleNavigate} />}
             {currentView === 'optimization-evaluation-details' && <OptimizationEvaluationDetails onNavigate={handleNavigate} />}
             {currentView === 'optimization-explore' && <OptimizationConfiguration onNavigate={handleNavigate} />}

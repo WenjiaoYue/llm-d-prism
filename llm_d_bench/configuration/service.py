@@ -168,6 +168,8 @@ def render_configuration(request: RenderRequest) -> RenderResponse:
         "manifest_checksum": content["officialGuide"]["manifestChecksum"],
         "renderer_version": "1.0",
     }
+    if request.render.deployment_name:
+        provenance["deployment_name"] = request.render.deployment_name
     return RenderResponse(
         deployable_configuration=DeployableConfiguration(
             type=candidate.type,
