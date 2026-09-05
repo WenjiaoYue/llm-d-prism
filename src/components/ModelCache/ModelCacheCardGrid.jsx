@@ -34,7 +34,7 @@ function ModelCacheCard({ item, modelType, busy, clusterNameById, volumeNameById
                         </span>
                     ) : (
                         <span className="mt-1 inline-flex items-center rounded-full border border-slate-600/40 bg-slate-700/20 px-1.5 py-0.5 text-[9px] font-medium text-slate-400">
-                            未被标注
+                            Unlabeled
                         </span>
                     )}
                 </div>

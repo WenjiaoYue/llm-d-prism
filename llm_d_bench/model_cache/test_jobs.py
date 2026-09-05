@@ -22,6 +22,7 @@ from llm_d_bench.model_cache.jobs import (
     _environment,
     _job_manifest,
     delete_jobs_for_volume,
+    poll_progress,
     start_delete,
     start_download,
 )
@@ -210,6 +211,21 @@ async def test_ensure_token_secret_raises_when_source_secret_missing_hf_token(mo
     )
     with pytest.raises(ModelCacheJobError):
         await _ensure_token_secret(entry, namespace="llm-d-bench-storage")
+
+
+@pytest.mark.asyncio
+async def test_poll_progress_recovers_empty_shared_node_progress(monkeypatch):
+    async def fake_list_resources(*args, **kwargs):
+        return [{
+            "metadata": {"name": "model-cache-download-model-cache-abc123"},
+            "status": {"succeeded": 1},
+        }]
+
+    monkeypatch.setattr(jobs_module, "list_resources", fake_list_resources)
+    entry = _entry(id="model-cache-abc123", nodeProgress=[])
+    refreshed = await poll_progress(entry, volume=_nfs_volume(), action="download")
+
+    assert [(progress.node, progress.status) for progress in refreshed.node_progress] == [("*", "ready")]
 
 
 @pytest.mark.asyncio

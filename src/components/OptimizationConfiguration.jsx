@@ -16,6 +16,7 @@ import { loadConfigurationCapabilities, renderConfiguration, saveConfiguration }
 import { MultiSelectDropdown } from './common/MultiSelectDropdown';
 import { listStorageVolumes } from './StorageManagement/storageManagementBackend';
 import { listModelCacheEntries } from './ModelCache/modelCacheBackend';
+import { sourceRepository } from './ModelCache/modelCachePresentation';
 
 const PREFILL_KEY = 'prism_evaluate_prefill_workloads';
 const ARTIFACT_KEY = 'prism_evaluate_configuration_artifact';
@@ -25,6 +26,7 @@ const MODEL_MARKET_DRAFT_KEY = 'prism_model_market_draft';
 const inputClass =
     'mt-1 h-9 w-full border border-slate-700 bg-slate-950 px-2 text-xs text-slate-100 outline-none focus:border-cyan-500';
 const labelClass = 'text-[11px] font-medium uppercase tracking-wide text-slate-400';
+const normalizeModelRepository = (value) => String(value || '').split('@')[0].trim().toLowerCase();
 
 const PRECISE_RUN1_RATE_STAGES = [
     [15, 50], [3, 20], [10, 20], [15, 20], [20, 38], [22, 34], [25, 30],
@@ -355,7 +357,7 @@ export default function OptimizationConfiguration({ onNavigate }) {
         let active = true;
         setModelCacheEntriesLoading(true);
         setModelCacheEntriesError('');
-        listModelCacheEntries({ storageVolumeId: modelCacheVolumeId })
+        listModelCacheEntries({ clusterId: selectedClusterId, storageVolumeId: modelCacheVolumeId })
             .then((items) => {
                 if (!active) return;
                 setModelCacheEntries(items);
@@ -367,7 +369,7 @@ export default function OptimizationConfiguration({ onNavigate }) {
             })
             .finally(() => active && setModelCacheEntriesLoading(false));
         return () => { active = false; };
-    }, [modelSource, modelCacheVolumeId]);
+    }, [modelSource, modelCacheVolumeId, selectedClusterId]);
 
     useEffect(() => {
         const requested = pendingIntent?.workloads?.[0];
@@ -535,7 +537,10 @@ export default function OptimizationConfiguration({ onNavigate }) {
         if (modelCacheEntriesError) return { state: 'error', message: modelCacheEntriesError };
         const trimmed = model.trim();
         if (!trimmed) return { state: 'no-model' };
-        const ready = modelCacheEntries.some((entry) => entry.status === 'ready' && entry.source?.huggingface?.repoId === trimmed);
+        const expected = normalizeModelRepository(trimmed);
+        const ready = modelCacheEntries.some((entry) => (
+            entry.status === 'ready' && normalizeModelRepository(sourceRepository(entry)) === expected
+        ));
         if (!ready) {
             return {
                 state: 'missing',
@@ -618,6 +623,9 @@ export default function OptimizationConfiguration({ onNavigate }) {
         setPlanError('');
         setPlanResult(null);
         try {
+            if (modelSource === 'auto-cache' && modelCacheValidation.state !== 'ready') {
+                throw new Error(modelCacheValidation.message || 'Select a Model Cache storage volume that has this model ready before generating a configuration');
+            }
             const current = await requireSelectedCluster();
             const result = await planGuideDeployment(planningRequest(current, Number(replicas), Number(tensorParallelSize), Number(prefillReplicas), Number(prefillTensorParallelSize), selection, selectedDeploymentVariants[0]));
             setPlanResult(result);
@@ -740,6 +748,9 @@ export default function OptimizationConfiguration({ onNavigate }) {
         setUploadingConfiguration(true);
         setUploadError('');
         try {
+            if (modelSource === 'auto-cache' && modelCacheValidation.state !== 'ready') {
+                throw new Error(modelCacheValidation.message || 'Select a Model Cache storage volume that has this model ready before uploading a configuration');
+            }
             const renderedManifest = await file.text();
             if (!renderedManifest.trim()) throw new Error('The selected YAML file is empty');
             const targetCluster = await requireSelectedCluster();
@@ -1022,9 +1033,11 @@ export default function OptimizationConfiguration({ onNavigate }) {
                             <option key={volume.id} value={volume.id}>{volume.name} ({volume.kind}: {volume.localDisk?.hostPath || (volume.nfs ? `${volume.nfs.server}:${volume.nfs.path}` : volume.dynamicPvc ? volume.dynamicPvc.storageClass : volume.id)})</option>
                         ))}
                     </select>
-                    <p className="mt-1 text-[10px] text-amber-300">Mounted at /model-cache and used as HF_HOME. Only registered, ready Model Cache storage volumes are listed.</p>
                     {modelCacheVolumesError && <p className="mt-1 text-[10px] text-rose-400">{modelCacheVolumesError}</p>}
                     {modelCacheEntriesError && <p className="mt-1 text-[10px] text-rose-400">{modelCacheEntriesError}</p>}
+                    {modelCacheValidation.state === 'loading' && (
+                        <p className="mt-1 text-[10px] text-slate-500">Checking whether this model is cached…</p>
+                    )}
                     {modelCacheValidation.state === 'missing' && (
                         <p className="mt-1 text-[10px] text-rose-400">
                             {modelCacheValidation.message} <button type="button" className="underline" onClick={() => onNavigate?.('model-cache')}>Open Model Cache</button>

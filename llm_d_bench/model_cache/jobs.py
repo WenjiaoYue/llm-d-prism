@@ -60,6 +60,16 @@ def _job_name(entry: ModelCacheEntry, *, node: str, action: str) -> str:
     return f"model-cache-{action}-{entry.id}{suffix}"[:63].rstrip("-")
 
 
+def _node_from_job_name(entry: ModelCacheEntry, *, name: str, action: str) -> str | None:
+    shared_name = _job_name(entry, node=_ALL_NODES_KEY, action=action)
+    if name == shared_name:
+        return _ALL_NODES_KEY
+    prefix = f"{shared_name}-"
+    if name.startswith(prefix):
+        return name.removeprefix(prefix)
+    return None
+
+
 def _download_command(entry: ModelCacheEntry) -> list[str]:
     source = entry.source
     if source.kind != ModelSourceKind.HUGGINGFACE or not source.huggingface:
@@ -429,12 +439,17 @@ async def poll_progress(entry: ModelCacheEntry, *, volume: StorageVolume, action
     jobs_by_node: dict[str, dict] = {}
     for job in jobs:
         name = str((job.get("metadata") or {}).get("name") or "")
-        node = next(
-            (progress.node for progress in entry.node_progress if name == _job_name(entry, node=progress.node, action=action)),
-            None,
-        )
+        node = next((
+            progress.node for progress in entry.node_progress
+            if name == _job_name(entry, node=progress.node, action=action)
+        ), None) or _node_from_job_name(entry, name=name, action=action)
         if node is not None:
             jobs_by_node[node] = job
+    if not entry.node_progress and jobs_by_node:
+        entry.node_progress = [
+            NodeDownloadStatus(node=node, status="downloading")
+            for node in sorted(jobs_by_node)
+        ]
     for progress in entry.node_progress:
         job = jobs_by_node.get(progress.node)
         if job is None:

@@ -145,6 +145,46 @@ def test_standard_kubernetes_service_configuration_uses_named_pvc_for_model_cach
     assert "mountPath" not in configuration.content["runtime"]
 
 
+def test_standard_kubernetes_service_configuration_uses_registered_model_cache_storage():
+    request = StandardKubernetesServiceRequest(
+        model="Qwen/Qwen3-0.6B",
+        deployment_name="qwen3-model-cache",
+        cluster_session_id="a" * 36,
+        replicas=1,
+        tensor_parallel_size=1,
+        storage_type="model-cache",
+        storage_volume_id="storage-model-cache",
+    )
+
+    configuration = build_standard_kubernetes_service_configuration(request)
+
+    assert configuration.content["runtime"]["storageVolumeId"] == "storage-model-cache"
+    assert "mountPath" not in configuration.content["runtime"]
+    assert "pvcName" not in configuration.content["runtime"]
+
+
+def test_ready_model_cache_entry_exists_requires_matching_ready_huggingface_model():
+    ready_entry = SimpleNamespace(
+        status="ready",
+        source=SimpleNamespace(huggingface=SimpleNamespace(repo_id="Qwen/Qwen3-0.6B")),
+    )
+    downloading_entry = SimpleNamespace(
+        status="downloading",
+        source=SimpleNamespace(huggingface=SimpleNamespace(repo_id="Qwen/Qwen3-0.6B")),
+    )
+
+    assert router._ready_model_cache_entry_exists([downloading_entry, ready_entry], "qwen/qwen3-0.6b")
+
+
+def test_ready_model_cache_entry_exists_rejects_missing_model():
+    ready_entry = SimpleNamespace(
+        status="ready",
+        source=SimpleNamespace(huggingface=SimpleNamespace(repo_id="TheBloke/Mistral-7B-Instruct-v0.2-GGUF")),
+    )
+
+    assert not router._ready_model_cache_entry_exists([ready_entry], "Qwen/Qwen3-0.6B")
+
+
 def test_standard_kubernetes_service_configuration_accepts_empty_pvc_name_for_local_cache():
     request = StandardKubernetesServiceRequest(
         model="Qwen/Qwen3-0.6B",

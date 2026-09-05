@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CheckCircle2, ChevronLeft, ChevronRight, RefreshCw, Rocket, Search, ServerCog } from 'lucide-react';
 import {
     deleteDeploymentExecution,
+    connectDeploymentExecution,
     listDeploymentExecutions,
     pendingDeploymentExecutions,
     searchLocalDeploymentRuns,
@@ -52,6 +53,7 @@ export function DeploymentManagementPage({ onNavigate } = {}) {
     const [dialog, setDialog] = useState(null);
     const [selected, setSelected] = useState(null);
     const [mutatingId, setMutatingId] = useState(null);
+    const [connectingEndpointId, setConnectingEndpointId] = useState('');
     const [notice, setNotice] = useState('');
     const [page, setPage] = useState(0);
     const [pageSize, setPageSize] = useState(DEFAULT_PAGE_SIZE);
@@ -206,6 +208,28 @@ export function DeploymentManagementPage({ onNavigate } = {}) {
         }
     };
 
+    const handleConnectLocalEndpoint = async (item) => {
+        if (!item?.execution_id) return;
+        setConnectingEndpointId(item.execution_id);
+        setError('');
+        try {
+            const result = await connectDeploymentExecution(item.execution_id);
+            const forwarded = result?.forwarded_endpoint || result?.endpoint || '';
+            if (forwarded) {
+                setItems((current) => current.map((deployment) => (
+                    deployment.execution_id === item.execution_id
+                        ? { ...deployment, forwarded_endpoint: forwarded }
+                        : deployment
+                )));
+                setNotice('Local endpoint connected');
+            }
+        } catch (failure) {
+            setError(errorMessage(failure, 'Unable to connect local endpoint'));
+        } finally {
+            setConnectingEndpointId('');
+        }
+    };
+
     const toggleStatus = (value) => {
         // MultiSelectDropdown emits '' for the "All" entry.
         if (!value) {
@@ -333,11 +357,13 @@ export function DeploymentManagementPage({ onNavigate } = {}) {
                     <DeploymentTable
                         items={pagedItems}
                         mutatingId={mutatingId}
+                        connectingEndpointId={connectingEndpointId}
                         clusterNameById={clusterNameById}
                         onInspect={openDialog('details')}
                         onEdit={openDialog('edit')}
                         onDelete={openDialog('delete')}
                         onNavigate={onNavigate}
+                        onConnectLocalEndpoint={handleConnectLocalEndpoint}
                     />
                     <div className="mt-2 flex flex-col gap-3 border-t border-slate-800/60 px-1 pt-4 text-xs text-slate-400 sm:flex-row sm:items-center sm:justify-between">
                         <span>

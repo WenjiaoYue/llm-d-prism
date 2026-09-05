@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { RefreshCw } from 'lucide-react';
 import { Modal } from '../ui/Modal';
 import { Button } from '../ui/Button';
@@ -6,20 +6,26 @@ import { Select } from '../ui/FormControls';
 import { getModelCacheEntryLogs } from './modelCacheBackend';
 import { errorMessage, sourceDisplayName, statusDotClass, statusLabel } from './modelCachePresentation';
 
+const LOG_POLL_INTERVAL_MS = 3000;
+
 export function ModelCacheLogsModal({ entry, onClose }) {
     const nodes = entry?.nodeProgress || [];
     const [node, setNode] = useState(nodes[0]?.node || '');
     const [logs, setLogs] = useState('');
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState('');
+    const loadedOnceRef = useRef(false);
 
     const load = async (targetNode) => {
         if (!entry) return;
-        setLoading(true);
+        // Only show the full-page "Loading…" state the first time; later
+        // polls refresh the text in place so it doesn't flicker/scroll.
+        if (!loadedOnceRef.current) setLoading(true);
         setError('');
         try {
             const result = await getModelCacheEntryLogs(entry.id, { node: targetNode || undefined });
             setLogs(result);
+            loadedOnceRef.current = true;
         } catch (failure) {
             setError(errorMessage(failure, 'Failed to load logs'));
         } finally {
@@ -28,7 +34,18 @@ export function ModelCacheLogsModal({ entry, onClose }) {
     };
 
     useEffect(() => {
+        loadedOnceRef.current = false;
         load(node);
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [entry?.id, node]);
+
+    // Keep the log view live while the modal is open -- download logs change
+    // continuously while a model is still downloading, so a manual refresh
+    // button alone isn't enough.
+    useEffect(() => {
+        if (!entry) return undefined;
+        const timer = setInterval(() => load(node), LOG_POLL_INTERVAL_MS);
+        return () => clearInterval(timer);
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [entry?.id, node]);
 

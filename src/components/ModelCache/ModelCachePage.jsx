@@ -167,7 +167,7 @@ export function ModelCachePage() {
         return () => clearTimeout(timer);
     }, [notice]);
 
-    const UNLABELED_TYPE = '未被标注';
+    const UNLABELED_TYPE = 'Unlabeled';
 
     // Cross-reference each cached model's source repository against the
     // (frontend-only) Model Market catalog so we can show/filter by model

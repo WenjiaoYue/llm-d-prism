@@ -54,6 +54,17 @@ class RestartCaseRequest(BaseModel):
     model_token: str | None = None
 
 
+def _ready_model_cache_entry_exists(entries, model: str) -> bool:
+    expected = model.strip().lower()
+    for entry in entries:
+        source = getattr(entry, "source", None)
+        huggingface = getattr(source, "huggingface", None)
+        repo_id = str(getattr(huggingface, "repo_id", "") or "").strip().lower()
+        if repo_id == expected and getattr(entry, "status", "") == "ready":
+            return True
+    return False
+
+
 async def _refresh_deployment_record(run) -> None:
     try:
         refreshable_cases = {
@@ -123,6 +134,22 @@ async def create_run(request: DeploymentRunCreateRequest):
 async def create_standard_kubernetes_service_run(request: StandardKubernetesServiceRequest):
     """Create the current vLLM implementation of a Standard service run."""
     try:
+        if request.storage_type == "model-cache":
+            from llm_d_bench.cluster.sessions import require_active_session
+            from llm_d_bench.model_cache.service import default_service as model_cache_service
+            from llm_d_bench.storage.contracts import StorageVolumePurpose
+            from llm_d_bench.storage.service import get_ready_volume
+
+            session = require_active_session(request.cluster_session_id)
+            volume = await get_ready_volume(request.storage_volume_id, cluster_id=session.server_id)
+            if StorageVolumePurpose.MODEL_CACHE not in volume.purposes:
+                raise ValueError("selected storage volume is not designated for model cache use")
+            entries = await model_cache_service().list(
+                cluster_id=session.server_id,
+                storage_volume_id=request.storage_volume_id,
+            )
+            if not _ready_model_cache_entry_exists(entries, request.model):
+                raise ValueError("selected model is not ready in the selected model cache storage")
         configuration = build_standard_kubernetes_service_configuration(request)
         return await deployment_run_manager.start_run(DeploymentRunCreateRequest(
             configurations=[configuration],
@@ -130,7 +157,11 @@ async def create_standard_kubernetes_service_run(request: StandardKubernetesServ
                 "deployment_source": {"kind": "standard-kubernetes-service"},
                 "cluster_session_id": request.cluster_session_id,
                 "deployment_name": request.deployment_name,
-                "model_market": {"deployment_name": request.deployment_name},
+                "description": request.description.strip(),
+                "model_market": {
+                    "deployment_name": request.deployment_name,
+                    "description": request.description.strip(),
+                },
             },
         ))
     except ValueError as error:

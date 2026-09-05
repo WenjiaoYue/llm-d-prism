@@ -2,8 +2,9 @@ import { useState } from 'react';
 import { Check, Copy, Info, Loader2, Pencil, Trash2 } from 'lucide-react';
 import {
     deletionBlockedReason,
-    deploymentEndpoint,
+    deploymentInternalEndpoint,
     deploymentKind,
+    deploymentLocalEndpoint,
     deploymentTitle,
     shortId,
     statusDotClass,
@@ -31,6 +32,38 @@ function CopyButton({ value, copied, onCopy }) {
             title="Copy endpoint"
         >
             {copied ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+        </button>
+    );
+}
+
+function EndpointCell({ value, copiedEndpoint, onCopy, emptyLabel = '—' }) {
+    if (!value) return <span className="text-slate-600">{emptyLabel}</span>;
+    return (
+        <div className="flex items-center gap-2">
+            <span className="min-w-0 truncate font-mono text-[11px] text-slate-400" title={value}>{value}</span>
+            <CopyButton value={value} copied={copiedEndpoint === value} onCopy={onCopy} />
+        </div>
+    );
+}
+
+function LocalEndpointCell({ item, connecting, copiedEndpoint, onCopy, onConnectLocalEndpoint }) {
+    const localEndpoint = deploymentLocalEndpoint(item);
+    if (localEndpoint) {
+        return <EndpointCell value={localEndpoint} copiedEndpoint={copiedEndpoint} onCopy={onCopy} />;
+    }
+    if (item.pending || item.status !== 'ready' || !item.endpoint) {
+        return <span className="text-slate-600">—</span>;
+    }
+    return (
+        <button
+            type="button"
+            onClick={() => onConnectLocalEndpoint?.(item)}
+            disabled={connecting}
+            className="inline-flex items-center gap-1 rounded-md border border-slate-700 px-2 py-1 text-[10px] font-medium text-slate-300 transition-colors hover:border-cyan-500/40 hover:text-cyan-200 disabled:opacity-40"
+            title="Create local port-forward"
+        >
+            {connecting && <Loader2 size={11} className="animate-spin" aria-hidden="true" />}
+            Connect
         </button>
     );
 }
@@ -78,7 +111,7 @@ function RowActions({ item, busy, onInspect, onEdit, onDelete, onNavigate }) {
     );
 }
 
-export function DeploymentTable({ items, mutatingId, clusterNameById = {}, onInspect, onEdit, onDelete, onNavigate }) {
+export function DeploymentTable({ items, mutatingId, connectingEndpointId = '', clusterNameById = {}, onInspect, onEdit, onDelete, onNavigate, onConnectLocalEndpoint }) {
     const [copiedEndpoint, setCopiedEndpoint] = useState('');
 
     const copyEndpoint = async (value) => {
@@ -96,21 +129,23 @@ export function DeploymentTable({ items, mutatingId, clusterNameById = {}, onIns
         <>
             {/* Desktop table */}
             <div className="hidden overflow-x-auto rounded-xl border border-slate-800/60 lg:block">
-                <table className="w-full min-w-[56rem] border-collapse text-left text-xs">
+                <table className="w-full min-w-[68rem] border-collapse text-left text-xs">
                     <thead className="bg-slate-950/60 text-slate-400">
                         <tr>
                             <th scope="col" className="px-4 py-3 text-[10px] font-semibold uppercase tracking-wider">Deployment</th>
                             <th scope="col" className="px-4 py-3 text-[10px] font-semibold uppercase tracking-wider">Model</th>
                             <th scope="col" className="px-4 py-3 text-[10px] font-semibold uppercase tracking-wider">Type</th>
                             <th scope="col" className="px-4 py-3 text-[10px] font-semibold uppercase tracking-wider">Location</th>
-                            <th scope="col" className="px-4 py-3 text-[10px] font-semibold uppercase tracking-wider">Endpoint</th>
+                            <th scope="col" className="px-4 py-3 text-[10px] font-semibold uppercase tracking-wider">Internal endpoint</th>
+                            <th scope="col" className="px-4 py-3 text-[10px] font-semibold uppercase tracking-wider">Local endpoint</th>
                             <th scope="col" className="px-4 py-3 text-right text-[10px] font-semibold uppercase tracking-wider">Actions</th>
                         </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-800/70">
                         {items.map((item) => {
-                            const endpoint = deploymentEndpoint(item);
+                            const internalEndpoint = deploymentInternalEndpoint(item);
                             const busy = mutatingId === item.execution_id;
+                            const connecting = connectingEndpointId === item.execution_id;
                             return (
                                 <tr
                                     key={item.execution_id}
@@ -136,14 +171,16 @@ export function DeploymentTable({ items, mutatingId, clusterNameById = {}, onIns
                                         <div className="truncate text-[11px] text-slate-500" title={item.namespace || ''}>{item.namespace || '—'}</div>
                                     </td>
                                     <td className="max-w-[220px] px-4 py-3">
-                                        {endpoint ? (
-                                            <div className="flex items-center gap-2">
-                                                <span className="min-w-0 truncate font-mono text-[11px] text-slate-400" title={endpoint}>{endpoint}</span>
-                                                <CopyButton value={endpoint} copied={copiedEndpoint === endpoint} onCopy={copyEndpoint} />
-                                            </div>
-                                        ) : (
-                                            <span className="text-slate-600">—</span>
-                                        )}
+                                        <EndpointCell value={internalEndpoint} copiedEndpoint={copiedEndpoint} onCopy={copyEndpoint} />
+                                    </td>
+                                    <td className="max-w-[220px] px-4 py-3">
+                                        <LocalEndpointCell
+                                            item={item}
+                                            connecting={connecting}
+                                            copiedEndpoint={copiedEndpoint}
+                                            onCopy={copyEndpoint}
+                                            onConnectLocalEndpoint={onConnectLocalEndpoint}
+                                        />
                                     </td>
                                     <td className="px-4 py-3">
                                         <RowActions item={item} busy={busy} onInspect={onInspect} onEdit={onEdit} onDelete={onDelete} onNavigate={onNavigate} />
@@ -159,7 +196,9 @@ export function DeploymentTable({ items, mutatingId, clusterNameById = {}, onIns
             <div className="flex flex-col gap-3 p-3 lg:hidden">
                 {items.map((item) => {
                     const busy = mutatingId === item.execution_id;
-                    const endpoint = deploymentEndpoint(item);
+                    const internalEndpoint = deploymentInternalEndpoint(item);
+                    const localEndpoint = deploymentLocalEndpoint(item);
+                    const connecting = connectingEndpointId === item.execution_id;
                     return (
                         <div
                             key={item.execution_id}
@@ -180,10 +219,22 @@ export function DeploymentTable({ items, mutatingId, clusterNameById = {}, onIns
                                 <div><dt className="text-slate-600">Type</dt><dd className="truncate text-slate-300">{deploymentKind(item)}</dd></div>
                                 <div><dt className="text-slate-600">Cluster</dt><dd className="truncate text-slate-300">{clusterNameById[item.cluster_id] || item.cluster_id || '—'}</dd></div>
                             </dl>
-                            {endpoint && (
-                                <div className="mt-2 flex items-center gap-2">
-                                    <span className="min-w-0 truncate font-mono text-[11px] text-slate-400" title={endpoint}>{endpoint}</span>
-                                    <CopyButton value={endpoint} copied={copiedEndpoint === endpoint} onCopy={copyEndpoint} />
+                            {(internalEndpoint || localEndpoint || (!item.pending && item.status === 'ready')) && (
+                                <div className="mt-3 grid gap-2 text-[11px]">
+                                    <div>
+                                        <div className="mb-1 text-slate-600">Internal endpoint</div>
+                                        <EndpointCell value={internalEndpoint} copiedEndpoint={copiedEndpoint} onCopy={copyEndpoint} />
+                                    </div>
+                                    <div>
+                                        <div className="mb-1 text-slate-600">Local endpoint</div>
+                                        <LocalEndpointCell
+                                            item={item}
+                                            connecting={connecting}
+                                            copiedEndpoint={copiedEndpoint}
+                                            onCopy={copyEndpoint}
+                                            onConnectLocalEndpoint={onConnectLocalEndpoint}
+                                        />
+                                    </div>
                                 </div>
                             )}
                             <div className="mt-3 border-t border-slate-800/60 pt-2">

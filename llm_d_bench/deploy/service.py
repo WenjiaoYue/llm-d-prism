@@ -23,6 +23,7 @@ from llm_d_bench.deploy.contracts import (
     DeploymentLogPage,
     DeploymentLogRequest,
     DeploymentLogEntry,
+    DeploymentMetadata,
     DeploymentStatus,
     VersionedPayload,
 )
@@ -31,6 +32,10 @@ from llm_d_bench.deploy.providers.guide_catalog import GuideCatalog
 
 
 NamespaceFactory = Callable[[DeploymentCreateRequest], str]
+
+
+def _initial_metadata(request: DeploymentCreateRequest) -> DeploymentMetadata:
+    return DeploymentMetadata(description=str(request.provenance.get("description") or "").strip())
 
 
 class ExecutionLogArchive:
@@ -176,6 +181,7 @@ class GuideAdapterDeploymentService:
         self, request: DeploymentCreateRequest, *, model_token: str | None = None
     ) -> DeploymentExecution:
         execution_id = str(uuid4())
+        metadata = _initial_metadata(request)
         artifact_input = self._single_provider_artifact(request.configuration_artifacts)
         adapter = self._catalog.get_adapter(artifact_input.provider_ref)
         artifact = self._deployment_artifact(request, artifact_input)
@@ -188,6 +194,7 @@ class GuideAdapterDeploymentService:
                     artifact=artifact,
                     configuration_artifacts=request.configuration_artifacts,
                     provenance=request.provenance,
+                    metadata=metadata,
                     diagnostics=VersionedPayload(
                         schema_version="deploy-diagnostics.v1",
                         value={"reason": "unsupported_deployment_provider"},
@@ -208,6 +215,7 @@ class GuideAdapterDeploymentService:
                     artifact=artifact,
                     configuration_artifacts=request.configuration_artifacts,
                     provenance=request.provenance,
+                    metadata=metadata,
                     diagnostics=VersionedPayload(
                         schema_version="deploy-diagnostics.v1",
                         value={"reasons": validation.reasons},
@@ -247,6 +255,7 @@ class GuideAdapterDeploymentService:
                     namespace=namespace,
                     configuration_artifacts=request.configuration_artifacts,
                     provenance=request.provenance,
+                    metadata=metadata,
                     evidence_refs=list(provider_execution.get("evidence_refs") or []),
                     diagnostics=VersionedPayload(
                         schema_version="deploy-diagnostics.v1",
@@ -273,6 +282,7 @@ class GuideAdapterDeploymentService:
                     namespace=namespace,
                     configuration_artifacts=request.configuration_artifacts,
                     provenance=request.provenance,
+                    metadata=metadata,
                     evidence_refs=list(provider_execution.get("evidence_refs") or []),
                 )
             execution = self._store(execution)
@@ -297,6 +307,7 @@ class GuideAdapterDeploymentService:
                     namespace=namespace,
                     configuration_artifacts=request.configuration_artifacts,
                     provenance=request.provenance,
+                    metadata=metadata,
                     diagnostics=VersionedPayload(
                         schema_version="deploy-diagnostics.v1",
                         value={"reason": str(error), "snapshot": diagnostics, "cleanup": cleanup},

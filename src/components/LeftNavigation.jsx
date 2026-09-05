@@ -24,13 +24,13 @@ import {
     Target,
     Repeat,
     Gauge,
-    Rewind,
     Network,
     HardDrive,
     Download,
     ChevronDown
 } from 'lucide-react';
 import { cn } from '../utils/cn';
+import SimulationIcon from './SimulationIcon';
 
 const MENU_GROUPS = [
     {
@@ -71,7 +71,7 @@ const MENU_GROUPS = [
             { id: 'model-market', label: 'Model market', icon: Database, view: 'model-market', iconColor: 'text-white' },
             { id: 'optimization-deployments', label: 'Deployments', icon: Rocket, view: 'optimization-deployments', iconColor: 'text-white' },
             { id: 'optimization-evaluate', label: 'Evaluation', icon: Gauge, view: 'optimization-evaluate', iconColor: 'text-white' },
-            { id: 'optimization-simulate', label: 'Simulation', icon: Rewind, view: 'optimization-simulate', iconColor: 'text-white' }
+            { id: 'optimization-simulate', label: 'Simulation', icon: SimulationIcon, view: 'optimization-simulate', iconColor: 'text-white' }
         ]
     },
     {
