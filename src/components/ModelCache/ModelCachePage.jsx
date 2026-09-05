@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { CheckCircle2, ChevronLeft, ChevronRight, Download, Plus, RefreshCw, Search, ServerCog } from 'lucide-react';
+import { CheckCircle2, ChevronLeft, ChevronRight, Download, Plus, RefreshCw, Search, Server, ServerCog } from 'lucide-react';
 import { createModelCacheEntry, deleteModelCacheEntry, listModelCacheEntries, retryModelCacheEntry } from './modelCacheBackend';
 import { listStorageVolumes } from '../StorageManagement/storageManagementBackend';
 import { EmptyState } from '../ui/EmptyState';
@@ -8,11 +8,13 @@ import { Input, Select } from '../ui/FormControls';
 import { SectionLabel } from '../ui/SectionLabel';
 import { ModuleHeader } from '../ui/ModuleHeader';
 import { ModulePage } from '../ui/ModulePage';
-import { ModelCacheTable } from './ModelCacheTable';
+import { ModelCacheCardGrid } from './ModelCacheCardGrid';
+import { ModelCacheStorageList } from './ModelCacheStorageList';
 import { DownloadModelModal } from './DownloadModelModal';
 import { DeleteModelCacheModal } from './DeleteModelCacheModal';
 import { ModelCacheLogsModal } from './ModelCacheLogsModal';
-import { MODEL_CACHE_STATUS_OPTIONS, clusterOptions, errorMessage, sourceDisplayName, statusLabel, summarizeStatuses } from './modelCachePresentation';
+import { clusterOptions, errorMessage, sourceDisplayName, sourceRepository, summarizeStatuses } from './modelCachePresentation';
+import { findModelByRepository } from '../../data/modelCatalog';
 
 const SEARCH_DEBOUNCE_MS = 300;
 const PAGE_SIZE_OPTIONS = [10, 20, 50, 100];
@@ -35,8 +37,9 @@ export function ModelCachePage() {
     const [error, setError] = useState('');
     const [searchInput, setSearchInput] = useState('');
     const [query, setQuery] = useState('');
-    const [status, setStatus] = useState('');
+    const [typeFilter, setTypeFilter] = useState('');
     const [clusterId, setClusterId] = useState('');
+    const [storageVolumeId, setStorageVolumeId] = useState('');
     const [dialog, setDialog] = useState(null);
     const [selected, setSelected] = useState(null);
     const [mutatingId, setMutatingId] = useState(null);
@@ -47,9 +50,8 @@ export function ModelCachePage() {
     const requestRef = useRef(0);
     const controllerRef = useRef(null);
     const loadedOnceRef = useRef(false);
-    const [knownClusters, setKnownClusters] = useState([]);
-    const [clusterNameById, setClusterNameById] = useState({});
     const [clusters, setClusters] = useState([]);
+    const [clusterNameById, setClusterNameById] = useState({});
     const [volumeNameById, setVolumeNameById] = useState({});
 
     useEffect(() => {
@@ -91,6 +93,28 @@ export function ModelCachePage() {
         return () => { cancelled = true; };
     }, []);
 
+    // Storage volumes tagged as model-cache purpose, scoped to the selected
+    // cluster (or all clusters when none is selected). Shown in the left
+    // panel so users can see where cached models can go before downloading.
+    const [modelCacheVolumes, setModelCacheVolumes] = useState([]);
+    const [volumesLoading, setVolumesLoading] = useState(true);
+    useEffect(() => {
+        let cancelled = false;
+        setVolumesLoading(true);
+        setStorageVolumeId('');
+        (async () => {
+            try {
+                const volumes = await listStorageVolumes({ clusterId, purpose: 'model-cache' });
+                if (!cancelled) setModelCacheVolumes(volumes);
+            } catch {
+                if (!cancelled) setModelCacheVolumes([]);
+            } finally {
+                if (!cancelled) setVolumesLoading(false);
+            }
+        })();
+        return () => { cancelled = true; };
+    }, [clusterId]);
+
     useEffect(() => {
         const timer = setTimeout(() => setQuery(searchInput.trim()), SEARCH_DEBOUNCE_MS);
         return () => clearTimeout(timer);
@@ -110,7 +134,6 @@ export function ModelCachePage() {
             setItems(results);
             setError('');
             loadedOnceRef.current = true;
-            if (!clusterId) setKnownClusters(clusterOptions(results));
         } catch (failure) {
             if (failure?.name === 'AbortError' || requestRef.current !== requestId) return;
             setError(errorMessage(failure, 'Failed to load model cache entries'));
@@ -144,27 +167,50 @@ export function ModelCachePage() {
         return () => clearTimeout(timer);
     }, [notice]);
 
+    const UNLABELED_TYPE = '未被标注';
+
+    // Cross-reference each cached model's source repository against the
+    // (frontend-only) Model Market catalog so we can show/filter by model
+    // type -- there is no backend endpoint for this, the catalog is static.
+    // Entries with no catalog match are labeled UNLABELED_TYPE so they can
+    // still be filtered/grouped instead of being silently excluded.
+    const modelTypeById = useMemo(() => {
+        const map = {};
+        for (const item of items) {
+            const catalogModel = findModelByRepository(sourceRepository(item));
+            map[item.id] = catalogModel ? catalogModel.type : UNLABELED_TYPE;
+        }
+        return map;
+    }, [items]);
+
+    const typeOptions = useMemo(() => {
+        const options = [...new Set(Object.values(modelTypeById))].filter((type) => type !== UNLABELED_TYPE).sort();
+        if (Object.values(modelTypeById).includes(UNLABELED_TYPE)) options.push(UNLABELED_TYPE);
+        return options;
+    }, [modelTypeById]);
+
     const filteredItems = useMemo(() => {
         const needle = query.trim().toLowerCase();
         return items.filter((item) => {
-            if (status && item.status !== status) return false;
+            if (typeFilter && modelTypeById[item.id] !== typeFilter) return false;
+            if (storageVolumeId && item.storageVolumeId !== storageVolumeId) return false;
             if (needle && !sourceDisplayName(item).toLowerCase().includes(needle)) return false;
             return true;
         });
-    }, [items, query, status]);
+    }, [items, query, typeFilter, storageVolumeId, modelTypeById]);
 
     const summary = useMemo(() => summarizeStatuses(items), [items]);
     const mergedClusters = useMemo(() => {
-        const merged = new Set([...knownClusters, ...clusterOptions(items)]);
+        const merged = new Set([...clusters.map((cluster) => cluster.id), ...clusterOptions(items)]);
         if (clusterId) merged.add(clusterId);
         return [...merged].sort();
-    }, [knownClusters, items, clusterId]);
+    }, [clusters, items, clusterId]);
 
-    const hasFilters = Boolean(query || status || clusterId);
+    const hasFilters = Boolean(query || typeFilter || clusterId || storageVolumeId);
 
     useEffect(() => {
         setPage(0);
-    }, [query, status, clusterId, items.length]);
+    }, [query, typeFilter, clusterId, storageVolumeId, items.length]);
 
     const totalPages = Math.max(1, Math.ceil(filteredItems.length / pageSize));
     const currentPage = Math.min(page, totalPages - 1);
@@ -261,20 +307,54 @@ export function ModelCachePage() {
             <section className="flex flex-col gap-3">
                 <div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
                     <StatCard label="Total" value={summary.total} />
-                    <StatCard label="Ready" value={summary.ready} tone="text-emerald-300" />
-                    <StatCard label="Downloading" value={summary.pending + summary.downloading} tone="text-cyan-300" />
-                    <StatCard label="Failed" value={summary.failed} tone="text-rose-300" />
-                    <StatCard label="Deleting" value={summary.deleting} tone="text-slate-300" />
+                    <StatCard label="Ready" value={summary.ready} />
+                    <StatCard label="Downloading" value={summary.pending + summary.downloading} />
+                    <StatCard label="Failed" value={summary.failed} tone={summary.failed > 0 ? 'text-rose-300' : 'text-white'} />
+                    <StatCard label="Deleting" value={summary.deleting} />
                 </div>
             </section>
 
-            <section
+            <div className="flex flex-col gap-4 lg:flex-row lg:items-start">
+              <div className="flex flex-col gap-3 lg:w-72 lg:shrink-0">
+                <div className="flex items-center gap-2.5 rounded-2xl border border-slate-800/80 bg-slate-900/50 p-1.5 pl-3 backdrop-blur-xl transition-colors hover:border-cyan-500/40">
+                    <span className="inline-flex shrink-0 items-center gap-1.5 text-xs font-semibold tracking-wide text-cyan-400">
+                        <Server size={14} />
+                        <span className="hidden sm:inline">Target cluster</span>
+                    </span>
+                    <Select
+                        id="model-cache-cluster-filter"
+                        aria-label="Filter by cluster"
+                        value={clusterId}
+                        onChange={(event) => setClusterId(event.target.value)}
+                        className="w-full min-w-0"
+                    >
+                        <option value="">All clusters</option>
+                        {mergedClusters.map((cluster) => (
+                            <option key={cluster} value={cluster}>{clusterNameById[cluster] || cluster}</option>
+                        ))}
+                    </Select>
+                </div>
+                <section className="rounded-2xl border border-slate-800/80 bg-gradient-to-br from-slate-900/90 via-slate-900/50 to-slate-950/90 p-4 shadow-2xl backdrop-blur-xl">
+                    <SectionLabel>Model cache storage</SectionLabel>
+                    <div className="mt-3">
+                        <ModelCacheStorageList
+                            volumes={modelCacheVolumes}
+                            loading={volumesLoading}
+                            clusterNameById={clusterNameById}
+                            selectedVolumeId={storageVolumeId}
+                            onSelectVolume={setStorageVolumeId}
+                        />
+                    </div>
+                </section>
+              </div>
+
+              <section
                 aria-busy={loading || refreshing}
-                className="relative rounded-2xl border border-slate-800/80 bg-gradient-to-br from-slate-900/90 via-slate-900/50 to-slate-950/90 shadow-2xl backdrop-blur-xl"
-            >
+                className="min-w-0 flex-1 rounded-2xl border border-slate-800/80 bg-gradient-to-br from-slate-900/90 via-slate-900/50 to-slate-950/90 shadow-2xl backdrop-blur-xl"
+              >
               <div className="relative overflow-visible p-6">
                 <SectionLabel>{`Cached models (${filteredItems.length})`}</SectionLabel>
-                <div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-[1fr_200px_200px]">
+                <div className="mt-3 flex flex-col gap-3">
                     <div className="relative">
                         <Search size={14} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-slate-500" aria-hidden="true" />
                         <Input
@@ -286,30 +366,31 @@ export function ModelCachePage() {
                             className="h-10 py-2 pl-9 text-xs"
                         />
                     </div>
-                    <select
-                        value={status}
-                        onChange={(event) => setStatus(event.target.value)}
-                        aria-label="Filter by status"
-                        className="h-10 w-full rounded-xl border border-slate-800/40 bg-[#0b0f17] px-3 text-xs text-slate-300 outline-none transition focus:border-cyan-400 focus:ring-2 focus:ring-cyan-500/10"
-                    >
-                        <option value="">All statuses</option>
-                        {MODEL_CACHE_STATUS_OPTIONS.map((option) => (
-                            <option key={option} value={option}>{statusLabel(option)}</option>
+                    <div className="flex flex-wrap gap-2" role="tablist" aria-label="Filter by model type">
+                        <button
+                            type="button"
+                            role="tab"
+                            aria-selected={typeFilter === ''}
+                            onClick={() => setTypeFilter('')}
+                            className={`rounded-md border px-3 py-1.5 text-xs transition ${typeFilter === '' ? 'border-cyan-400 bg-cyan-400/10 text-cyan-200' : 'border-slate-700 text-slate-400 hover:border-slate-500'}`}
+                        >
+                            All
+                        </button>
+                        {typeOptions.map((option) => (
+                            <button
+                                key={option}
+                                type="button"
+                                role="tab"
+                                aria-selected={typeFilter === option}
+                                onClick={() => setTypeFilter(option)}
+                                className={`rounded-md border px-3 py-1.5 text-xs transition ${typeFilter === option ? 'border-cyan-400 bg-cyan-400/10 text-cyan-200' : 'border-slate-700 text-slate-400 hover:border-slate-500'}`}
+                            >
+                                {option}
+                            </button>
                         ))}
-                    </select>
-                    <select
-                        value={clusterId}
-                        onChange={(event) => setClusterId(event.target.value)}
-                        aria-label="Filter by cluster"
-                        className="h-10 w-full rounded-xl border border-slate-800/40 bg-[#0b0f17] px-3 text-xs text-slate-300 outline-none transition focus:border-cyan-400 focus:ring-2 focus:ring-cyan-500/10"
-                    >
-                        <option value="">All clusters</option>
-                        {mergedClusters.map((cluster) => (
-                            <option key={cluster} value={cluster}>{clusterNameById[cluster] || cluster}</option>
-                        ))}
-                    </select>
+                    </div>
                 </div>
-                <div className="mt-3">
+                <div className="mt-4">
                 {loading && (
                     <p className="px-4 py-12 text-center text-xs text-slate-500">Loading model cache entries…</p>
                 )}
@@ -329,7 +410,7 @@ export function ModelCachePage() {
                         title={hasFilters ? 'No cached models match your filters' : 'No cached models yet'}
                         message={
                             hasFilters
-                                ? 'Adjust the search text, status or cluster filter to widen the results.'
+                                ? 'Adjust the search text, type or cluster filter to widen the results.'
                                 : 'Download a model from HuggingFace into one of your storage volumes so Deployments can use it as a model cache.'
                         }
                         action={
@@ -338,8 +419,9 @@ export function ModelCachePage() {
                                     variant="secondary"
                                     onClick={() => {
                                         setSearchInput('');
-                                        setStatus('');
+                                        setTypeFilter('');
                                         setClusterId('');
+                                        setStorageVolumeId('');
                                     }}
                                 >
                                     Clear filters
@@ -351,16 +433,17 @@ export function ModelCachePage() {
 
                 {!loading && !error && filteredItems.length > 0 && (
                     <>
-                    <ModelCacheTable
+                    <ModelCacheCardGrid
                         items={pagedItems}
                         mutatingId={mutatingId}
                         clusterNameById={clusterNameById}
+                        modelTypeById={modelTypeById}
                         volumeNameById={volumeNameById}
                         onRetry={handleRetry}
                         onViewLogs={openLogs}
                         onDelete={openDelete}
                     />
-                    <div className="mt-2 flex flex-col gap-3 border-t border-slate-800/60 px-1 pt-4 text-xs text-slate-400 sm:flex-row sm:items-center sm:justify-between">
+                    <div className="mt-4 flex flex-col gap-3 border-t border-slate-800/60 px-1 pt-4 text-xs text-slate-400 sm:flex-row sm:items-center sm:justify-between">
                         <span>
                             Showing {pageStart}–{pageEnd} of {filteredItems.length} cached models
                         </span>
@@ -403,6 +486,7 @@ export function ModelCachePage() {
                 </div>
               </div>
             </section>
+            </div>
 
             {dialog === 'download' && (
                 <DownloadModelModal

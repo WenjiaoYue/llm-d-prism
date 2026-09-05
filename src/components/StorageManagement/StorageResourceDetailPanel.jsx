@@ -143,7 +143,7 @@ function VolumeSummary({ item, pvc, pv, clusterNameById }) {
         <div className="rounded-xl border border-slate-800/60 bg-slate-950/40 p-4">
             <div className="flex flex-wrap items-center gap-2">
                 <StatusDot status={effectiveStatus} title={statusTitle} />
-                <h2 className="truncate text-sm font-semibold text-slate-100" title={volumeTitle(item)}>
+                <h2 className="truncate text-lg font-semibold text-slate-100" title={volumeTitle(item)}>
                     {volumeTitle(item)}
                 </h2>
                 <span className="text-[11px] text-slate-500">{statusTitle ? statusLabel(effectiveStatus) : statusLabel(item.status)}</span>

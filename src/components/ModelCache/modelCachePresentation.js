@@ -50,6 +50,19 @@ export function sourceDisplayName(item) {
     return '—';
 }
 
+// Repository/catalog identifier for a cached model source, used to look the
+// entry up in the (frontend-only) Model Market catalog.
+export function sourceRepository(item) {
+    if (!item?.source) return '';
+    if (item.source.kind === 'huggingface' && item.source.huggingface) {
+        return item.source.huggingface.repoId || '';
+    }
+    if (item.source.kind === 'model-catalog' && item.source.modelCatalog) {
+        return item.source.modelCatalog.catalogEntryId || '';
+    }
+    return '';
+}
+
 export function sourceKindLabel(kind) {
     if (kind === 'huggingface') return 'HuggingFace';
     if (kind === 'model-catalog') return 'Model catalog';
