@@ -16,7 +16,7 @@ import { StorageVolumeTable } from './StorageVolumeTable';
 import { StorageResourceDetailPanel } from './StorageResourceDetailPanel';
 import { CreateStorageVolumeModal } from './CreateStorageVolumeModal';
 import { DeleteStorageVolumeModal } from './DeleteStorageVolumeModal';
-import { STORAGE_KIND_OPTIONS, clusterOptions, errorMessage, kindLabel, summarizeStatuses } from './storagePresentation';
+import { PURPOSE_OPTIONS, STORAGE_KIND_OPTIONS, clusterOptions, errorMessage, kindLabel, purposeLabel, summarizeStatuses } from './storagePresentation';
 
 const SEARCH_DEBOUNCE_MS = 300;
 const DEFAULT_PAGE_SIZE = 10;
@@ -49,6 +49,7 @@ export function StorageManagementPage() {
     const [searchInput, setSearchInput] = useState('');
     const [query, setQuery] = useState('');
     const [kind, setKind] = useState('');
+    const [purpose, setPurpose] = useState('');
     const [clusterId, setClusterId] = useState('');
     const [dialog, setDialog] = useState(null);
     const [selected, setSelected] = useState(null);
@@ -105,6 +106,7 @@ export function StorageManagementPage() {
             const results = await listStorageVolumes({
                 query,
                 kind,
+                purpose,
                 clusterId,
                 signal: controller.signal,
             });
@@ -125,7 +127,7 @@ export function StorageManagementPage() {
                 setRefreshing(false);
             }
         }
-    }, [query, kind, clusterId]);
+    }, [query, kind, purpose, clusterId]);
 
     useEffect(() => {
         load();
@@ -184,11 +186,11 @@ export function StorageManagementPage() {
         return [...merged].sort();
     }, [knownClusters, items, clusterId]);
 
-    const hasFilters = Boolean(query || kind || clusterId);
+    const hasFilters = Boolean(query || kind || purpose || clusterId);
 
     useEffect(() => {
         setPage(0);
-    }, [query, kind, clusterId, items.length]);
+    }, [query, kind, purpose, clusterId, items.length]);
 
     const totalPages = Math.max(1, Math.ceil(items.length / pageSize));
     const currentPage = Math.min(page, totalPages - 1);
@@ -339,6 +341,17 @@ export function StorageManagementPage() {
                         <option value="">All types</option>
                         {STORAGE_KIND_OPTIONS.map((option) => (
                             <option key={option} value={option}>{kindLabel(option)}</option>
+                        ))}
+                    </select>
+                    <select
+                        value={purpose}
+                        onChange={(event) => setPurpose(event.target.value)}
+                        aria-label="Filter by purpose"
+                        className="h-10 w-full rounded-xl border border-slate-800/40 bg-[#0b0f17] px-3 text-xs text-slate-300 outline-none transition focus:border-cyan-400 focus:ring-2 focus:ring-cyan-500/10"
+                    >
+                        <option value="">All purposes</option>
+                        {PURPOSE_OPTIONS.map((option) => (
+                            <option key={option} value={option}>{purposeLabel(option)}</option>
                         ))}
                     </select>
                 </div>
