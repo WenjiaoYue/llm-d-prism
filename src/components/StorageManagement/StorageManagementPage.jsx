@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CheckCircle2, ChevronLeft, ChevronRight, HardDrive, Info, PanelLeftClose, PanelLeftOpen, Plus, RefreshCw, Search, ServerCog, Server } from 'lucide-react';
 import {
     createStorageVolume,
+    acknowledgeStorageVolumeNodes,
     deleteStorageVolume,
     getStorageResourceStatuses,
     listStorageVolumes,
@@ -244,6 +245,17 @@ export function StorageManagementPage() {
         }
     };
 
+    const handleAcknowledgeNodes = async (item) => {
+        setMutatingId(item.id);
+        try {
+            const updated = await acknowledgeStorageVolumeNodes(item.id);
+            setItems((current) => current.map((entry) => (entry.id === updated.id ? updated : entry)));
+            setNotice('New nodes acknowledged');
+        } finally {
+            setMutatingId(null);
+        }
+    };
+
     return (
         <ModulePage contentClassName="flex flex-col gap-4">
             <ModuleHeader
@@ -447,6 +459,8 @@ export function StorageManagementPage() {
                         item={selectedResourceItem}
                         resourceStatuses={resourceStatuses}
                         clusterNameById={clusterNameById}
+                        mutatingId={mutatingId}
+                        onAcknowledgeNodes={handleAcknowledgeNodes}
                     />
                 </div>
             </section>

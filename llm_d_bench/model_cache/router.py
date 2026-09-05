@@ -13,6 +13,7 @@ from llm_d_bench.model_cache.contracts import (
     HuggingFaceModelSummary,
     ModelCacheCreateRequest,
     ModelCacheEntry,
+    ModelCacheEntryStatus,
 )
 from llm_d_bench.model_cache.service import (
     ModelCacheInvalidStateError,
@@ -27,14 +28,21 @@ logger = logging.getLogger(__name__)
 _service = default_service()
 
 
-def _payload(entry: ModelCacheEntry) -> dict:
-    return entry.api_payload()
+def _payload(entry: ModelCacheEntry, *, pending_sync_nodes: list[str] | None = None) -> dict:
+    payload = entry.api_payload()
+    payload["pendingSyncNodes"] = pending_sync_nodes or []
+    return payload
+
+
+async def _payloads(entries: list[ModelCacheEntry]) -> list[dict]:
+    pending = await _service.compute_pending_sync(entries)
+    return [_payload(entry, pending_sync_nodes=pending.get(entry.id)) for entry in entries]
 
 
 @router.get("/entries")
 async def list_entries(cluster_id: str = "", storage_volume_id: str = "") -> dict:
     entries = await _service.list(cluster_id=cluster_id or None, storage_volume_id=storage_volume_id or None)
-    return {"items": [_payload(entry) for entry in entries]}
+    return {"items": await _payloads(entries)}
 
 
 @router.get("/entries/{entry_id}")
@@ -43,7 +51,8 @@ async def get_entry(entry_id: str) -> dict:
         entry = await _service.get(entry_id)
     except ModelCacheNotFoundError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
-    return _payload(entry)
+    pending = await _service.compute_pending_sync([entry])
+    return _payload(entry, pending_sync_nodes=pending.get(entry.id))
 
 
 @router.post("/entries", status_code=202)
@@ -81,6 +90,41 @@ async def retry_entry(entry_id: str) -> dict:
         return problem(409, "Entry cannot be retried", str(error), "model_cache_invalid_state")
     logger.info("event=model_cache_retry_requested entry_id=%s", entry_id)
     asyncio.create_task(_provision(entry_id))
+    return _payload(entry)
+
+
+async def _provision_new_nodes(entry_id: str) -> None:
+    try:
+        await _service.provision_new_nodes(entry_id)
+        logger.info("event=model_cache_node_sync_completed entry_id=%s", entry_id)
+    except Exception:
+        logger.exception("event=model_cache_node_sync_failed entry_id=%s", entry_id)
+
+
+@router.post("/entries/sync-nodes", status_code=202)
+async def sync_all_entry_nodes(cluster_id: str = "") -> dict:
+    """One-click fix: (re)download onto every cluster node any ``local-disk``
+    entry hasn't reached yet, across all entries (optionally scoped to a
+    cluster). Meant for the Model Cache page's "Sync new nodes" action once
+    cluster scale-out leaves some cached models incomplete on new nodes.
+    """
+    changed = await _service.sync_all_nodes(cluster_id=cluster_id or None)
+    for entry in changed:
+        asyncio.create_task(_provision_new_nodes(entry.id))
+    if changed:
+        logger.info("event=model_cache_sync_all_requested count=%d cluster_id=%s", len(changed), cluster_id or "*")
+    return {"items": [_payload(entry) for entry in changed]}
+
+
+@router.post("/entries/{entry_id}/sync-nodes", status_code=202)
+async def sync_entry_nodes(entry_id: str) -> dict:
+    try:
+        entry = await _service.sync_nodes(entry_id)
+    except ModelCacheNotFoundError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    if entry.status == ModelCacheEntryStatus.DOWNLOADING:
+        logger.info("event=model_cache_sync_requested entry_id=%s", entry_id)
+        asyncio.create_task(_provision_new_nodes(entry_id))
     return _payload(entry)
 
 

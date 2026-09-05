@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CheckCircle2, ChevronLeft, ChevronRight, Download, Plus, RefreshCw, Search, Server, ServerCog } from 'lucide-react';
-import { createModelCacheEntry, deleteModelCacheEntry, listModelCacheEntries, retryModelCacheEntry } from './modelCacheBackend';
+import { createModelCacheEntry, deleteModelCacheEntry, listModelCacheEntries, retryModelCacheEntry, syncAllModelCacheEntryNodes, syncModelCacheEntryNodes } from './modelCacheBackend';
 import { listStorageVolumes } from '../StorageManagement/storageManagementBackend';
 import { EmptyState } from '../ui/EmptyState';
 import { Button } from '../ui/Button';
@@ -13,7 +13,7 @@ import { ModelCacheStorageList } from './ModelCacheStorageList';
 import { DownloadModelModal } from './DownloadModelModal';
 import { DeleteModelCacheModal } from './DeleteModelCacheModal';
 import { ModelCacheLogsModal } from './ModelCacheLogsModal';
-import { clusterOptions, errorMessage, sourceDisplayName, sourceRepository, summarizeStatuses } from './modelCachePresentation';
+import { clusterOptions, errorMessage, hasPendingSync, sourceDisplayName, sourceRepository, summarizeStatuses } from './modelCachePresentation';
 import { findModelByRepository } from '../../data/modelCatalog';
 
 const SEARCH_DEBOUNCE_MS = 300;
@@ -44,6 +44,7 @@ export function ModelCachePage() {
     const [dialog, setDialog] = useState(null);
     const [selected, setSelected] = useState(null);
     const [mutatingId, setMutatingId] = useState(null);
+    const [syncingAll, setSyncingAll] = useState(false);
     const [notice, setNotice] = useState('');
     const [page, setPage] = useState(0);
     const [pageSize, setPageSize] = useState(DEFAULT_PAGE_SIZE);
@@ -213,6 +214,7 @@ export function ModelCachePage() {
     }, [items, query, typeFilter, storageVolumeId, modelTypeById]);
 
     const summary = useMemo(() => summarizeStatuses(items), [items]);
+    const pendingSyncCount = useMemo(() => items.filter(hasPendingSync).length, [items]);
     const mergedClusters = useMemo(() => {
         const merged = new Set([...clusters.map((cluster) => cluster.id), ...clusterOptions(items)]);
         if (clusterId) merged.add(clusterId);
@@ -272,6 +274,39 @@ export function ModelCachePage() {
         }
     };
 
+    const handleSyncNodes = async (item) => {
+        setMutatingId(item.id);
+        try {
+            const updated = await syncModelCacheEntryNodes(item.id);
+            setItems((current) => current.map((existing) => (existing.id === updated.id ? updated : existing)));
+            setNotice('Sync started for new nodes');
+        } catch (failure) {
+            setError(errorMessage(failure, 'Failed to sync new nodes'));
+        } finally {
+            setMutatingId(null);
+        }
+    };
+
+    const handleSyncAllNodes = async () => {
+        setSyncingAll(true);
+        try {
+            const changed = await syncAllModelCacheEntryNodes({ clusterId: clusterId || undefined });
+            if (changed.length) {
+                setItems((current) => {
+                    const byId = new Map(changed.map((entry) => [entry.id, entry]));
+                    return current.map((existing) => byId.get(existing.id) || existing);
+                });
+                setNotice(`Sync started for ${changed.length} model${changed.length === 1 ? '' : 's'}`);
+            } else {
+                setNotice('Nothing to sync — all models are up to date');
+            }
+        } catch (failure) {
+            setError(errorMessage(failure, 'Failed to sync new nodes'));
+        } finally {
+            setSyncingAll(false);
+        }
+    };
+
     const handleDelete = async () => {
         const entryId = selected.id;
         setMutatingId(entryId);
@@ -311,6 +346,19 @@ export function ModelCachePage() {
                         <Button variant="secondary" size="icon" onClick={load} disabled={refreshing} title="Refresh" aria-label="Refresh model cache entries">
                             <RefreshCw size={16} className={refreshing ? 'animate-spin' : ''} aria-hidden="true" />
                         </Button>
+                        {pendingSyncCount > 0 && (
+                            <Button
+                                variant="secondary"
+                                size="sm"
+                                onClick={handleSyncAllNodes}
+                                disabled={syncingAll}
+                                title="Download this model onto every new cluster node that doesn't have it yet"
+                                className="border-orange-400/40 text-orange-200 hover:bg-orange-400/10"
+                            >
+                                <RefreshCw size={14} className={syncingAll ? 'animate-spin' : ''} aria-hidden="true" />
+                                Sync new nodes ({pendingSyncCount})
+                            </Button>
+                        )}
                         <Button variant="sky" size="sm" onClick={() => setDialog('download')}>
                             <Plus size={14} aria-hidden="true" /> Download model
                         </Button>
@@ -479,6 +527,7 @@ export function ModelCachePage() {
                         onRetry={handleRetry}
                         onViewLogs={openLogs}
                         onDelete={openDelete}
+                        onSyncNodes={handleSyncNodes}
                     />
                     <div className="mt-4 flex flex-col gap-3 border-t border-slate-800/60 px-1 pt-4 text-xs text-slate-400 sm:flex-row sm:items-center sm:justify-between">
                         <span>

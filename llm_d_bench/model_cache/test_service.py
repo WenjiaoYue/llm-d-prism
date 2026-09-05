@@ -467,3 +467,174 @@ async def test_get_logs_returns_tail_from_jobs(monkeypatch, service):
 async def test_get_logs_raises_not_found(service):
     with pytest.raises(ModelCacheNotFoundError):
         await service.get_logs("does-not-exist")
+
+
+@pytest.mark.asyncio
+async def test_compute_pending_sync_reports_missing_nodes(monkeypatch, service):
+    from llm_d_bench.model_cache.contracts import ModelCacheEntry
+
+    volume = _volume()
+    entry = ModelCacheEntry(
+        clusterId="cluster-1",
+        storageVolumeId=volume.id,
+        source=ModelSource(kind=ModelSourceKind.HUGGINGFACE, huggingface=HuggingFaceSource(repoId="org/model")),
+        cachePath="models--org--model",
+        status=ModelCacheEntryStatus.READY,
+        nodeProgress=[NodeDownloadStatus(node="node-1", status="ready")],
+    )
+    service._store.create(entry)
+    monkeypatch.setattr(service_module, "get_or_none_volume", lambda volume_id: volume)
+
+    async def fake_missing_nodes(entry, volume):
+        return ["node-2"]
+
+    monkeypatch.setattr(jobs_module, "missing_nodes", fake_missing_nodes)
+    pending = await service.compute_pending_sync([entry])
+    assert pending == {entry.id: ["node-2"]}
+
+
+@pytest.mark.asyncio
+async def test_compute_pending_sync_skips_busy_entries(monkeypatch, service):
+    from llm_d_bench.model_cache.contracts import ModelCacheEntry
+
+    volume = _volume()
+    entry = ModelCacheEntry(
+        clusterId="cluster-1",
+        storageVolumeId=volume.id,
+        source=ModelSource(kind=ModelSourceKind.HUGGINGFACE, huggingface=HuggingFaceSource(repoId="org/model")),
+        cachePath="models--org--model",
+        status=ModelCacheEntryStatus.DOWNLOADING,
+        nodeProgress=[NodeDownloadStatus(node="node-1", status="downloading")],
+    )
+    service._store.create(entry)
+    monkeypatch.setattr(service_module, "get_or_none_volume", lambda volume_id: volume)
+
+    async def fail_missing_nodes(entry, volume):
+        raise AssertionError("missing_nodes should not be called for busy entries")
+
+    monkeypatch.setattr(jobs_module, "missing_nodes", fail_missing_nodes)
+    pending = await service.compute_pending_sync([entry])
+    assert pending == {}
+
+
+@pytest.mark.asyncio
+async def test_sync_nodes_flips_to_downloading_when_nodes_missing(monkeypatch, service):
+    from llm_d_bench.model_cache.contracts import ModelCacheEntry
+
+    volume = _volume()
+    entry = ModelCacheEntry(
+        clusterId="cluster-1",
+        storageVolumeId=volume.id,
+        source=ModelSource(kind=ModelSourceKind.HUGGINGFACE, huggingface=HuggingFaceSource(repoId="org/model")),
+        cachePath="models--org--model",
+        status=ModelCacheEntryStatus.READY,
+        nodeProgress=[NodeDownloadStatus(node="node-1", status="ready")],
+    )
+    service._store.create(entry)
+    monkeypatch.setattr(service_module, "get_or_none_volume", lambda volume_id: volume)
+    monkeypatch.setattr(jobs_module, "missing_nodes", lambda entry, volume: _async_result(["node-2"]))
+
+    updated = await service.sync_nodes(entry.id)
+    assert updated.status == ModelCacheEntryStatus.DOWNLOADING
+    assert service._store.get(entry.id).status == ModelCacheEntryStatus.DOWNLOADING
+
+
+@pytest.mark.asyncio
+async def test_sync_nodes_is_noop_when_nothing_missing(monkeypatch, service):
+    from llm_d_bench.model_cache.contracts import ModelCacheEntry
+
+    volume = _volume()
+    entry = ModelCacheEntry(
+        clusterId="cluster-1",
+        storageVolumeId=volume.id,
+        source=ModelSource(kind=ModelSourceKind.HUGGINGFACE, huggingface=HuggingFaceSource(repoId="org/model")),
+        cachePath="models--org--model",
+        status=ModelCacheEntryStatus.READY,
+        nodeProgress=[NodeDownloadStatus(node="node-1", status="ready")],
+    )
+    service._store.create(entry)
+    monkeypatch.setattr(service_module, "get_or_none_volume", lambda volume_id: volume)
+    monkeypatch.setattr(jobs_module, "missing_nodes", lambda entry, volume: _async_result([]))
+
+    updated = await service.sync_nodes(entry.id)
+    assert updated.status == ModelCacheEntryStatus.READY
+
+
+@pytest.mark.asyncio
+async def test_sync_nodes_raises_not_found(service):
+    with pytest.raises(ModelCacheNotFoundError):
+        await service.sync_nodes("does-not-exist")
+
+
+@pytest.mark.asyncio
+async def test_provision_new_nodes_creates_jobs_for_missing_nodes_only(monkeypatch, service):
+    from llm_d_bench.model_cache.contracts import ModelCacheEntry
+
+    volume = _volume()
+    entry = ModelCacheEntry(
+        clusterId="cluster-1",
+        storageVolumeId=volume.id,
+        source=ModelSource(kind=ModelSourceKind.HUGGINGFACE, huggingface=HuggingFaceSource(repoId="org/model")),
+        cachePath="models--org--model",
+        status=ModelCacheEntryStatus.DOWNLOADING,
+        nodeProgress=[
+            NodeDownloadStatus(node="node-1", status="ready"),
+            NodeDownloadStatus(node="node-2", status="pending"),
+        ],
+    )
+    service._store.create(entry)
+    monkeypatch.setattr(service_module, "get_or_none_volume", lambda volume_id: volume)
+
+    async def fake_start_download_for_new_nodes(entry, *, volume):
+        entry.node_progress = [
+            NodeDownloadStatus(node="node-1", status="ready"),
+            NodeDownloadStatus(node="node-2", status="downloading"),
+        ]
+        return entry
+
+    monkeypatch.setattr(jobs_module, "start_download_for_new_nodes", fake_start_download_for_new_nodes)
+    await service.provision_new_nodes(entry.id)
+    saved = service._store.get(entry.id)
+    assert {progress.node: progress.status for progress in saved.node_progress} == {
+        "node-1": "ready",
+        "node-2": "downloading",
+    }
+
+
+@pytest.mark.asyncio
+async def test_sync_all_nodes_only_returns_changed_entries(monkeypatch, service):
+    from llm_d_bench.model_cache.contracts import ModelCacheEntry
+
+    volume = _volume()
+    stale_entry = ModelCacheEntry(
+        clusterId="cluster-1",
+        storageVolumeId=volume.id,
+        source=ModelSource(kind=ModelSourceKind.HUGGINGFACE, huggingface=HuggingFaceSource(repoId="org/model-a")),
+        cachePath="models--org--model-a",
+        status=ModelCacheEntryStatus.READY,
+        nodeProgress=[NodeDownloadStatus(node="node-1", status="ready")],
+    )
+    synced_entry = ModelCacheEntry(
+        clusterId="cluster-1",
+        storageVolumeId=volume.id,
+        source=ModelSource(kind=ModelSourceKind.HUGGINGFACE, huggingface=HuggingFaceSource(repoId="org/model-b")),
+        cachePath="models--org--model-b",
+        status=ModelCacheEntryStatus.READY,
+        nodeProgress=[NodeDownloadStatus(node="node-1", status="ready"), NodeDownloadStatus(node="node-2", status="ready")],
+    )
+    service._store.create(stale_entry)
+    service._store.create(synced_entry)
+    monkeypatch.setattr(service_module, "get_or_none_volume", lambda volume_id: volume)
+
+    async def fake_missing_nodes(entry, volume):
+        return ["node-2"] if entry.id == stale_entry.id else []
+
+    monkeypatch.setattr(jobs_module, "missing_nodes", fake_missing_nodes)
+    changed = await service.sync_all_nodes()
+    assert [entry.id for entry in changed] == [stale_entry.id]
+    assert service._store.get(stale_entry.id).status == ModelCacheEntryStatus.DOWNLOADING
+    assert service._store.get(synced_entry.id).status == ModelCacheEntryStatus.READY
+
+
+async def _async_result(value):
+    return value

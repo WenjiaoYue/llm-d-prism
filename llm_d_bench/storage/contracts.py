@@ -136,6 +136,14 @@ class StorageVolume(StrictModel):
     dynamic_pvc: DynamicPvcSpec | None = Field(default=None, alias="dynamicPvc")
     pvc_name: str | None = Field(default=None, alias="pvcName")
     pv_name: str | None = Field(default=None, alias="pvName")
+    # Snapshot of ready+schedulable node names captured the moment a
+    # ``local-disk`` volume last became ready (see ``discover_nodes``).
+    # ``local-disk``/hostPath content is expected to be replicated
+    # identically on every node (section 5.1), so this is the baseline used
+    # to detect cluster scale-out/in after the fact -- see
+    # ``storage/service.py::compute_node_drift``. Empty for nfs/dynamic-pvc,
+    # which are network-shared and not node-scoped.
+    known_nodes: list[str] = Field(default_factory=list, alias="knownNodes")
     failure_detail: str | None = Field(default=None, alias="failureDetail")
     created_at: datetime = Field(default_factory=utcnow, alias="createdAt")
     updated_at: datetime = Field(default_factory=utcnow, alias="updatedAt")

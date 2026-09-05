@@ -22,9 +22,11 @@ from llm_d_bench.model_cache.jobs import (
     _environment,
     _job_manifest,
     delete_jobs_for_volume,
+    missing_nodes,
     poll_progress,
     start_delete,
     start_download,
+    start_download_for_new_nodes,
 )
 from llm_d_bench.storage.contracts import LocalDiskSpec, NfsSpec, StorageNodeSummary, StorageVolume, StorageVolumeKind
 
@@ -515,3 +517,79 @@ async def test_tail_logs_returns_stderr_on_failure(monkeypatch):
     result = await jobs_module.poll_progress(entry, volume=volume, action="download")
     assert result.node_progress[0].status == "failed"
     assert "ImagePullBackOff" in (result.node_progress[0].failure_detail or "")
+
+
+@pytest.mark.asyncio
+async def test_missing_nodes_reports_nodes_not_yet_targeted(monkeypatch):
+    async def fake_discover_nodes(cluster_id):
+        return [
+            StorageNodeSummary(name="node-1", ready=True),
+            StorageNodeSummary(name="node-2", ready=True),
+        ]
+
+    monkeypatch.setattr(jobs_module, "discover_nodes", fake_discover_nodes)
+    entry = _entry(nodeProgress=[NodeDownloadStatus(node="node-1", status="ready")])
+    volume = _local_disk_volume()
+    assert await missing_nodes(entry, volume) == ["node-2"]
+
+
+@pytest.mark.asyncio
+async def test_missing_nodes_empty_when_all_nodes_already_tracked(monkeypatch):
+    async def fake_discover_nodes(cluster_id):
+        return [StorageNodeSummary(name="node-1", ready=True)]
+
+    monkeypatch.setattr(jobs_module, "discover_nodes", fake_discover_nodes)
+    entry = _entry(nodeProgress=[NodeDownloadStatus(node="node-1", status="ready")])
+    volume = _local_disk_volume()
+    assert await missing_nodes(entry, volume) == []
+
+
+@pytest.mark.asyncio
+async def test_missing_nodes_always_empty_for_shared_volumes(monkeypatch):
+    async def fake_discover_nodes(cluster_id):
+        raise AssertionError("discover_nodes should not be called for nfs/dynamic-pvc volumes")
+
+    monkeypatch.setattr(jobs_module, "discover_nodes", fake_discover_nodes)
+    entry = _entry(nodeProgress=[NodeDownloadStatus(node="*", status="ready")])
+    volume = _nfs_volume()
+    assert await missing_nodes(entry, volume) == []
+
+
+@pytest.mark.asyncio
+async def test_start_download_for_new_nodes_appends_without_disturbing_ready_nodes(monkeypatch):
+    runner = FakeRunner(ok=True)
+    monkeypatch.setattr(jobs_module, "scoped_runner", lambda cluster_id: runner)
+
+    async def fake_discover_nodes(cluster_id):
+        return [
+            StorageNodeSummary(name="node-1", ready=True),
+            StorageNodeSummary(name="node-2", ready=True),
+        ]
+
+    monkeypatch.setattr(jobs_module, "discover_nodes", fake_discover_nodes)
+    entry = _entry(nodeProgress=[NodeDownloadStatus(node="node-1", status="ready")])
+    volume = _local_disk_volume()
+
+    result = await start_download_for_new_nodes(entry, volume=volume)
+    assert result is not None
+    by_node = {progress.node: progress.status for progress in result.node_progress}
+    assert by_node == {"node-1": "ready", "node-2": "downloading"}
+    apply_calls = [call for call in runner.calls if "apply" in call]
+    assert len(apply_calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_start_download_for_new_nodes_is_noop_when_nothing_missing(monkeypatch):
+    runner = FakeRunner(ok=True)
+    monkeypatch.setattr(jobs_module, "scoped_runner", lambda cluster_id: runner)
+
+    async def fake_discover_nodes(cluster_id):
+        return [StorageNodeSummary(name="node-1", ready=True)]
+
+    monkeypatch.setattr(jobs_module, "discover_nodes", fake_discover_nodes)
+    entry = _entry(nodeProgress=[NodeDownloadStatus(node="node-1", status="ready")])
+    volume = _local_disk_volume()
+
+    result = await start_download_for_new_nodes(entry, volume=volume)
+    assert result is None
+    assert not runner.calls

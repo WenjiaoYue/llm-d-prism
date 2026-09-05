@@ -161,6 +161,15 @@ async def create_volume_objects(volume: StorageVolume, *, cluster_id: str) -> St
     volume.pvc_name = _pvc_name(volume)
     volume.pv_name = _pv_name(volume) if pv_manifest else None
     volume.failure_detail = None
+    if volume.kind == StorageVolumeKind.LOCAL_DISK:
+        try:
+            volume.known_nodes = await _ready_schedulable_node_names(cluster_id)
+        except (FileNotFoundError, TimeoutError):
+            # Best-effort: a transient node-listing failure shouldn't fail
+            # the volume itself, which already successfully applied its
+            # PV/PVC. Node drift just can't be detected until the next
+            # successful baseline capture (e.g. via acknowledge_nodes).
+            volume.known_nodes = []
     return volume
 
 
@@ -459,6 +468,45 @@ async def discover_nodes(cluster_id: str) -> list[StorageNodeSummary]:
     return nodes
 
 
+async def _ready_schedulable_node_names(cluster_id: str) -> list[str]:
+    nodes = await discover_nodes(cluster_id)
+    return sorted(node.name for node in nodes if node.ready and node.schedulable)
+
+
+async def compute_node_drift(volumes: list[StorageVolume]) -> dict[str, list[str]]:
+    """Return, per ``local-disk`` volume, cluster nodes that appeared *after*
+    its ``known_nodes`` baseline was captured (see ``create_volume_objects``).
+
+    Since a ``local-disk`` volume's hostPath content is expected to be
+    identical on every node, a node that joined the cluster later has never
+    had that content written to it -- Pods scheduled there would see an
+    incomplete/missing cache. Volumes with no baseline yet (not ``ready``,
+    or created before this field existed) are skipped rather than reported,
+    since there is nothing to diff against. Node *removal* is intentionally
+    not reported here: a node leaving the cluster does not make the volume
+    any less usable on the nodes that remain.
+    """
+    candidates = [
+        volume for volume in volumes
+        if volume.kind == StorageVolumeKind.LOCAL_DISK and volume.known_nodes
+    ]
+    if not candidates:
+        return {}
+    nodes_by_cluster: dict[str, list[str]] = {}
+    drift: dict[str, list[str]] = {}
+    for volume in candidates:
+        if volume.cluster_id not in nodes_by_cluster:
+            try:
+                nodes_by_cluster[volume.cluster_id] = await _ready_schedulable_node_names(volume.cluster_id)
+            except (FileNotFoundError, TimeoutError):
+                nodes_by_cluster[volume.cluster_id] = []
+        current = nodes_by_cluster[volume.cluster_id]
+        added = sorted(set(current) - set(volume.known_nodes))
+        if added:
+            drift[volume.id] = added
+    return drift
+
+
 def list_execution_refs(volume_id: str) -> list[str]:
     """Return execution ids of non-terminal Deploy executions referencing a volume."""
     from llm_d_bench.deploy.executions import list_storage_volume_usage
@@ -505,6 +553,21 @@ class StorageVolumeService:
             raise StorageVolumeInUseError(refs, model_cache_refs)
         await delete_volume_objects(volume, cluster_id=volume.cluster_id)
         self._store.delete(volume_id)
+        return volume
+
+    async def acknowledge_nodes(self, volume_id: str) -> StorageVolume:
+        """Reset a ``local-disk`` volume's node-drift baseline to the current cluster.
+
+        Used once an operator has manually confirmed/replicated the hostPath
+        content onto whatever nodes ``compute_node_drift`` flagged as new,
+        clearing the warning until the node topology changes again.
+        """
+        volume = self._store.get(volume_id)
+        if volume is None:
+            raise StorageVolumeStoreError(f"storage volume not found: {volume_id}")
+        if volume.kind == StorageVolumeKind.LOCAL_DISK:
+            volume.known_nodes = await _ready_schedulable_node_names(volume.cluster_id)
+            self._store.save(volume)
         return volume
 
 

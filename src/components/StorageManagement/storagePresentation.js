@@ -29,6 +29,10 @@ const STATUS_TONES = {
     pending: 'border-amber-400/30 bg-amber-400/10 text-amber-200',
     failed: 'border-rose-400/30 bg-rose-400/10 text-rose-200',
     deleting: 'border-slate-400/30 bg-slate-400/10 text-slate-300',
+    // Pseudo-status used only for display: a "ready" hostPath volume where
+    // new cluster nodes were detected without the volume's content (see
+    // `hasNodeDrift`/`effectiveStorageStatus`).
+    attention: 'border-orange-400/30 bg-orange-400/10 text-orange-200',
 };
 
 // Pulsing status-dot colors, matching the dot used on the Deployments page.
@@ -37,6 +41,7 @@ const STATUS_DOT_CLASSES = {
     pending: 'bg-amber-400',
     failed: 'bg-red-400',
     deleting: 'bg-slate-500',
+    attention: 'bg-orange-400',
 };
 
 // Kubernetes PVC/PV phases (Bound, Pending, Available, Released, Lost,
@@ -79,7 +84,29 @@ export function effectiveStorageStatus(item, pvc, pv) {
     const pvcHealth = resourcePhaseHealth(pvc.phase);
     if (pvcHealth !== 'ready') return pvcHealth;
     if (!pv) return 'failed';
-    return resourcePhaseHealth(pv.phase);
+    const pvHealth = resourcePhaseHealth(pv.phase);
+    if (pvHealth !== 'ready') return pvHealth;
+    if (hasNodeDrift(item)) return 'attention';
+    return 'ready';
+}
+
+// True when a `local-disk` (hostPath) volume's baseline node set
+// (`known_nodes`, captured at ready-time) is missing one or more cluster
+// nodes that exist now — i.e. new nodes joined the cluster after this
+// volume's content was provisioned, and the backend has not yet been told
+// (via `acknowledge-nodes`) that they were backfilled. See
+// `compute_node_drift` in llm_d_bench/storage/service.py.
+export function hasNodeDrift(item) {
+    return Array.isArray(item?.nodesAdded) && item.nodesAdded.length > 0;
+}
+
+export function nodeDriftMessage(item) {
+    const nodes = item?.nodesAdded || [];
+    if (!nodes.length) return '';
+    const list = nodes.join(', ');
+    return `${nodes.length} new node${nodes.length === 1 ? '' : 's'} joined the cluster after this hostPath volume `
+        + `was provisioned and may not have its data yet: ${list}. Replicate the content onto ${nodes.length === 1 ? 'it' : 'them'}, `
+        + 'then acknowledge to clear this warning.';
 }
 
 export function kindLabel(kind) {

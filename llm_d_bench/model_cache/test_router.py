@@ -159,6 +159,76 @@ async def test_retry_entry_schedules_background_provisioning(service, monkeypatc
 
 
 @pytest.mark.asyncio
+async def test_sync_entry_nodes_404_when_missing(service):
+    with pytest.raises(HTTPException) as exc_info:
+        await model_cache_router.sync_entry_nodes("does-not-exist")
+    assert exc_info.value.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_sync_entry_nodes_schedules_background_provisioning_when_missing_nodes(service, monkeypatch):
+    entry = _entry(status=ModelCacheEntryStatus.READY, nodeProgress=[NodeDownloadStatus(node="node-1", status="ready")])
+    service._store.create(entry)
+
+    async def fake_sync_nodes(entry_id):
+        saved = service._store.get(entry_id)
+        saved.status = ModelCacheEntryStatus.DOWNLOADING
+        return service._store.save(saved)
+
+    monkeypatch.setattr(service, "sync_nodes", fake_sync_nodes)
+
+    provisioned = asyncio.Event()
+
+    async def fake_provision_new_nodes(entry_id):
+        provisioned.set()
+
+    monkeypatch.setattr(service, "provision_new_nodes", fake_provision_new_nodes)
+    payload = await model_cache_router.sync_entry_nodes(entry.id)
+    assert payload["status"] == "downloading"
+    await asyncio.wait_for(provisioned.wait(), timeout=1)
+
+
+@pytest.mark.asyncio
+async def test_sync_entry_nodes_does_not_schedule_provisioning_when_nothing_to_sync(service, monkeypatch):
+    entry = _entry(status=ModelCacheEntryStatus.READY, nodeProgress=[NodeDownloadStatus(node="node-1", status="ready")])
+    service._store.create(entry)
+
+    async def fake_sync_nodes(entry_id):
+        return service._store.get(entry_id)  # unchanged: still READY
+
+    monkeypatch.setattr(service, "sync_nodes", fake_sync_nodes)
+
+    async def fail_provision_new_nodes(entry_id):
+        raise AssertionError("provision_new_nodes should not be scheduled when nothing changed")
+
+    monkeypatch.setattr(service, "provision_new_nodes", fail_provision_new_nodes)
+    payload = await model_cache_router.sync_entry_nodes(entry.id)
+    assert payload["status"] == "ready"
+
+
+@pytest.mark.asyncio
+async def test_sync_all_entry_nodes_schedules_provisioning_for_each_changed_entry(service, monkeypatch):
+    changed_entry = _entry(status=ModelCacheEntryStatus.DOWNLOADING)
+    service._store.create(changed_entry)
+
+    async def fake_sync_all_nodes(*, cluster_id=None):
+        return [changed_entry]
+
+    monkeypatch.setattr(service, "sync_all_nodes", fake_sync_all_nodes)
+
+    provisioned_ids = []
+
+    async def fake_provision_new_nodes(entry_id):
+        provisioned_ids.append(entry_id)
+
+    monkeypatch.setattr(service, "provision_new_nodes", fake_provision_new_nodes)
+    payload = await model_cache_router.sync_all_entry_nodes()
+    assert [item["id"] for item in payload["items"]] == [changed_entry.id]
+    await asyncio.sleep(0)  # let the scheduled background tasks run
+    assert provisioned_ids == [changed_entry.id]
+
+
+@pytest.mark.asyncio
 async def test_delete_entry_404_when_missing(service):
     with pytest.raises(HTTPException) as exc_info:
         await model_cache_router.delete_entry("does-not-exist")

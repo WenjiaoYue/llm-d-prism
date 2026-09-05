@@ -370,6 +370,46 @@ async def start_download(
     return entry
 
 
+async def missing_nodes(entry: ModelCacheEntry, volume: StorageVolume) -> list[str]:
+    """Cluster nodes that can run Jobs but have never been targeted by this entry.
+
+    Only meaningful for ``local-disk`` volumes (hostPath content is expected
+    identical per-node, see ``_target_nodes``); ``nfs``/``dynamic-pvc`` share
+    one copy so there is no per-node concept and this always returns ``[]``.
+    A node scaled out of the cluster after being downloaded to is not
+    reported here -- that's a removal, not something new to sync.
+    """
+    if volume.kind != StorageVolumeKind.LOCAL_DISK:
+        return []
+    known = {progress.node for progress in entry.node_progress}
+    current = await _target_nodes(entry, volume)
+    return sorted(node for node in current if node not in known and node != _ALL_NODES_KEY)
+
+
+async def start_download_for_new_nodes(entry: ModelCacheEntry, *, volume: StorageVolume) -> ModelCacheEntry | None:
+    """Extend an already-synced entry onto cluster nodes it has never targeted.
+
+    Unlike ``start_download``, this *appends* to ``node_progress`` instead of
+    replacing it, so previously-``ready`` nodes keep their recorded status
+    while only the new nodes get fresh download Jobs. Returns ``None`` (no-op)
+    when there is nothing new to sync.
+    """
+    new_nodes = await missing_nodes(entry, volume)
+    if not new_nodes:
+        return None
+    await _ensure_token_secret(entry, namespace=_pvc_namespace(volume))
+    entry.node_progress = list(entry.node_progress) + [
+        NodeDownloadStatus(node=node, status="pending") for node in new_nodes
+    ]
+    for node in new_nodes:
+        manifest = _job_manifest(entry, volume, node=node, command=_download_command(entry), action="download")
+        await _apply_job(manifest, cluster_id=entry.cluster_id)
+    for progress in entry.node_progress:
+        if progress.node in new_nodes:
+            progress.status = "downloading"
+    return entry
+
+
 async def start_delete(
     entry: ModelCacheEntry, *, volume: StorageVolume, nodes: list[str] | None = None
 ) -> ModelCacheEntry:

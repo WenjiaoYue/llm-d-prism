@@ -6,6 +6,7 @@ import pytest
 from fastapi import HTTPException
 
 from llm_d_bench.storage import router as storage_router
+from llm_d_bench.storage import service as storage_service
 from llm_d_bench.storage.contracts import (
     LocalDiskSpec,
     StorageVolume,
@@ -82,6 +83,49 @@ async def test_get_volume_returns_payload(service):
     payload = await storage_router.get_volume(volume.id)
     assert payload["id"] == volume.id
     assert payload["inUseCount"] == 0
+
+
+@pytest.mark.asyncio
+async def test_list_volumes_reports_nodes_added_for_local_disk_drift(service, monkeypatch):
+    async def fake_list_resources(resource, *, cluster_id=None, **kwargs):
+        return [
+            {"metadata": {"name": "node-1"}, "status": {"conditions": [{"type": "Ready", "status": "True"}]}},
+            {"metadata": {"name": "node-2"}, "status": {"conditions": [{"type": "Ready", "status": "True"}]}},
+        ]
+
+    monkeypatch.setattr(storage_service, "list_resources", fake_list_resources)
+    volume = _volume(knownNodes=["node-1"])
+    service._store.create(volume)
+
+    result = await storage_router.list_volumes()
+    assert result["items"][0]["nodesAdded"] == ["node-2"]
+
+    payload = await storage_router.get_volume(volume.id)
+    assert payload["nodesAdded"] == ["node-2"]
+
+
+@pytest.mark.asyncio
+async def test_acknowledge_volume_nodes_clears_drift(service, monkeypatch):
+    async def fake_list_resources(resource, *, cluster_id=None, **kwargs):
+        return [
+            {"metadata": {"name": "node-1"}, "status": {"conditions": [{"type": "Ready", "status": "True"}]}},
+            {"metadata": {"name": "node-2"}, "status": {"conditions": [{"type": "Ready", "status": "True"}]}},
+        ]
+
+    monkeypatch.setattr(storage_service, "list_resources", fake_list_resources)
+    volume = _volume(knownNodes=["node-1"])
+    service._store.create(volume)
+
+    payload = await storage_router.acknowledge_volume_nodes(volume.id)
+    assert payload["nodesAdded"] == []
+    assert service._store.get(volume.id).known_nodes == ["node-1", "node-2"]
+
+
+@pytest.mark.asyncio
+async def test_acknowledge_volume_nodes_404_when_missing(service):
+    with pytest.raises(HTTPException) as exc_info:
+        await storage_router.acknowledge_volume_nodes("does-not-exist")
+    assert exc_info.value.status_code == 404
 
 
 @pytest.mark.asyncio

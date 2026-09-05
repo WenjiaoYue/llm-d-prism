@@ -77,6 +77,18 @@ export async function deleteStorageVolume(volumeId) {
     throw problemError(payload, response);
 }
 
+// Rebaselines a `local-disk` volume's node-drift baseline to the cluster's
+// current nodes, clearing the "new node detected" warning after an operator
+// has manually confirmed/replicated the hostPath content onto it.
+export async function acknowledgeStorageVolumeNodes(volumeId) {
+    const response = await fetch(`/api/v1/storage/volumes/${encodeURIComponent(volumeId)}/acknowledge-nodes`, {
+        method: 'POST',
+    });
+    const payload = await readJson(response);
+    if (!response.ok) throw problemError(payload, response);
+    return payload;
+}
+
 export async function listStorageClasses({ clusterId, signal } = {}) {
     const params = new URLSearchParams({ cluster_id: clusterId || '' });
     const response = await fetch(`/api/v1/storage/storage-classes?${params.toString()}`, { signal });

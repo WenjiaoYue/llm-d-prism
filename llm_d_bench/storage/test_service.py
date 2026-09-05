@@ -18,6 +18,7 @@ from llm_d_bench.storage.service import (
     StorageVolumeService,
     _pv_manifest,
     _pvc_manifest,
+    compute_node_drift,
     create_volume_objects,
     delete_volume_objects,
     discover_nodes,
@@ -305,6 +306,116 @@ async def test_storage_resource_statuses_excludes_satellite_pvcs_and_pvs(monkeyp
     assert len(claims) == 1
     assert claims[0]["namespace"] == "llm-d-bench-storage"
     assert claims[0]["persistentVolume"]["name"] == "prism-storage-storage-abc"
+
+
+@pytest.mark.asyncio
+async def test_create_volume_objects_captures_known_nodes_baseline(monkeypatch):
+    runner = FakeRunner(ok=True)
+    monkeypatch.setattr(storage_service, "scoped_runner", lambda cluster_id: runner)
+
+    async def _no_op_namespace(namespace, *, cluster_id):
+        return None
+
+    monkeypatch.setattr(storage_service, "_ensure_namespace", _no_op_namespace)
+
+    async def fake_list_resources(resource, *, cluster_id=None, **kwargs):
+        assert resource == "nodes"
+        return [
+            {"metadata": {"name": "node-1"}, "status": {"conditions": [{"type": "Ready", "status": "True"}]}},
+            {"metadata": {"name": "node-2"}, "status": {"conditions": [{"type": "Ready", "status": "True"}]}},
+        ]
+
+    monkeypatch.setattr(storage_service, "list_resources", fake_list_resources)
+
+    volume = _local_disk_volume()
+    result = await create_volume_objects(volume, cluster_id="cluster-1")
+    assert result.status == StorageVolumeStatus.READY
+    assert result.known_nodes == ["node-1", "node-2"]
+
+
+@pytest.mark.asyncio
+async def test_create_volume_objects_skips_known_nodes_for_nfs(monkeypatch):
+    runner = FakeRunner(ok=True)
+    monkeypatch.setattr(storage_service, "scoped_runner", lambda cluster_id: runner)
+
+    async def _no_op_namespace(namespace, *, cluster_id):
+        return None
+
+    monkeypatch.setattr(storage_service, "_ensure_namespace", _no_op_namespace)
+
+    volume = _nfs_volume()
+    result = await create_volume_objects(volume, cluster_id="cluster-1")
+    assert result.status == StorageVolumeStatus.READY
+    assert result.known_nodes == []
+
+
+@pytest.mark.asyncio
+async def test_compute_node_drift_reports_new_nodes(monkeypatch):
+    async def fake_list_resources(resource, *, cluster_id=None, **kwargs):
+        return [
+            {"metadata": {"name": "node-1"}, "status": {"conditions": [{"type": "Ready", "status": "True"}]}},
+            {"metadata": {"name": "node-2"}, "status": {"conditions": [{"type": "Ready", "status": "True"}]}},
+        ]
+
+    monkeypatch.setattr(storage_service, "list_resources", fake_list_resources)
+    volume = _local_disk_volume(knownNodes=["node-1"])
+    drift = await compute_node_drift([volume])
+    assert drift == {volume.id: ["node-2"]}
+
+
+@pytest.mark.asyncio
+async def test_compute_node_drift_ignores_removed_nodes(monkeypatch):
+    async def fake_list_resources(resource, *, cluster_id=None, **kwargs):
+        return [{"metadata": {"name": "node-1"}, "status": {"conditions": [{"type": "Ready", "status": "True"}]}}]
+
+    monkeypatch.setattr(storage_service, "list_resources", fake_list_resources)
+    volume = _local_disk_volume(knownNodes=["node-1", "node-2"])
+    drift = await compute_node_drift([volume])
+    assert drift == {}
+
+
+@pytest.mark.asyncio
+async def test_compute_node_drift_skips_volumes_without_baseline(monkeypatch):
+    called = False
+
+    async def fake_list_resources(resource, *, cluster_id=None, **kwargs):
+        nonlocal called
+        called = True
+        return []
+
+    monkeypatch.setattr(storage_service, "list_resources", fake_list_resources)
+    volume = _local_disk_volume()  # known_nodes defaults to []
+    drift = await compute_node_drift([volume])
+    assert drift == {}
+    assert called is False
+
+
+@pytest.mark.asyncio
+async def test_compute_node_drift_skips_non_local_disk_kinds(monkeypatch):
+    async def fake_list_resources(resource, *, cluster_id=None, **kwargs):
+        return [{"metadata": {"name": "node-1"}, "status": {"conditions": [{"type": "Ready", "status": "True"}]}}]
+
+    monkeypatch.setattr(storage_service, "list_resources", fake_list_resources)
+    volume = _nfs_volume()
+    drift = await compute_node_drift([volume])
+    assert drift == {}
+
+
+@pytest.mark.asyncio
+async def test_acknowledge_nodes_rebaselines_local_disk_volume(monkeypatch, tmp_path):
+    async def fake_list_resources(resource, *, cluster_id=None, **kwargs):
+        return [
+            {"metadata": {"name": "node-1"}, "status": {"conditions": [{"type": "Ready", "status": "True"}]}},
+            {"metadata": {"name": "node-2"}, "status": {"conditions": [{"type": "Ready", "status": "True"}]}},
+        ]
+
+    monkeypatch.setattr(storage_service, "list_resources", fake_list_resources)
+    store = StorageVolumeStore(tmp_path)
+    volume = _local_disk_volume(knownNodes=["node-1"])
+    store.create(volume)
+    service = StorageVolumeService(store)
+    updated = await service.acknowledge_nodes(volume.id)
+    assert updated.known_nodes == ["node-1", "node-2"]
 
 
 @pytest.mark.asyncio

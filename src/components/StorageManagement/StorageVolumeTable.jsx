@@ -5,6 +5,7 @@ import {
     effectiveStorageStatus,
     isCapacityDeclaredOnly,
     kindLabel,
+    nodeDriftMessage,
     purposeLabel,
     resourcePhaseDotClass,
     statusDotClass,
@@ -96,6 +97,7 @@ function ResourceDetail({ resource }) {
 function resourceStatusTitle(item, pvc, pv) {
     const effective = effectiveStorageStatus(item, pvc, pv);
     if (effective === item.status) return undefined;
+    if (effective === 'attention') return nodeDriftMessage(item);
     const pvcText = pvc ? pvc.phase || 'Unknown' : 'not found';
     const pvText = pv ? pv.phase || 'Unknown' : 'not found';
     return `${statusLabel(item.status)} (PVC: ${pvcText}, PV: ${pvText})`;

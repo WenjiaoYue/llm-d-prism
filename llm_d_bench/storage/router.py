@@ -15,6 +15,7 @@ from llm_d_bench.storage.contracts import (
 )
 from llm_d_bench.storage.service import (
     StorageVolumeInUseError,
+    compute_node_drift,
     default_service,
     discover_nodes,
     discover_storage_classes,
@@ -29,8 +30,15 @@ logger = logging.getLogger(__name__)
 _service = default_service()
 
 
-def _payload(volume: StorageVolume) -> dict:
-    return volume.api_payload(in_use_count=len(list_execution_refs(volume.id)))
+def _payload(volume: StorageVolume, *, nodes_added: list[str] | None = None) -> dict:
+    payload = volume.api_payload(in_use_count=len(list_execution_refs(volume.id)))
+    payload["nodesAdded"] = nodes_added or []
+    return payload
+
+
+async def _payloads(volumes: list[StorageVolume]) -> list[dict]:
+    drift = await compute_node_drift(volumes)
+    return [_payload(volume, nodes_added=drift.get(volume.id)) for volume in volumes]
 
 
 @router.get("/volumes")
@@ -53,7 +61,7 @@ async def list_volumes(
         volumes = [volume for volume in volumes if purpose in {item.value for item in volume.purposes}]
     if needle:
         volumes = [volume for volume in volumes if needle in volume.name.lower()]
-    return {"items": [_payload(volume) for volume in volumes]}
+    return {"items": await _payloads(volumes)}
 
 
 @router.get("/volumes/{volume_id}")
@@ -61,7 +69,8 @@ async def get_volume(volume_id: str) -> dict:
     volume = _service.get(volume_id)
     if volume is None:
         raise HTTPException(status_code=404, detail=f"storage volume not found: {volume_id}")
-    return _payload(volume)
+    drift = await compute_node_drift([volume])
+    return _payload(volume, nodes_added=drift.get(volume.id))
 
 
 @router.get("/volume-resource-status")
@@ -102,6 +111,21 @@ async def _provision(volume_id: str) -> None:
             logger.info("event=storage_volume_provisioned volume_id=%s status=%s", volume_id, volume.status.value)
     except Exception:
         logger.exception("event=storage_volume_provision_failed volume_id=%s", volume_id)
+
+
+@router.post("/volumes/{volume_id}/acknowledge-nodes")
+async def acknowledge_volume_nodes(volume_id: str) -> dict:
+    """Clear a ``local-disk`` volume's node-drift warning by rebaselining ``known_nodes``.
+
+    Call after manually confirming/replicating the hostPath content onto the
+    node(s) ``nodesAdded`` reported as new.
+    """
+    try:
+        volume = await _service.acknowledge_nodes(volume_id)
+    except StorageVolumeStoreError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    logger.info("event=storage_volume_nodes_acknowledged volume_id=%s", volume_id)
+    return _payload(volume, nodes_added=[])
 
 
 @router.delete("/volumes/{volume_id}", status_code=204)

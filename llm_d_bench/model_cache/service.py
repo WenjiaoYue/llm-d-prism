@@ -17,11 +17,19 @@ from llm_d_bench.model_cache.contracts import (
 )
 from llm_d_bench.model_cache.jobs import ModelCacheJobError
 from llm_d_bench.model_cache.store import ModelCacheStore, default_store
-from llm_d_bench.storage.contracts import StorageVolume
+from llm_d_bench.storage.contracts import StorageVolume, StorageVolumeKind
 from llm_d_bench.storage.service import get_ready_volume
 
 _FAILURE_STATUSES = frozenset({"failed"})
 _IN_PROGRESS_STATUSES = frozenset({"pending", "downloading"})
+# Entries in these lifecycle states already have a Job actively mutating
+# node_progress; a node-drift check/fix would race with it, so they're
+# skipped by both the read-time drift check and the sync actions below.
+_BUSY_STATUSES = frozenset({
+    ModelCacheEntryStatus.PENDING,
+    ModelCacheEntryStatus.DOWNLOADING,
+    ModelCacheEntryStatus.DELETING,
+})
 
 
 class ModelCacheNotFoundError(Exception):
@@ -239,6 +247,94 @@ class ModelCacheService:
             entry.status = ModelCacheEntryStatus.FAILED
             entry.failure_detail = f"delete failed: {str(error)[:480]}"
             self._store.save(entry)
+
+    async def compute_pending_sync(self, entries: list[ModelCacheEntry]) -> dict[str, list[str]]:
+        """Return, per entry, cluster nodes never targeted by its downloads.
+
+        Skips entries that already have a Job in flight (``_BUSY_STATUSES``)
+        and volumes that are not ``local-disk`` (no per-node concept there).
+        Node listings are cached per cluster id within this call so a batch
+        of entries on the same cluster only pays for one ``kubectl get
+        nodes`` regardless of how many entries/volumes it covers.
+        """
+        pending: dict[str, list[str]] = {}
+        volume_cache: dict[str, StorageVolume | None] = {}
+        for entry in entries:
+            if entry.status in _BUSY_STATUSES:
+                continue
+            if entry.storage_volume_id not in volume_cache:
+                volume_cache[entry.storage_volume_id] = get_or_none_volume(entry.storage_volume_id)
+            volume = volume_cache[entry.storage_volume_id]
+            if volume is None or volume.kind != StorageVolumeKind.LOCAL_DISK:
+                continue
+            missing = await jobs.missing_nodes(entry, volume)
+            if missing:
+                pending[entry.id] = missing
+        return pending
+
+    async def sync_nodes(self, entry_id: str) -> ModelCacheEntry:
+        """Flip an entry back to DOWNLOADING if it has unsynced cluster nodes.
+
+        The actual Job creation happens in ``provision_new_nodes`` (fired as
+        a background task by the router, mirroring ``request_download``),
+        so this only needs to do the synchronous state transition.
+        """
+        entry = self._store.get(entry_id)
+        if entry is None:
+            raise ModelCacheNotFoundError(f"model cache entry not found: {entry_id}")
+        if entry.status in _BUSY_STATUSES:
+            return entry
+        volume = get_or_none_volume(entry.storage_volume_id)
+        if volume is None or volume.kind != StorageVolumeKind.LOCAL_DISK:
+            return entry
+        missing = await jobs.missing_nodes(entry, volume)
+        if not missing:
+            return entry
+        entry.status = ModelCacheEntryStatus.DOWNLOADING
+        return self._store.save(entry)
+
+    async def provision_new_nodes(self, entry_id: str) -> None:
+        entry = self._store.get(entry_id)
+        if entry is None or entry.status != ModelCacheEntryStatus.DOWNLOADING:
+            return
+        volume = get_or_none_volume(entry.storage_volume_id)
+        if volume is None:
+            entry.status = ModelCacheEntryStatus.FAILED
+            entry.failure_detail = "storage volume no longer exists"
+            self._store.save(entry)
+            return
+        try:
+            updated = await jobs.start_download_for_new_nodes(entry, volume=volume)
+        except ModelCacheJobError as error:
+            entry.status = ModelCacheEntryStatus.FAILED
+            entry.failure_detail = str(error)[:500]
+            self._store.save(entry)
+            return
+        # ``updated`` is None if another reader already synced this entry's
+        # nodes between ``sync_nodes`` and here (or it had nothing to sync
+        # after all); restore it to whatever _refresh() would compute next
+        # read rather than leaving it stuck at DOWNLOADING with no Jobs.
+        if updated is None:
+            entry.status = _overall_status(entry)
+            self._store.save(entry)
+            return
+        self._store.save(updated)
+
+    async def sync_all_nodes(self, *, cluster_id: str | None = None) -> list[ModelCacheEntry]:
+        """One-click fix for every entry whose volume gained cluster nodes it
+        was never synced to. Flips each affected entry to DOWNLOADING
+        synchronously; callers are expected to fire ``provision_new_nodes``
+        for each returned entry as a background task, exactly like a single
+        ``sync_nodes`` call.
+        """
+        changed: list[ModelCacheEntry] = []
+        for entry in self._store.list():
+            if cluster_id and entry.cluster_id != cluster_id:
+                continue
+            synced = await self.sync_nodes(entry.id)
+            if synced.status == ModelCacheEntryStatus.DOWNLOADING:
+                changed.append(synced)
+        return changed
 
     def list_entries_for_volume(self, storage_volume_id: str) -> list[ModelCacheEntry]:
         """Used by ``storage.service.delete`` to reject deleting a volume still in use."""

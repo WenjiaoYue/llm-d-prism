@@ -59,6 +59,30 @@ export async function retryModelCacheEntry(entryId) {
     return body;
 }
 
+// Syncs a single entry's hostPath download onto any cluster nodes that were
+// added after the entry became ready (see `pendingSyncNodes` on the entry).
+export async function syncModelCacheEntryNodes(entryId) {
+    const response = await fetch(`/api/v1/model-cache/entries/${encodeURIComponent(entryId)}/sync-nodes`, {
+        method: 'POST',
+    });
+    const body = await readJson(response);
+    if (!response.ok) throw problemError(body, response);
+    return body;
+}
+
+// Bulk "fix all" action: syncs every entry (optionally scoped to a cluster)
+// that has nodes pending sync. Returns the entries that were changed.
+export async function syncAllModelCacheEntryNodes({ clusterId } = {}) {
+    const params = new URLSearchParams();
+    if (clusterId) params.set('cluster_id', clusterId);
+    const suffix = params.size ? `?${params.toString()}` : '';
+    const response = await fetch(`/api/v1/model-cache/entries/sync-nodes${suffix}`, { method: 'POST' });
+    const body = await readJson(response);
+    if (!response.ok) throw problemError(body, response);
+    if (!Array.isArray(body.items)) throw new Error('Model cache sync-nodes response is invalid');
+    return body.items;
+}
+
 export async function deleteModelCacheEntry(entryId) {
     const response = await fetch(`/api/v1/model-cache/entries/${encodeURIComponent(entryId)}`, { method: 'DELETE' });
     const body = await readJson(response);

@@ -10,6 +10,10 @@ const STATUS_TONES = {
     downloading: 'border-cyan-400/30 bg-cyan-400/10 text-cyan-200',
     failed: 'border-rose-400/30 bg-rose-400/10 text-rose-200',
     deleting: 'border-slate-400/30 bg-slate-400/10 text-slate-300',
+    // Pseudo-status used only for display: a "ready" entry on a hostPath
+    // volume where new cluster nodes were detected without this model's
+    // content yet (see `hasPendingSync`/`effectiveModelCacheStatus`).
+    attention: 'border-orange-400/30 bg-orange-400/10 text-orange-200',
 };
 
 const STATUS_DOT_CLASSES = {
@@ -18,6 +22,7 @@ const STATUS_DOT_CLASSES = {
     downloading: 'bg-cyan-400',
     failed: 'bg-red-400',
     deleting: 'bg-slate-500',
+    attention: 'bg-orange-400',
 };
 
 export function statusLabel(status) {
@@ -75,6 +80,32 @@ export function nodeProgressSummary(item) {
     if (!nodes.length) return '—';
     const ready = nodes.filter((node) => node.status === 'ready').length;
     return `${ready}/${nodes.length} node${nodes.length === 1 ? '' : 's'} ready`;
+}
+
+// True when a hostPath-backed entry's `pendingSyncNodes` (computed at
+// read-time from `node_progress` vs the cluster's current node list) is
+// non-empty — i.e. new cluster nodes joined after this model became ready
+// and never got a download job. See `compute_pending_sync` in
+// llm_d_bench/model_cache/service.py.
+export function hasPendingSync(item) {
+    return Array.isArray(item?.pendingSyncNodes) && item.pendingSyncNodes.length > 0;
+}
+
+export function pendingSyncMessage(item) {
+    const nodes = item?.pendingSyncNodes || [];
+    if (!nodes.length) return '';
+    const list = nodes.join(', ');
+    return `${nodes.length} new node${nodes.length === 1 ? '' : 's'} joined the cluster and ${nodes.length === 1 ? "hasn't" : "haven't"} `
+        + `downloaded this model yet: ${list}. Use Sync to download it onto ${nodes.length === 1 ? 'that node' : 'those nodes'}.`;
+}
+
+// Folds `pendingSyncNodes` drift into the entry's own status field so the
+// status dot reflects that the model is not fully replicated across the
+// cluster, mirroring `effectiveStorageStatus` on the Storage page.
+export function effectiveModelCacheStatus(item) {
+    if (!item) return 'deleting';
+    if (item.status === 'ready' && hasPendingSync(item)) return 'attention';
+    return item.status;
 }
 
 export function summarizeStatuses(items) {

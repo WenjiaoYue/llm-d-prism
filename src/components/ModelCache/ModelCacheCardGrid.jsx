@@ -1,5 +1,15 @@
-import { AlertTriangle, FileText, Loader2, RotateCw, Trash2 } from 'lucide-react';
-import { nodeProgressSummary, shortId, sourceDisplayName, sourceKindLabel, statusDotClass, statusLabel } from './modelCachePresentation';
+import { AlertTriangle, FileText, Loader2, RefreshCw, RotateCw, Trash2 } from 'lucide-react';
+import {
+    effectiveModelCacheStatus,
+    hasPendingSync,
+    nodeProgressSummary,
+    pendingSyncMessage,
+    shortId,
+    sourceDisplayName,
+    sourceKindLabel,
+    statusDotClass,
+    statusLabel,
+} from './modelCachePresentation';
 
 function StatusDot({ status }) {
     return (
@@ -11,9 +21,10 @@ function StatusDot({ status }) {
     );
 }
 
-function ModelCacheCard({ item, modelType, busy, clusterNameById, volumeNameById, onRetry, onViewLogs, onDelete }) {
+function ModelCacheCard({ item, modelType, busy, clusterNameById, volumeNameById, onRetry, onViewLogs, onDelete, onSyncNodes }) {
     const canRetry = item.status === 'failed';
     const canDelete = item.status !== 'deleting';
+    const pendingSync = hasPendingSync(item);
     return (
         <div
             aria-busy={busy}
@@ -22,7 +33,7 @@ function ModelCacheCard({ item, modelType, busy, clusterNameById, volumeNameById
             <div className="flex items-start justify-between gap-2">
                 <div className="min-w-0">
                     <div className="flex items-center gap-1.5">
-                        <StatusDot status={item.status} />
+                        <StatusDot status={effectiveModelCacheStatus(item)} />
                         <h3 className="truncate text-xs font-semibold text-white" title={sourceDisplayName(item)}>
                             {sourceDisplayName(item)}
                         </h3>
@@ -64,6 +75,12 @@ function ModelCacheCard({ item, modelType, busy, clusterNameById, volumeNameById
                     <span className="line-clamp-2">{item.failureDetail}</span>
                 </div>
             )}
+            {pendingSync && (
+                <div className="mt-2 flex items-start gap-1 text-[10px] text-orange-300" title={pendingSyncMessage(item)}>
+                    <AlertTriangle size={10} className="mt-0.5 shrink-0" aria-hidden="true" />
+                    <span className="line-clamp-2">New node{item.pendingSyncNodes.length === 1 ? '' : 's'} need this model synced</span>
+                </div>
+            )}
             <div className="mt-2 flex items-center justify-end gap-0.5 border-t border-slate-800/60 pt-2">
                 <button
                     type="button"
@@ -75,6 +92,18 @@ function ModelCacheCard({ item, modelType, busy, clusterNameById, volumeNameById
                 >
                     <FileText size={12} />
                 </button>
+                {pendingSync && (
+                    <button
+                        type="button"
+                        onClick={() => onSyncNodes(item)}
+                        disabled={busy}
+                        aria-label={`Sync new nodes for ${sourceDisplayName(item)}`}
+                        title="Sync new nodes"
+                        className="rounded-lg p-1 text-slate-400 transition hover:bg-orange-500/10 hover:text-orange-300 disabled:opacity-40"
+                    >
+                        <RefreshCw size={12} />
+                    </button>
+                )}
                 {canRetry && (
                     <button
                         type="button"
@@ -102,7 +131,7 @@ function ModelCacheCard({ item, modelType, busy, clusterNameById, volumeNameById
     );
 }
 
-export function ModelCacheCardGrid({ items, mutatingId, clusterNameById = {}, volumeNameById = {}, modelTypeById = {}, onRetry, onViewLogs, onDelete }) {
+export function ModelCacheCardGrid({ items, mutatingId, clusterNameById = {}, volumeNameById = {}, modelTypeById = {}, onRetry, onViewLogs, onDelete, onSyncNodes }) {
     return (
         <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5">
             {items.map((item) => (
@@ -116,6 +145,7 @@ export function ModelCacheCardGrid({ items, mutatingId, clusterNameById = {}, vo
                     onRetry={onRetry}
                     onViewLogs={onViewLogs}
                     onDelete={onDelete}
+                    onSyncNodes={onSyncNodes}
                 />
             ))}
         </div>

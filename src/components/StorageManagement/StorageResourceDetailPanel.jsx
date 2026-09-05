@@ -1,9 +1,11 @@
-import { Info } from 'lucide-react';
+import { Info, Loader2, RefreshCw } from 'lucide-react';
 import {
     capacityLabel,
     effectiveStorageStatus,
+    hasNodeDrift,
     isCapacityDeclaredOnly,
     kindLabel,
+    nodeDriftMessage,
     purposeLabel,
     resourcePhaseDotClass,
     shortId,
@@ -134,11 +136,13 @@ function PurposeBadges({ purposes }) {
 // Storage volume metadata (name, id, cluster, location, capacity, status)
 // shown above the PVC/PV panels so the two live-status blocks below it
 // don't have to repeat the same information.
-function VolumeSummary({ item, pvc, pv, clusterNameById }) {
+function VolumeSummary({ item, pvc, pv, clusterNameById, mutatingId, onAcknowledgeNodes }) {
     const effectiveStatus = effectiveStorageStatus(item, pvc, pv);
     const statusTitle = effectiveStatus !== item.status
         ? `${statusLabel(item.status)} (PVC: ${pvc ? pvc.phase || 'Unknown' : 'not found'}, PV: ${pv ? pv.phase || 'Unknown' : 'not found'})`
         : undefined;
+    const drift = hasNodeDrift(item);
+    const acknowledging = mutatingId === item.id;
     return (
         <div className="rounded-xl border border-slate-800/60 bg-slate-950/40 p-4">
             <div className="flex flex-wrap items-center gap-2">
@@ -151,6 +155,21 @@ function VolumeSummary({ item, pvc, pv, clusterNameById }) {
             </div>
             {item.status === 'failed' && item.failureDetail && (
                 <p className="mt-1 text-[11px] text-rose-300">{item.failureDetail}</p>
+            )}
+            {drift && (
+                <div className="mt-3 flex flex-wrap items-start gap-2 rounded-lg border border-orange-400/30 bg-orange-400/10 p-2.5 text-[11px] text-orange-200">
+                    <Info size={14} className="mt-0.5 shrink-0" aria-hidden="true" />
+                    <p className="min-w-0 flex-1">{nodeDriftMessage(item)}</p>
+                    <button
+                        type="button"
+                        onClick={() => onAcknowledgeNodes?.(item)}
+                        disabled={acknowledging}
+                        className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-orange-400/40 px-2 py-1 text-[11px] font-semibold text-orange-100 transition hover:bg-orange-400/20 disabled:opacity-50"
+                    >
+                        {acknowledging ? <Loader2 size={12} className="animate-spin" /> : <RefreshCw size={12} />}
+                        Acknowledge
+                    </button>
+                </div>
             )}
             <dl className="mt-3 grid grid-cols-2 gap-x-4 gap-y-2 text-xs sm:grid-cols-4">
                 <div>
@@ -207,7 +226,7 @@ function ResourcePanel({ title, resource }) {
     );
 }
 
-export function StorageResourceDetailPanel({ item, resourceStatuses = {}, clusterNameById = {} }) {
+export function StorageResourceDetailPanel({ item, resourceStatuses = {}, clusterNameById = {}, mutatingId, onAcknowledgeNodes }) {
     if (!item) {
         return (
             <div className="flex h-full min-h-[16rem] items-center justify-center rounded-xl border border-dashed border-slate-800/60 bg-slate-950/20 p-4 text-center text-xs text-slate-600">
@@ -220,7 +239,14 @@ export function StorageResourceDetailPanel({ item, resourceStatuses = {}, cluste
     const pv = pvc ? pvc.persistentVolume : null;
     return (
         <div className="flex h-full flex-col gap-3">
-            <VolumeSummary item={item} pvc={pvc} pv={pv} clusterNameById={clusterNameById} />
+            <VolumeSummary
+                item={item}
+                pvc={pvc}
+                pv={pv}
+                clusterNameById={clusterNameById}
+                mutatingId={mutatingId}
+                onAcknowledgeNodes={onAcknowledgeNodes}
+            />
             <ResourcePanel title="Persistent Volume Claim" resource={pvc} />
             <ResourcePanel title="Persistent Volume" resource={pv} />
         </div>
