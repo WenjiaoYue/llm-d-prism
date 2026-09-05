@@ -249,6 +249,7 @@ export function StorageManagementPage() {
             <ModuleHeader
                 icon={HardDrive}
                 title="Storage"
+                description="Manage registered storage volumes for model cache, datasets, and deployment artifacts across clusters."
                 actions={(
                     <>
                         {notice && (

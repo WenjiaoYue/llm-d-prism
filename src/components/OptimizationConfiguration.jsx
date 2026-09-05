@@ -17,6 +17,7 @@ import { MultiSelectDropdown } from './common/MultiSelectDropdown';
 import { listStorageVolumes } from './StorageManagement/storageManagementBackend';
 import { listModelCacheEntries } from './ModelCache/modelCacheBackend';
 import { sourceRepository } from './ModelCache/modelCachePresentation';
+import { StorageVolumeSelect } from './common/StorageVolumeSelect';
 
 const PREFILL_KEY = 'prism_evaluate_prefill_workloads';
 const ARTIFACT_KEY = 'prism_evaluate_configuration_artifact';
@@ -1026,13 +1027,17 @@ export default function OptimizationConfiguration({ onNavigate }) {
                 </div>}
                 {modelSource === 'auto-cache' && <div className="sm:col-span-2">
                     <span className={labelClass}>Model cache storage</span>
-                    <select className={inputClass} value={modelCacheVolumeId} disabled={modelCacheVolumesLoading || !modelCacheVolumes.length}
-                        onChange={(event) => setModelCacheVolumeId(event.target.value)}>
-                        {!modelCacheVolumes.length && <option value="">{modelCacheVolumesLoading ? 'Loading storage volumes…' : 'No Model Cache storage volume registered for this cluster'}</option>}
-                        {modelCacheVolumes.map((volume) => (
-                            <option key={volume.id} value={volume.id}>{volume.name} ({volume.kind}: {volume.localDisk?.hostPath || (volume.nfs ? `${volume.nfs.server}:${volume.nfs.path}` : volume.dynamicPvc ? volume.dynamicPvc.storageClass : volume.id)})</option>
-                        ))}
-                    </select>
+                    <StorageVolumeSelect
+                        className="mt-1"
+                        value={modelCacheVolumeId}
+                        onChange={setModelCacheVolumeId}
+                        volumes={modelCacheVolumes}
+                        loading={modelCacheVolumesLoading}
+                        disabled={!modelCacheVolumes.length}
+                        placeholder="Select Model Cache storage"
+                        emptyLabel={modelCacheVolumesLoading ? 'Loading storage volumes...' : 'No Model Cache storage volume registered for this cluster'}
+                        optionDetail={(volume) => `${volume.kind}: ${volume.localDisk?.hostPath || (volume.nfs ? `${volume.nfs.server}:${volume.nfs.path}` : volume.dynamicPvc ? volume.dynamicPvc.storageClass : volume.id)}`}
+                    />
                     {modelCacheVolumesError && <p className="mt-1 text-[10px] text-rose-400">{modelCacheVolumesError}</p>}
                     {modelCacheEntriesError && <p className="mt-1 text-[10px] text-rose-400">{modelCacheEntriesError}</p>}
                     {modelCacheValidation.state === 'loading' && (

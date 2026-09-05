@@ -111,6 +111,17 @@ def test_purposes_accepts_model_cache():
     assert request.purposes == [StorageVolumePurpose.MODEL_CACHE]
 
 
+def test_model_cache_purpose_rejects_dynamic_pvc():
+    with pytest.raises(ValidationError, match="model-cache purpose cannot use dynamic-pvc"):
+        StorageVolumeCreateRequest(
+            clusterId="cluster-1",
+            kind=StorageVolumeKind.DYNAMIC_PVC,
+            capacity="10Gi",
+            purposes=["model-cache"],
+            dynamicPvc=DynamicPvcSpec(storageClass="standard", namespace="llm-d-bench-storage"),
+        )
+
+
 def test_purposes_rejects_unknown_value():
     with pytest.raises(ValidationError):
         StorageVolumeCreateRequest(

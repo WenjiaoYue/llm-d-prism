@@ -64,6 +64,12 @@ PRISM_MODEL_API_PUBLIC_HOST="${PRISM_MODEL_API_PUBLIC_HOST:-}"
 # selected for deployment (read by the FastAPI backend and the Express server).
 PRISM_GPU_PCI_ALLOWLIST="${PRISM_GPU_PCI_ALLOWLIST:-}"
 
+# Deploy/Model Cache render Guide manifests from an llm-d checkout containing
+# guides/. Default to a well-known location under $HOME so this works without
+# manual setup; clone it there (or set LLM_D_ROOT) if it's missing.
+LLM_D_ROOT="${LLM_D_ROOT:-$HOME/.llm-d-prism/llm-d}"
+export LLM_D_ROOT
+
 PID_DIR="$ROOT_DIR/.dev-pids"
 LOG_DIR="$ROOT_DIR/.dev-logs"
 
@@ -383,6 +389,12 @@ cmd_check() {
         log "  evaluate store: $EVALUATE_STORE"
     else
         warn "  evaluate store: $EVALUATE_STORE does not exist (will be created at runtime)"
+    fi
+
+    if [[ -d "$LLM_D_ROOT/guides" ]]; then
+        log "  LLM_D_ROOT: $LLM_D_ROOT"
+    else
+        warn "  LLM_D_ROOT: $LLM_D_ROOT (missing guides/ — clone https://github.com/llm-d/llm-d there, or set LLM_D_ROOT, before using Deploy/Guide features)"
     fi
 
     log "  configured ports:"

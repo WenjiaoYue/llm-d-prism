@@ -73,6 +73,8 @@ export function CreateStorageVolumeModal({ clusters = [], defaultClusterId = '',
 
     const capacityValid = CAPACITY_PATTERN.test(capacity.trim());
     const nameValid = !name.trim() || name.trim().length <= NAME_LIMIT;
+    const modelCacheSelected = purposes.includes('model-cache');
+    const modelCacheDynamicPvcInvalid = modelCacheSelected && kind === 'dynamic-pvc';
 
     const kindSpecValid = useMemo(() => {
         if (kind === 'local-disk') return hostPath.trim().startsWith('/');
@@ -81,7 +83,7 @@ export function CreateStorageVolumeModal({ clusters = [], defaultClusterId = '',
         return false;
     }, [kind, hostPath, nfsServer, nfsPath, storageClass, namespace]);
 
-    const invalid = !clusterId || !capacityValid || !nameValid || !kindSpecValid;
+    const invalid = !clusterId || !capacityValid || !nameValid || !kindSpecValid || modelCacheDynamicPvcInvalid;
 
     const setPurpose = (purpose) => {
         const next = purpose ? [purpose] : [];
@@ -94,10 +96,12 @@ export function CreateStorageVolumeModal({ clusters = [], defaultClusterId = '',
         setPurposes(next);
     };
 
-    const modelCacheSelected = purposes.includes('model-cache');
-
     const submit = async (event) => {
         event.preventDefault();
+        if (modelCacheDynamicPvcInvalid) {
+            setError('Model Cache storage cannot use the Dynamic PVC type. Choose Local disk or NFS.');
+            return;
+        }
         if (invalid || creating) return;
         setCreating(true);
         setError('');
@@ -161,9 +165,14 @@ export function CreateStorageVolumeModal({ clusters = [], defaultClusterId = '',
                         <Label htmlFor="storage-kind">Type</Label>
                         <Select id="storage-kind" value={kind} onChange={(event) => setKind(event.target.value)} disabled={creating}>
                             {KINDS.map((option) => (
-                                <option key={option.value} value={option.value}>{option.label}</option>
+                                <option key={option.value} value={option.value} disabled={modelCacheSelected && option.value === 'dynamic-pvc'}>{option.label}</option>
                             ))}
                         </Select>
+                        {modelCacheSelected && (
+                            <p className="mt-1.5 text-[11px] leading-relaxed text-amber-300">
+                                Model Cache storage supports Local disk or NFS only.
+                            </p>
+                        )}
                     </div>
                 </div>
 
@@ -295,12 +304,17 @@ export function CreateStorageVolumeModal({ clusters = [], defaultClusterId = '',
                     >
                         <option value="">None</option>
                         {PURPOSE_OPTIONS.map((purpose) => (
-                            <option key={purpose} value={purpose}>{purposeLabel(purpose)}</option>
+                            <option key={purpose} value={purpose} disabled={purpose === 'model-cache' && kind === 'dynamic-pvc'}>{purposeLabel(purpose)}</option>
                         ))}
                     </Select>
                     <p className="mt-1.5 text-[11px] leading-relaxed text-slate-400">
                         Tag this volume so it appears as a candidate in matching workflows, e.g. Model Cache.
                     </p>
+                    {kind === 'dynamic-pvc' && (
+                        <p className="mt-1.5 text-[11px] leading-relaxed text-amber-300">
+                            Dynamic PVC cannot be used for Model Cache purpose.
+                        </p>
+                    )}
                 </div>
 
                 {error && (

@@ -29,6 +29,7 @@ import {
 } from './deploymentPresentation';
 
 const SEARCH_DEBOUNCE_MS = 300;
+const DEPLOYMENT_REFRESH_INTERVAL_MS = 5000;
 const PAGE_SIZE_OPTIONS = [10, 20, 50, 100];
 const DEFAULT_PAGE_SIZE = 20;
 
@@ -132,6 +133,8 @@ export function DeploymentManagementPage({ onNavigate } = {}) {
 
     useEffect(() => {
         load();
+        const timer = setInterval(load, DEPLOYMENT_REFRESH_INTERVAL_MS);
+        return () => clearInterval(timer);
     }, [load]);
 
     useEffect(() => () => controllerRef.current?.abort(), []);
@@ -249,6 +252,7 @@ export function DeploymentManagementPage({ onNavigate } = {}) {
             <ModuleHeader
                 icon={Rocket}
                 title="Deployments"
+                description="Track active model serving deployments, inspect endpoints, and update or remove existing services."
                 actions={(
                     <>
                         {notice && (

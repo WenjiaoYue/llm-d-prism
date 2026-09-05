@@ -137,13 +137,15 @@ async def create_standard_kubernetes_service_run(request: StandardKubernetesServ
         if request.storage_type == "model-cache":
             from llm_d_bench.cluster.sessions import require_active_session
             from llm_d_bench.model_cache.service import default_service as model_cache_service
-            from llm_d_bench.storage.contracts import StorageVolumePurpose
+            from llm_d_bench.storage.contracts import StorageVolumeKind, StorageVolumePurpose
             from llm_d_bench.storage.service import get_ready_volume
 
             session = require_active_session(request.cluster_session_id)
             volume = await get_ready_volume(request.storage_volume_id, cluster_id=session.server_id)
             if StorageVolumePurpose.MODEL_CACHE not in volume.purposes:
                 raise ValueError("selected storage volume is not designated for model cache use")
+            if volume.kind == StorageVolumeKind.DYNAMIC_PVC:
+                raise ValueError("model-cache storage for deployments cannot use dynamic-pvc volumes")
             entries = await model_cache_service().list(
                 cluster_id=session.server_id,
                 storage_volume_id=request.storage_volume_id,

@@ -286,6 +286,7 @@ export function ModelCachePage() {
             <ModuleHeader
                 icon={Download}
                 title="Model cache"
+                description="Download, monitor, and reuse cached model files on registered storage volumes before deployment."
                 actions={(
                     <>
                         {notice && (

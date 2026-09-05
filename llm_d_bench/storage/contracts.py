@@ -116,6 +116,8 @@ class StorageVolumeCreateRequest(StrictModel):
         for kind, spec in spec_by_kind.items():
             if kind != self.kind and spec is not None:
                 raise ValueError(f"unexpected {kind.value} spec for a {self.kind.value} storage volume")
+        if self.kind == StorageVolumeKind.DYNAMIC_PVC and StorageVolumePurpose.MODEL_CACHE in self.purposes:
+            raise ValueError("model-cache purpose cannot use dynamic-pvc storage volumes")
         return self
 
 
