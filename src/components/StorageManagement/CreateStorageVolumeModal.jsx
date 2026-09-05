@@ -83,17 +83,15 @@ export function CreateStorageVolumeModal({ clusters = [], defaultClusterId = '',
 
     const invalid = !clusterId || !capacityValid || !nameValid || !kindSpecValid;
 
-    const togglePurpose = (purpose) => {
-        setPurposes((current) => {
-            const next = current.includes(purpose) ? current.filter((item) => item !== purpose) : [...current, purpose];
-            // Model Cache downloads models onto the volume, so a volume tagged
-            // for that purpose must be writable -- read-only would make every
-            // download Job fail with a permission error at mount time.
-            if (purpose === 'model-cache' && next.includes('model-cache')) {
-                setReadOnly(false);
-            }
-            return next;
-        });
+    const setPurpose = (purpose) => {
+        const next = purpose ? [purpose] : [];
+        // Model Cache downloads models onto the volume, so a volume tagged
+        // for that purpose must be writable -- read-only would make every
+        // download Job fail with a permission error at mount time.
+        if (purpose === 'model-cache') {
+            setReadOnly(false);
+        }
+        setPurposes(next);
     };
 
     const modelCacheSelected = purposes.includes('model-cache');
@@ -287,19 +285,19 @@ export function CreateStorageVolumeModal({ clusters = [], defaultClusterId = '',
                 </div>
 
                 <div className="rounded-lg border border-slate-700/70 bg-slate-800/40 px-3 py-2.5">
-                    <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500">Purpose (optional)</div>
-                    <div className="mt-1.5 flex flex-col gap-1.5">
+                    <Label htmlFor="storage-purpose">Purpose (optional)</Label>
+                    <Select
+                        id="storage-purpose"
+                        className="mt-1.5"
+                        value={purposes[0] || ''}
+                        onChange={(event) => setPurpose(event.target.value)}
+                        disabled={creating}
+                    >
+                        <option value="">None</option>
                         {PURPOSE_OPTIONS.map((purpose) => (
-                            <Checkbox
-                                key={purpose}
-                                id={`storage-purpose-${purpose}`}
-                                checked={purposes.includes(purpose)}
-                                onChange={() => togglePurpose(purpose)}
-                                disabled={creating}
-                                label={purposeLabel(purpose)}
-                            />
+                            <option key={purpose} value={purpose}>{purposeLabel(purpose)}</option>
                         ))}
-                    </div>
+                    </Select>
                     <p className="mt-1.5 text-[11px] leading-relaxed text-slate-400">
                         Tag this volume so it appears as a candidate in matching workflows, e.g. Model Cache.
                     </p>

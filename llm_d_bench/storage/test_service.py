@@ -176,6 +176,138 @@ async def test_ensure_mount_in_namespace_rejects_dynamic_pvc_cross_namespace(mon
 
 
 @pytest.mark.asyncio
+async def test_storage_resource_statuses_nests_bound_pv_under_pvc(monkeypatch):
+    volume = _local_disk_volume(id="storage-abc")
+
+    async def fake_list_resources(resource, **kwargs):
+        assert kwargs["cluster_id"] == "cluster-1"
+        if resource == "persistentvolumeclaims":
+            assert kwargs["all_namespaces"] is True
+            return [{
+                "kind": "PersistentVolumeClaim",
+                "metadata": {
+                    "name": "prism-storage-storage-abc",
+                    "namespace": "llm-d-bench-storage",
+                    "labels": {"prism.ai/storage-volume-id": volume.id},
+                    "creationTimestamp": "2026-09-01T00:00:00Z",
+                    "uid": "pvc-uid",
+                },
+                "spec": {
+                    "accessModes": ["ReadWriteMany"],
+                    "volumeName": "prism-storage-storage-abc",
+                    "storageClassName": "",
+                    "volumeMode": "Filesystem",
+                },
+                "status": {"phase": "Bound", "capacity": {"storage": "100Gi"}},
+            }]
+        assert kwargs["selector"] == "prism.ai/storage-volume-id,!prism.ai/storage-mount-namespace"
+        return [{
+            "kind": "PersistentVolume",
+            "metadata": {
+                "name": "prism-storage-storage-abc",
+                "labels": {"prism.ai/storage-volume-id": volume.id},
+                "creationTimestamp": "2026-09-01T00:00:00Z",
+                "uid": "pv-uid",
+            },
+            "spec": {
+                "accessModes": ["ReadWriteMany"],
+                "capacity": {"storage": "100Gi"},
+                "claimRef": {"namespace": "llm-d-bench-storage", "name": "prism-storage-storage-abc"},
+                "persistentVolumeReclaimPolicy": "Retain",
+                "volumeMode": "Filesystem",
+                "hostPath": {"path": "/mnt/models"},
+            },
+            "status": {"phase": "Bound"},
+        }]
+
+    monkeypatch.setattr(storage_service, "list_resources", fake_list_resources)
+
+    statuses = await storage_service.storage_resource_statuses([volume])
+
+    assert statuses == {
+        volume.id: {
+            "persistentVolumeClaims": [{
+                "name": "prism-storage-storage-abc",
+                "namespace": "llm-d-bench-storage",
+                "phase": "Bound",
+                "capacity": "100Gi",
+                "accessModes": ["ReadWriteMany"],
+                "storageClassName": None,
+                "volumeMode": "Filesystem",
+                "createdAt": "2026-09-01T00:00:00Z",
+                "uid": "pvc-uid",
+                "volumeName": "prism-storage-storage-abc",
+                "persistentVolume": {
+                    "name": "prism-storage-storage-abc",
+                    "namespace": None,
+                    "phase": "Bound",
+                    "capacity": "100Gi",
+                    "accessModes": ["ReadWriteMany"],
+                    "storageClassName": None,
+                    "volumeMode": "Filesystem",
+                    "createdAt": "2026-09-01T00:00:00Z",
+                    "uid": "pv-uid",
+                    "reclaimPolicy": "Retain",
+                    "source": {"type": "hostPath", "detail": "/mnt/models"},
+                },
+            }],
+        }
+    }
+
+
+@pytest.mark.asyncio
+async def test_storage_resource_statuses_excludes_satellite_pvcs_and_pvs(monkeypatch):
+    """Deployment-namespace satellites (a same-named PVC bound to a
+    ``prism.ai/storage-mount-namespace``-labelled PV, see
+    ``ensure_mount_in_namespace``) must never appear in the Storage table:
+    only the home-namespace PVC and its own PV are this volume's resources.
+    """
+    volume = _nfs_volume(id="storage-abc")
+
+    async def fake_list_resources(resource, **kwargs):
+        if resource == "persistentvolumeclaims":
+            return [
+                {
+                    "kind": "PersistentVolumeClaim",
+                    "metadata": {
+                        "name": "prism-storage-storage-abc",
+                        "namespace": "llm-d-bench-storage",
+                        "labels": {"prism.ai/storage-volume-id": volume.id},
+                    },
+                    "spec": {"volumeName": "prism-storage-storage-abc"},
+                    "status": {"phase": "Bound"},
+                },
+                {
+                    "kind": "PersistentVolumeClaim",
+                    "metadata": {
+                        "name": "prism-storage-storage-abc",
+                        "namespace": "llmd-optimized-baseline-1-1-xyz",
+                        "labels": {"prism.ai/storage-volume-id": volume.id},
+                    },
+                    "spec": {"volumeName": "prism-storage-storage-abc-mnt-llmd-optimized-baseline-1-1-xyz"},
+                    "status": {"phase": "Bound"},
+                },
+            ]
+        # The satellite PV selector excludes anything labelled
+        # storage-mount-namespace, so kubectl would never return it here.
+        return [{
+            "kind": "PersistentVolume",
+            "metadata": {"name": "prism-storage-storage-abc", "labels": {"prism.ai/storage-volume-id": volume.id}},
+            "spec": {"claimRef": {"namespace": "llm-d-bench-storage", "name": "prism-storage-storage-abc"}},
+            "status": {"phase": "Bound"},
+        }]
+
+    monkeypatch.setattr(storage_service, "list_resources", fake_list_resources)
+
+    statuses = await storage_service.storage_resource_statuses([volume])
+    claims = statuses[volume.id]["persistentVolumeClaims"]
+
+    assert len(claims) == 1
+    assert claims[0]["namespace"] == "llm-d-bench-storage"
+    assert claims[0]["persistentVolume"]["name"] == "prism-storage-storage-abc"
+
+
+@pytest.mark.asyncio
 async def test_create_volume_objects_marks_ready_on_success(monkeypatch):
     runner = FakeRunner(ok=True)
     monkeypatch.setattr(storage_service, "scoped_runner", lambda cluster_id: runner)

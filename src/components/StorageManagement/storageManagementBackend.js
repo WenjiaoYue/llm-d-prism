@@ -46,6 +46,19 @@ export async function getStorageVolume(volumeId, { signal } = {}) {
     return payload;
 }
 
+export async function getStorageResourceStatuses(volumeIds, { signal } = {}) {
+    const params = new URLSearchParams();
+    for (const volumeId of volumeIds) params.append('volume_id', volumeId);
+    if (!params.size) return {};
+    const response = await fetch(`/api/v1/storage/volume-resource-status?${params.toString()}`, { signal });
+    const payload = await readJson(response);
+    if (!response.ok) throw problemError(payload, response);
+    if (!payload.items || typeof payload.items !== 'object' || Array.isArray(payload.items)) {
+        throw new Error('Storage resource status response is invalid');
+    }
+    return payload.items;
+}
+
 export async function createStorageVolume(payload) {
     const response = await fetch('/api/v1/storage/volumes', {
         method: 'POST',

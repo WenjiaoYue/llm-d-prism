@@ -19,6 +19,7 @@ from llm_d_bench.storage.service import (
     discover_nodes,
     discover_storage_classes,
     list_execution_refs,
+    storage_resource_statuses,
 )
 from llm_d_bench.storage.store import StorageVolumeStoreError
 from llm_d_bench.utils.problems import problem
@@ -61,6 +62,15 @@ async def get_volume(volume_id: str) -> dict:
     if volume is None:
         raise HTTPException(status_code=404, detail=f"storage volume not found: {volume_id}")
     return _payload(volume)
+
+
+@router.get("/volume-resource-status")
+async def get_volume_resource_status(
+    volume_ids: list[str] = Query(default=[], alias="volume_id"),
+) -> dict:
+    volumes = [_service.get(volume_id) for volume_id in dict.fromkeys(volume_ids)]
+    found = [volume for volume in volumes if volume is not None]
+    return {"items": await storage_resource_statuses(found)}
 
 
 @router.post("/volumes", status_code=202)

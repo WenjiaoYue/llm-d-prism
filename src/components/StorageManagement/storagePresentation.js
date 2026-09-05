@@ -39,6 +39,49 @@ const STATUS_DOT_CLASSES = {
     deleting: 'bg-slate-500',
 };
 
+// Kubernetes PVC/PV phases (Bound, Pending, Available, Released, Lost,
+// Unknown) mapped to the same pulsing-dot palette used elsewhere, so the
+// Storage table's resource rows read consistently with the rest of the app
+// instead of introducing a separate pill/badge style.
+const RESOURCE_PHASE_DOT_CLASSES = {
+    Bound: 'bg-emerald-400',
+    Available: 'bg-emerald-400',
+    Pending: 'bg-amber-400',
+    Released: 'bg-amber-400',
+    Lost: 'bg-red-400',
+    Unknown: 'bg-slate-500',
+};
+
+export function resourcePhaseDotClass(phase) {
+    return RESOURCE_PHASE_DOT_CLASSES[phase] || RESOURCE_PHASE_DOT_CLASSES.Unknown;
+}
+
+// Maps a K8s PVC/PV phase onto the same vocabulary used for a Storage
+// volume's own status (ready/pending/failed), so the two can be combined
+// into a single displayed status below.
+function resourcePhaseHealth(phase) {
+    if (phase === 'Bound') return 'ready';
+    if (phase === 'Pending' || phase === 'Available') return 'pending';
+    // Released, Lost, Unknown, or missing entirely.
+    return 'failed';
+}
+
+// The volume's own `status` field (pending/ready/failed/deleting) only
+// reflects whether the backend *finished creating* the PV/PVC objects — it
+// is never updated afterwards. If those objects later become unhealthy in
+// Kubernetes (PV released/lost, PVC unbound, ...) a volume can still say
+// "ready" while actually broken. This combines both so the status dot shown
+// to users reflects the live state, not just the one-time creation result.
+export function effectiveStorageStatus(item, pvc, pv) {
+    if (!item) return 'deleting';
+    if (item.status !== 'ready') return item.status;
+    if (!pvc) return 'failed';
+    const pvcHealth = resourcePhaseHealth(pvc.phase);
+    if (pvcHealth !== 'ready') return pvcHealth;
+    if (!pv) return 'failed';
+    return resourcePhaseHealth(pv.phase);
+}
+
 export function kindLabel(kind) {
     return KIND_LABELS[kind] || kind || '—';
 }
@@ -83,8 +126,14 @@ export function volumeLocation(item) {
 // specs/changes/storage-management-design.md section 5.2).
 export function capacityLabel(item) {
     if (!item?.capacity) return '—';
-    if (item.kind === 'nfs') return `${item.capacity} (declared, not enforced)`;
     return item.capacity;
+}
+
+// True when the capacity value is only a user-declared figure with no
+// backend-enforced quota (currently just NFS). Used to render an info-icon
+// tooltip next to the capacity value instead of an inline text suffix.
+export function isCapacityDeclaredOnly(item) {
+    return item?.kind === 'nfs' && Boolean(item?.capacity);
 }
 
 // Client-side guard mirroring the backend rule: in-use volumes cannot be

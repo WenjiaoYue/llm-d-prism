@@ -85,6 +85,40 @@ async def test_get_volume_returns_payload(service):
 
 
 @pytest.mark.asyncio
+async def test_get_volume_resource_status_returns_live_kubernetes_statuses(service, monkeypatch):
+    volume = _volume()
+    service._store.create(volume)
+
+    async def fake_statuses(volumes):
+        assert volumes == [volume]
+        return {
+            volume.id: {
+                "persistentVolumeClaims": [{
+                    "name": volume.pvc_name,
+                    "namespace": "llm-d-bench-storage",
+                    "phase": "Bound",
+                    "capacity": "100Gi",
+                    "accessModes": ["ReadWriteMany"],
+                    "volumeName": volume.pvc_name,
+                    "persistentVolume": {
+                        "name": volume.pvc_name,
+                        "namespace": None,
+                        "phase": "Bound",
+                        "capacity": "100Gi",
+                        "accessModes": ["ReadWriteMany"],
+                    },
+                }],
+            }
+        }
+
+    monkeypatch.setattr(storage_router, "storage_resource_statuses", fake_statuses)
+
+    result = await storage_router.get_volume_resource_status(volume_ids=[volume.id, "missing"])
+
+    assert result["items"][volume.id]["persistentVolumeClaims"][0]["phase"] == "Bound"
+
+
+@pytest.mark.asyncio
 async def test_create_volume_schedules_background_provisioning(service, monkeypatch):
     provisioned = asyncio.Event()
 

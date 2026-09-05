@@ -1,6 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { CheckCircle2, ChevronLeft, ChevronRight, HardDrive, Plus, RefreshCw, Search, ServerCog } from 'lucide-react';
-import { createStorageVolume, deleteStorageVolume, listStorageVolumes } from './storageManagementBackend';
+import { CheckCircle2, ChevronLeft, ChevronRight, HardDrive, Info, PanelLeftClose, PanelLeftOpen, Plus, RefreshCw, Search, ServerCog, Server } from 'lucide-react';
+import {
+    createStorageVolume,
+    deleteStorageVolume,
+    getStorageResourceStatuses,
+    listStorageVolumes,
+} from './storageManagementBackend';
 import { EmptyState } from '../ui/EmptyState';
 import { Button } from '../ui/Button';
 import { Input, Select } from '../ui/FormControls';
@@ -8,19 +13,27 @@ import { SectionLabel } from '../ui/SectionLabel';
 import { ModuleHeader } from '../ui/ModuleHeader';
 import { ModulePage } from '../ui/ModulePage';
 import { StorageVolumeTable } from './StorageVolumeTable';
+import { StorageResourceDetailPanel } from './StorageResourceDetailPanel';
 import { CreateStorageVolumeModal } from './CreateStorageVolumeModal';
 import { DeleteStorageVolumeModal } from './DeleteStorageVolumeModal';
 import { STORAGE_KIND_OPTIONS, clusterOptions, errorMessage, kindLabel, summarizeStatuses } from './storagePresentation';
 
 const SEARCH_DEBOUNCE_MS = 300;
-const PAGE_SIZE_OPTIONS = [10, 20, 50, 100];
-const DEFAULT_PAGE_SIZE = 20;
-const POLL_INTERVAL_MS = 10000;
+const DEFAULT_PAGE_SIZE = 10;
+const RESOURCE_STATUS_POLL_INTERVAL_MS = 5000;
 
-function StatCard({ label, value, tone = 'text-white' }) {
+function StatCard({ label, value, tone = 'text-white', hint }) {
     return (
         <div className="flex h-full flex-col gap-2 rounded-xl border border-slate-700/60 bg-slate-800/60 p-4 text-left shadow-lg backdrop-blur-xl">
-            <div className="truncate text-xs font-medium text-slate-400">{label}</div>
+            <div className="flex items-center gap-1 truncate text-xs font-medium text-slate-400">
+                {label}
+                {hint && (
+                    <span className="inline-flex shrink-0 items-center" title={hint}>
+                        <Info size={12} className="text-slate-500" aria-hidden="true" />
+                        <span className="sr-only">{hint}</span>
+                    </span>
+                )}
+            </div>
             <div className={`truncate text-3xl font-bold leading-none ${tone}`}>{value}</div>
         </div>
     );
@@ -28,6 +41,8 @@ function StatCard({ label, value, tone = 'text-white' }) {
 
 export function StorageManagementPage() {
     const [items, setItems] = useState([]);
+    const [resourceStatuses, setResourceStatuses] = useState({});
+    const [selectedResourceId, setSelectedResourceId] = useState(null);
     const [loading, setLoading] = useState(true);
     const [refreshing, setRefreshing] = useState(false);
     const [error, setError] = useState('');
@@ -40,10 +55,12 @@ export function StorageManagementPage() {
     const [mutatingId, setMutatingId] = useState(null);
     const [notice, setNotice] = useState('');
     const [page, setPage] = useState(0);
-    const [pageSize, setPageSize] = useState(DEFAULT_PAGE_SIZE);
+    const [sidebarOpen, setSidebarOpen] = useState(true);
+    const pageSize = DEFAULT_PAGE_SIZE;
 
     const requestRef = useRef(0);
     const controllerRef = useRef(null);
+    const statusControllerRef = useRef(null);
     const loadedOnceRef = useRef(false);
     // Cluster choices come from the unfiltered list so narrowing by cluster
     // never removes the option the user just picked.
@@ -114,16 +131,45 @@ export function StorageManagementPage() {
         load();
     }, [load]);
 
-    useEffect(() => () => controllerRef.current?.abort(), []);
-
-    // Only poll while a volume is still provisioning; otherwise there is
-    // nothing that would change without a user action.
-    const hasPending = items.some((item) => item.status === 'pending');
     useEffect(() => {
-        if (!hasPending) return undefined;
-        const timer = setInterval(load, POLL_INTERVAL_MS);
+        if (!items.some((item) => item.status === 'pending')) return undefined;
+        const timer = setInterval(load, RESOURCE_STATUS_POLL_INTERVAL_MS);
         return () => clearInterval(timer);
-    }, [hasPending, load]);
+    }, [items, load]);
+
+    useEffect(() => {
+        const volumeIds = items.map((item) => item.id);
+        if (!volumeIds.length) {
+            setResourceStatuses({});
+            return undefined;
+        }
+        let cancelled = false;
+        const refreshResourceStatuses = async () => {
+            statusControllerRef.current?.abort();
+            const controller = new AbortController();
+            statusControllerRef.current = controller;
+            try {
+                const statuses = await getStorageResourceStatuses(volumeIds, { signal: controller.signal });
+                if (!cancelled) setResourceStatuses(statuses);
+            } catch (failure) {
+                if (failure?.name !== 'AbortError') {
+                    // Preserve the most recently observed Kubernetes states.
+                }
+            }
+        };
+        refreshResourceStatuses();
+        const timer = setInterval(refreshResourceStatuses, RESOURCE_STATUS_POLL_INTERVAL_MS);
+        return () => {
+            cancelled = true;
+            clearInterval(timer);
+            statusControllerRef.current?.abort();
+        };
+    }, [items]);
+
+    useEffect(() => () => {
+        controllerRef.current?.abort();
+        statusControllerRef.current?.abort();
+    }, []);
 
     useEffect(() => {
         if (!notice) return undefined;
@@ -146,12 +192,25 @@ export function StorageManagementPage() {
 
     const totalPages = Math.max(1, Math.ceil(items.length / pageSize));
     const currentPage = Math.min(page, totalPages - 1);
-    const pageStart = items.length === 0 ? 0 : currentPage * pageSize + 1;
-    const pageEnd = Math.min(items.length, (currentPage + 1) * pageSize);
     const pagedItems = useMemo(
         () => items.slice(currentPage * pageSize, currentPage * pageSize + pageSize),
         [items, currentPage, pageSize]
     );
+
+    // Keep the side detail panel pointed at a row on the current page: default
+    // to the first row, and fall back to it whenever the previous selection
+    // scrolls out of view (filter change, deletion, pagination, ...).
+    useEffect(() => {
+        if (pagedItems.length === 0) {
+            if (selectedResourceId !== null) setSelectedResourceId(null);
+            return;
+        }
+        if (!pagedItems.some((item) => item.id === selectedResourceId)) {
+            setSelectedResourceId(pagedItems[0].id);
+        }
+    }, [pagedItems, selectedResourceId]);
+
+    const selectedResourceItem = pagedItems.find((item) => item.id === selectedResourceId) || null;
 
     const closeDialog = () => {
         setDialog(null);
@@ -209,19 +268,57 @@ export function StorageManagementPage() {
             <section className="flex flex-col gap-3">
                 <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
                     <StatCard label="Total" value={summary.total} />
-                    <StatCard label="Ready" value={summary.ready} tone="text-emerald-300" />
-                    <StatCard label="Pending" value={summary.pending} tone="text-amber-300" />
-                    <StatCard label="Failed" value={summary.failed} tone="text-rose-300" />
+                    <StatCard label="Ready" value={summary.ready} />
+                    <StatCard
+                        label="Pending"
+                        value={summary.pending}
+                        hint="Volume created; Kubernetes PV/PVC objects are still being provisioned in the background. Becomes Ready or Failed automatically once provisioning finishes."
+                    />
+                    <StatCard label="Failed" value={summary.failed} tone={summary.failed > 0 ? 'text-rose-300' : 'text-white'} />
                 </div>
             </section>
 
+            <div className="flex flex-col gap-4 lg:flex-row lg:items-start">
+            <div className={`flex flex-col gap-3 transition-all duration-200 ${sidebarOpen ? 'lg:w-80 lg:shrink-0' : 'lg:w-auto'}`}>
+                <div className="flex items-center gap-2">
+                    {sidebarOpen && (
+                        <div className="flex min-w-0 flex-1 items-center gap-2.5 rounded-2xl border border-slate-800/80 bg-slate-900/50 p-1.5 pl-3 backdrop-blur-xl transition-colors hover:border-cyan-500/40">
+                            <span className="inline-flex shrink-0 items-center gap-1.5 text-xs font-semibold tracking-wide text-cyan-400">
+                                <Server size={14} />
+                                <span className="hidden sm:inline">Cluster</span>
+                            </span>
+                            <Select
+                                id="storage-cluster-filter"
+                                aria-label="Filter by cluster"
+                                value={clusterId}
+                                onChange={(event) => setClusterId(event.target.value)}
+                                className="w-full min-w-0"
+                            >
+                                <option value="">All clusters</option>
+                                {mergedClusters.map((cluster) => (
+                                    <option key={cluster} value={cluster}>{clusterNameById[cluster] || cluster}</option>
+                                ))}
+                            </Select>
+                        </div>
+                    )}
+                    <Button
+                        variant="secondary"
+                        size="icon"
+                        onClick={() => setSidebarOpen((current) => !current)}
+                        title={sidebarOpen ? 'Collapse storage list' : 'Expand storage list'}
+                        aria-label={sidebarOpen ? 'Collapse storage list' : 'Expand storage list'}
+                        className="hidden shrink-0 lg:inline-flex"
+                    >
+                        {sidebarOpen ? <PanelLeftClose size={16} /> : <PanelLeftOpen size={16} />}
+                    </Button>
+                </div>
+            {sidebarOpen && (
             <section
                 aria-busy={loading || refreshing}
                 className="relative rounded-2xl border border-slate-800/80 bg-gradient-to-br from-slate-900/90 via-slate-900/50 to-slate-950/90 shadow-2xl backdrop-blur-xl"
             >
-              <div className="relative overflow-visible p-6">
-                <SectionLabel>{`Storage volumes (${items.length})`}</SectionLabel>
-                <div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-[1fr_200px_200px]">
+              <div className="relative overflow-visible p-4">
+                <div className="mt-3 flex flex-col gap-2">
                     <div className="relative">
                         <Search size={14} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-slate-500" aria-hidden="true" />
                         <Input
@@ -242,17 +339,6 @@ export function StorageManagementPage() {
                         <option value="">All types</option>
                         {STORAGE_KIND_OPTIONS.map((option) => (
                             <option key={option} value={option}>{kindLabel(option)}</option>
-                        ))}
-                    </select>
-                    <select
-                        value={clusterId}
-                        onChange={(event) => setClusterId(event.target.value)}
-                        aria-label="Filter by cluster"
-                        className="h-10 w-full rounded-xl border border-slate-800/40 bg-[#0b0f17] px-3 text-xs text-slate-300 outline-none transition focus:border-cyan-400 focus:ring-2 focus:ring-cyan-500/10"
-                    >
-                        <option value="">All clusters</option>
-                        {mergedClusters.map((cluster) => (
-                            <option key={cluster} value={cluster}>{clusterNameById[cluster] || cluster}</option>
                         ))}
                     </select>
                 </div>
@@ -300,27 +386,15 @@ export function StorageManagementPage() {
                     <>
                     <StorageVolumeTable
                         items={pagedItems}
+                        resourceStatuses={resourceStatuses}
                         mutatingId={mutatingId}
                         clusterNameById={clusterNameById}
                         onDelete={openDelete}
+                        selectedId={selectedResourceId}
+                        onSelectRow={setSelectedResourceId}
                     />
-                    <div className="mt-2 flex flex-col gap-3 border-t border-slate-800/60 px-1 pt-4 text-xs text-slate-400 sm:flex-row sm:items-center sm:justify-between">
-                        <span>
-                            Showing {pageStart}–{pageEnd} of {items.length} storage volumes
-                        </span>
+                    <div className="mt-2 flex flex-col gap-3 border-t border-slate-800/60 px-1 pt-4 text-xs text-slate-400 sm:flex-row sm:items-center sm:justify-end">
                         <div className="flex items-center gap-2">
-                            <label htmlFor="storage-page-size" className="text-slate-500">Rows per page</label>
-                            <Select
-                                id="storage-page-size"
-                                className="h-8 w-20 text-xs"
-                                value={String(pageSize)}
-                                onChange={(event) => {
-                                    setPageSize(Number(event.target.value));
-                                    setPage(0);
-                                }}
-                            >
-                                {PAGE_SIZE_OPTIONS.map((size) => <option key={size} value={size} className="text-xs">{size}</option>)}
-                            </Select>
                             <Button
                                 variant="secondary"
                                 size="sm"
@@ -347,6 +421,20 @@ export function StorageManagementPage() {
                 </div>
               </div>
             </section>
+            )}
+            </div>
+
+            <section className="min-w-0 flex-1 rounded-2xl border border-slate-800/80 bg-gradient-to-br from-slate-900/90 via-slate-900/50 to-slate-950/90 p-6 shadow-2xl backdrop-blur-xl">
+                <SectionLabel>Status</SectionLabel>
+                <div className="mt-3">
+                    <StorageResourceDetailPanel
+                        item={selectedResourceItem}
+                        resourceStatuses={resourceStatuses}
+                        clusterNameById={clusterNameById}
+                    />
+                </div>
+            </section>
+            </div>
 
             {dialog === 'create' && (
                 <CreateStorageVolumeModal
