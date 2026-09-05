@@ -19,7 +19,7 @@ export function purposeLabel(purpose) {
 }
 
 const KIND_LABELS = {
-    'local-disk': 'Local disk',
+    'local-disk': 'hostPath',
     nfs: 'NFS',
     'dynamic-pvc': 'Dynamic PVC',
 };

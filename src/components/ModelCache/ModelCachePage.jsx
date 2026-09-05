@@ -19,6 +19,7 @@ import { findModelByRepository } from '../../data/modelCatalog';
 const SEARCH_DEBOUNCE_MS = 300;
 const PAGE_SIZE_OPTIONS = [10, 20, 50, 100];
 const DEFAULT_PAGE_SIZE = 20;
+const STORAGE_PAGE_SIZE = 6;
 const POLL_INTERVAL_MS = 10000;
 
 function StatCard({ label, value, tone = 'text-white' }) {
@@ -98,6 +99,7 @@ export function ModelCachePage() {
     // panel so users can see where cached models can go before downloading.
     const [modelCacheVolumes, setModelCacheVolumes] = useState([]);
     const [volumesLoading, setVolumesLoading] = useState(true);
+    const [storagePage, setStoragePage] = useState(0);
     useEffect(() => {
         let cancelled = false;
         setVolumesLoading(true);
@@ -114,6 +116,17 @@ export function ModelCachePage() {
         })();
         return () => { cancelled = true; };
     }, [clusterId]);
+
+    useEffect(() => {
+        setStoragePage(0);
+    }, [clusterId, modelCacheVolumes.length]);
+
+    const storageTotalPages = Math.max(1, Math.ceil(modelCacheVolumes.length / STORAGE_PAGE_SIZE));
+    const storageCurrentPage = Math.min(storagePage, storageTotalPages - 1);
+    const pagedModelCacheVolumes = useMemo(
+        () => modelCacheVolumes.slice(storageCurrentPage * STORAGE_PAGE_SIZE, storageCurrentPage * STORAGE_PAGE_SIZE + STORAGE_PAGE_SIZE),
+        [modelCacheVolumes, storageCurrentPage]
+    );
 
     useEffect(() => {
         const timer = setTimeout(() => setQuery(searchInput.trim()), SEARCH_DEBOUNCE_MS);
@@ -315,9 +328,9 @@ export function ModelCachePage() {
                 </div>
             </section>
 
-            <div className="flex flex-col gap-4 lg:flex-row lg:items-start">
-              <div className="flex flex-col gap-3 lg:w-72 lg:shrink-0">
-                <div className="flex items-center gap-2.5 rounded-2xl border border-slate-800/80 bg-slate-900/50 p-1.5 pl-3 backdrop-blur-xl transition-colors hover:border-cyan-500/40">
+            <div className="flex flex-col gap-4 lg:flex-row lg:items-stretch lg:h-[calc(100vh-17rem)] lg:min-h-[28rem]">
+              <div className="flex flex-col gap-3 lg:h-full lg:w-72 lg:shrink-0">
+                <div className="flex shrink-0 items-center gap-2.5 rounded-2xl border border-slate-800/80 bg-slate-900/50 p-1.5 pl-3 backdrop-blur-xl transition-colors hover:border-cyan-500/40">
                     <span className="inline-flex shrink-0 items-center gap-1.5 text-xs font-semibold tracking-wide text-cyan-400">
                         <Server size={14} />
                         <span className="hidden sm:inline">Target cluster</span>
@@ -335,27 +348,50 @@ export function ModelCachePage() {
                         ))}
                     </Select>
                 </div>
-                <section className="rounded-2xl border border-slate-800/80 bg-gradient-to-br from-slate-900/90 via-slate-900/50 to-slate-950/90 p-4 shadow-2xl backdrop-blur-xl">
-                    <SectionLabel>Model cache storage</SectionLabel>
-                    <div className="mt-3">
+                <section className="flex min-h-0 flex-1 flex-col rounded-2xl border border-slate-800/80 bg-gradient-to-br from-slate-900/90 via-slate-900/50 to-slate-950/90 p-4 shadow-2xl backdrop-blur-xl">
+                    <SectionLabel className="shrink-0">Model cache storage</SectionLabel>
+                    <div className="mt-3 min-h-0 flex-1 overflow-y-auto pr-1">
                         <ModelCacheStorageList
-                            volumes={modelCacheVolumes}
+                            volumes={pagedModelCacheVolumes}
                             loading={volumesLoading}
                             clusterNameById={clusterNameById}
                             selectedVolumeId={storageVolumeId}
                             onSelectVolume={setStorageVolumeId}
                         />
                     </div>
+                    {!volumesLoading && modelCacheVolumes.length > STORAGE_PAGE_SIZE && (
+                        <div className="mt-2 flex shrink-0 items-center justify-center gap-2 border-t border-slate-800/60 pt-2 text-xs text-slate-400">
+                            <Button
+                                variant="secondary"
+                                size="sm"
+                                disabled={storageCurrentPage === 0}
+                                onClick={() => setStoragePage((current) => Math.max(0, current - 1))}
+                                aria-label="Previous storage page"
+                            >
+                                <ChevronLeft size={14} />
+                            </Button>
+                            <span className="min-w-16 text-center text-slate-300">{storageCurrentPage + 1} / {storageTotalPages}</span>
+                            <Button
+                                variant="secondary"
+                                size="sm"
+                                disabled={storageCurrentPage + 1 >= storageTotalPages}
+                                onClick={() => setStoragePage((current) => Math.min(storageTotalPages - 1, current + 1))}
+                                aria-label="Next storage page"
+                            >
+                                <ChevronRight size={14} />
+                            </Button>
+                        </div>
+                    )}
                 </section>
               </div>
 
               <section
                 aria-busy={loading || refreshing}
-                className="min-w-0 flex-1 rounded-2xl border border-slate-800/80 bg-gradient-to-br from-slate-900/90 via-slate-900/50 to-slate-950/90 shadow-2xl backdrop-blur-xl"
+                className="flex min-h-0 min-w-0 flex-1 flex-col rounded-2xl border border-slate-800/80 bg-gradient-to-br from-slate-900/90 via-slate-900/50 to-slate-950/90 shadow-2xl backdrop-blur-xl"
               >
-              <div className="relative overflow-visible p-6">
-                <SectionLabel>{`Cached models (${filteredItems.length})`}</SectionLabel>
-                <div className="mt-3 flex flex-col gap-3">
+              <div className="flex min-h-0 flex-1 flex-col p-6">
+                <SectionLabel className="shrink-0">{`Cached models (${filteredItems.length})`}</SectionLabel>
+                <div className="mt-3 flex shrink-0 flex-col gap-3">
                     <div className="relative">
                         <Search size={14} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-slate-500" aria-hidden="true" />
                         <Input
@@ -391,7 +427,7 @@ export function ModelCachePage() {
                         ))}
                     </div>
                 </div>
-                <div className="mt-4">
+                <div className="mt-4 min-h-0 flex-1 overflow-y-auto pr-1">
                 {loading && (
                     <p className="px-4 py-12 text-center text-xs text-slate-500">Loading model cache entries…</p>
                 )}

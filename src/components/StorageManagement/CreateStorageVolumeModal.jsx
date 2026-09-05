@@ -8,7 +8,7 @@ import { errorMessage, PURPOSE_OPTIONS, purposeLabel } from './storagePresentati
 const CAPACITY_PATTERN = /^\d+(Gi|Mi|Ti)$/;
 const NAME_LIMIT = 63;
 const KINDS = [
-    { value: 'local-disk', label: 'Local disk' },
+    { value: 'local-disk', label: 'hostPath' },
     { value: 'nfs', label: 'NFS' },
     { value: 'dynamic-pvc', label: 'Dynamic PVC' },
 ];
@@ -99,7 +99,7 @@ export function CreateStorageVolumeModal({ clusters = [], defaultClusterId = '',
     const submit = async (event) => {
         event.preventDefault();
         if (modelCacheDynamicPvcInvalid) {
-            setError('Model Cache storage cannot use the Dynamic PVC type. Choose Local disk or NFS.');
+            setError('Model Cache storage cannot use the Dynamic PVC type. Choose hostPath or NFS.');
             return;
         }
         if (invalid || creating) return;
@@ -170,7 +170,7 @@ export function CreateStorageVolumeModal({ clusters = [], defaultClusterId = '',
                         </Select>
                         {modelCacheSelected && (
                             <p className="mt-1.5 text-[11px] leading-relaxed text-amber-300">
-                                Model Cache storage supports Local disk or NFS only.
+                                Model Cache storage supports hostPath or NFS only.
                             </p>
                         )}
                     </div>

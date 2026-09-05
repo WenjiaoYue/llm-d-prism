@@ -281,9 +281,9 @@ export function StorageManagementPage() {
                 </div>
             </section>
 
-            <div className="flex flex-col gap-4 lg:flex-row lg:items-start">
-            <div className={`flex flex-col gap-3 transition-all duration-200 ${sidebarOpen ? 'lg:w-80 lg:shrink-0' : 'lg:w-auto'}`}>
-                <div className="flex items-center gap-2">
+            <div className="flex flex-col gap-4 lg:flex-row lg:items-stretch lg:h-[calc(100vh-17rem)] lg:min-h-[28rem]">
+            <div className={`flex flex-col gap-3 transition-all duration-200 lg:h-full ${sidebarOpen ? 'lg:w-80 lg:shrink-0' : 'lg:w-auto'}`}>
+                <div className="flex shrink-0 items-center gap-2">
                     {sidebarOpen && (
                         <div className="flex min-w-0 flex-1 items-center gap-2.5 rounded-2xl border border-slate-800/80 bg-slate-900/50 p-1.5 pl-3 backdrop-blur-xl transition-colors hover:border-cyan-500/40">
                             <span className="inline-flex shrink-0 items-center gap-1.5 text-xs font-semibold tracking-wide text-cyan-400">
@@ -318,10 +318,10 @@ export function StorageManagementPage() {
             {sidebarOpen && (
             <section
                 aria-busy={loading || refreshing}
-                className="relative rounded-2xl border border-slate-800/80 bg-gradient-to-br from-slate-900/90 via-slate-900/50 to-slate-950/90 shadow-2xl backdrop-blur-xl"
+                className="relative flex min-h-0 flex-1 flex-col rounded-2xl border border-slate-800/80 bg-gradient-to-br from-slate-900/90 via-slate-900/50 to-slate-950/90 shadow-2xl backdrop-blur-xl"
             >
-              <div className="relative overflow-visible p-4">
-                <div className="mt-3 flex flex-col gap-2">
+              <div className="flex min-h-0 flex-1 flex-col p-4">
+                <div className="mt-3 flex shrink-0 flex-col gap-2">
                     <div className="relative">
                         <Search size={14} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-slate-500" aria-hidden="true" />
                         <Input
@@ -356,7 +356,8 @@ export function StorageManagementPage() {
                         ))}
                     </select>
                 </div>
-                <div className="mt-3">
+                <div className="mt-3 flex min-h-0 flex-1 flex-col">
+                <div className="min-h-0 flex-1 overflow-y-auto pr-1">
                 {loading && (
                     <p className="px-4 py-12 text-center text-xs text-slate-500">Loading storage volumes…</p>
                 )}
@@ -377,7 +378,7 @@ export function StorageManagementPage() {
                         message={
                             hasFilters
                                 ? 'Adjust the search text, type or cluster filter to widen the results.'
-                                : 'Register a local disk, NFS share or dynamic PVC that Deployments can mount as a model cache.'
+                                : 'Register a hostPath, NFS share or dynamic PVC that Deployments can mount as a model cache.'
                         }
                         action={
                             hasFilters ? (
@@ -397,7 +398,6 @@ export function StorageManagementPage() {
                 )}
 
                 {!loading && !error && items.length > 0 && (
-                    <>
                     <StorageVolumeTable
                         items={pagedItems}
                         resourceStatuses={resourceStatuses}
@@ -407,7 +407,10 @@ export function StorageManagementPage() {
                         selectedId={selectedResourceId}
                         onSelectRow={setSelectedResourceId}
                     />
-                    <div className="mt-2 flex flex-col gap-3 border-t border-slate-800/60 px-1 pt-4 text-xs text-slate-400 sm:flex-row sm:items-center sm:justify-end">
+                )}
+                </div>
+                {!loading && !error && items.length > 0 && (
+                    <div className="mt-2 flex shrink-0 flex-col gap-3 border-t border-slate-800/60 px-1 pt-4 text-xs text-slate-400 sm:flex-row sm:items-center sm:justify-end">
                         <div className="flex items-center gap-2">
                             <Button
                                 variant="secondary"
@@ -430,7 +433,6 @@ export function StorageManagementPage() {
                             </Button>
                         </div>
                     </div>
-                    </>
                 )}
                 </div>
               </div>
@@ -438,9 +440,9 @@ export function StorageManagementPage() {
             )}
             </div>
 
-            <section className="min-w-0 flex-1 rounded-2xl border border-slate-800/80 bg-gradient-to-br from-slate-900/90 via-slate-900/50 to-slate-950/90 p-6 shadow-2xl backdrop-blur-xl">
-                <SectionLabel>Status</SectionLabel>
-                <div className="mt-3">
+            <section className="flex min-h-0 min-w-0 flex-1 flex-col rounded-2xl border border-slate-800/80 bg-gradient-to-br from-slate-900/90 via-slate-900/50 to-slate-950/90 p-6 shadow-2xl backdrop-blur-xl">
+                <SectionLabel className="shrink-0">Status</SectionLabel>
+                <div className="mt-3 min-h-0 flex-1 overflow-y-auto pr-1">
                     <StorageResourceDetailPanel
                         item={selectedResourceItem}
                         resourceStatuses={resourceStatuses}
