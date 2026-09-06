@@ -842,12 +842,23 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
                                                                             No GPU accelerators detected on this worker node.
                                                                         </p>
                                                                     ) : (
-                                                                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
-                                                                            {nodeGpus.map((gpu) => (
+                                                                        <>
+                                                                            {!node.ready && (
+                                                                                <p className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
+                                                                                    This node is Not Ready (kubelet has stopped reporting status). The GPU
+                                                                                    metrics below are the last values collected before contact was lost and
+                                                                                    may be stale.
+                                                                                </p>
+                                                                            )}
+                                                                            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                                                                                {nodeGpus.map((gpu) => (
                                                                                 <div key={gpu.id || gpu.index} className="rounded-lg border border-slate-800 bg-slate-950/80 p-3 flex flex-col gap-2.5 shadow-sm">
                                                                                     <div className="flex items-center justify-between gap-2 border-b border-slate-800 pb-2">
                                                                                         <div className="flex items-center gap-1.5 min-w-0">
-                                                                                            <span className="h-2 w-2 rounded-full bg-emerald-400 animate-pulse shrink-0" />
+                                                                                            <span
+                                                                                                className={`h-2 w-2 rounded-full shrink-0 ${node.ready ? 'bg-emerald-400 animate-pulse' : 'bg-slate-600'}`}
+                                                                                                title={node.ready ? 'Reporting' : 'Node not ready; metrics may be stale'}
+                                                                                            />
                                                                                             <span className="font-bold text-xs text-white truncate">{gpu.name}</span>
                                                                                         </div>
                                                                                         <code className="text-[10px] font-mono text-slate-400 shrink-0">{gpu.pciAddress}</code>
@@ -902,8 +913,9 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
                                                                                         </div>
                                                                                     </div>
                                                                                 </div>
-                                                                            ))}
-                                                                        </div>
+                                                                                ))}
+                                                                            </div>
+                                                                        </>
                                                                     )}
                                                                 </div>
                                                             </td>
