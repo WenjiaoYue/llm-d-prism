@@ -15,6 +15,7 @@ import yaml
 from llm_d_bench.common.hashing import stable_hash
 from llm_d_bench.deploy.providers.guide_adapter import GuideDefinition, GuideDeploymentArtifact, ValidationResult
 from llm_d_bench.deploy.providers.gpu_selection import gpu_device_selectors
+from llm_d_bench.deploy.providers.storage_mount import resolve_mount
 
 
 class BaselineVllmAdapter:
@@ -35,6 +36,11 @@ class BaselineVllmAdapter:
     def discover(self) -> GuideDefinition:
         return self._definition
 
+    def register_restored_namespace(self, namespace: str) -> None:
+        register = getattr(self._runner, "register_restored_namespace", None)
+        if callable(register):
+            register(namespace)
+
     def validate_inputs(self, definition, cluster_snapshot: dict[str, Any], overrides: dict[str, Any]) -> ValidationResult:
         try:
             self._parameters(overrides)
@@ -44,6 +50,10 @@ class BaselineVllmAdapter:
 
     async def render(self, definition, overrides: dict[str, Any]) -> GuideDeploymentArtifact:
         parameters = self._parameters(overrides)
+        parameters["resolved_mount"] = await resolve_mount(
+            overrides.get("runtime") or {}, cluster_id=overrides.get("_cluster_id"),
+            namespace=overrides.get("_deployment_namespace"),
+        )
         if parameters["image_mode"] == "build-from-source":
             await self._build_image(parameters["build_source_url"], parameters["image"])
         digest = stable_hash(parameters)
@@ -220,19 +230,22 @@ class BaselineVllmAdapter:
 
     @staticmethod
     def _resources(parameters: dict[str, Any]) -> list[dict[str, Any]]:
-        served_model = "/model-cache" if parameters["model_source"] == "shared-path" and parameters["mount_path"] else parameters["model"]
+        resolved_mount = parameters.get("resolved_mount")
+        active_model_source = resolved_mount["model_source"] if resolved_mount else parameters["model_source"]
+        mount_active = bool(resolved_mount) or bool(parameters["mount_path"]) or bool(parameters["pvc_name"])
+        served_model = "/model-cache" if active_model_source == "shared-path" and mount_active else parameters["model"]
         args = [served_model, "--port=8000", f'--tensor-parallel-size={parameters["tensor_parallel_size"]}']
         if isinstance(parameters.get("max_model_len"), int) and parameters["max_model_len"] > 0:
             args.append(f'--max-model-len={parameters["max_model_len"]}')
         environment = [{"name": name, "value": str(value)} for name, value in sorted(parameters["environment"].items()) if value]
-        if parameters["model_source"] != "shared-path":
+        if active_model_source != "shared-path":
             environment.append({
                 "name": "HF_TOKEN",
                 "valueFrom": {"secretKeyRef": {
                     "name": "llm-d-hf-token", "key": "HF_TOKEN", "optional": True,
                 }},
             })
-        if parameters["model_source"] == "auto-cache":
+        if active_model_source == "auto-cache":
             environment.append({"name": "HF_HOME", "value": "/model-cache"})
         for item in parameters["custom_parameters"]:
             if item.get("target") not in {"decode", "both"}:
@@ -257,7 +270,13 @@ class BaselineVllmAdapter:
             }],
             "resourceClaims": [{"name": claim_name, "resourceClaimTemplateName": claim_name}],
         }
-        if parameters["mount_path"] or parameters["pvc_name"]:
+        if resolved_mount is not None:
+            pod_spec["volumes"] = [{"name": "model-cache", **resolved_mount["volume_source"]}]
+            pod_spec["containers"][0]["volumeMounts"] = [{
+                "name": "model-cache", "mountPath": resolved_mount["mount_path"],
+                "readOnly": resolved_mount["read_only"],
+            }]
+        elif parameters["mount_path"] or parameters["pvc_name"]:
             volume = (
                 {"name": "model-cache", "persistentVolumeClaim": {"claimName": parameters["pvc_name"]}}
                 if parameters["pvc_name"]

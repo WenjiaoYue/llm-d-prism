@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CheckCircle2, ChevronLeft, ChevronRight, RefreshCw, Rocket, Search, ServerCog } from 'lucide-react';
 import {
     deleteDeploymentExecution,
+    connectDeploymentExecution,
     listDeploymentExecutions,
     pendingDeploymentExecutions,
     searchLocalDeploymentRuns,
@@ -28,6 +29,7 @@ import {
 } from './deploymentPresentation';
 
 const SEARCH_DEBOUNCE_MS = 300;
+const DEPLOYMENT_REFRESH_INTERVAL_MS = 5000;
 const PAGE_SIZE_OPTIONS = [10, 20, 50, 100];
 const DEFAULT_PAGE_SIZE = 20;
 
@@ -52,6 +54,7 @@ export function DeploymentManagementPage({ onNavigate } = {}) {
     const [dialog, setDialog] = useState(null);
     const [selected, setSelected] = useState(null);
     const [mutatingId, setMutatingId] = useState(null);
+    const [connectingEndpointId, setConnectingEndpointId] = useState('');
     const [notice, setNotice] = useState('');
     const [page, setPage] = useState(0);
     const [pageSize, setPageSize] = useState(DEFAULT_PAGE_SIZE);
@@ -130,6 +133,8 @@ export function DeploymentManagementPage({ onNavigate } = {}) {
 
     useEffect(() => {
         load();
+        const timer = setInterval(load, DEPLOYMENT_REFRESH_INTERVAL_MS);
+        return () => clearInterval(timer);
     }, [load]);
 
     useEffect(() => () => controllerRef.current?.abort(), []);
@@ -206,6 +211,28 @@ export function DeploymentManagementPage({ onNavigate } = {}) {
         }
     };
 
+    const handleConnectLocalEndpoint = async (item) => {
+        if (!item?.execution_id) return;
+        setConnectingEndpointId(item.execution_id);
+        setError('');
+        try {
+            const result = await connectDeploymentExecution(item.execution_id);
+            const forwarded = result?.forwarded_endpoint || result?.endpoint || '';
+            if (forwarded) {
+                setItems((current) => current.map((deployment) => (
+                    deployment.execution_id === item.execution_id
+                        ? { ...deployment, forwarded_endpoint: forwarded }
+                        : deployment
+                )));
+                setNotice('Local endpoint connected');
+            }
+        } catch (failure) {
+            setError(errorMessage(failure, 'Unable to connect local endpoint'));
+        } finally {
+            setConnectingEndpointId('');
+        }
+    };
+
     const toggleStatus = (value) => {
         // MultiSelectDropdown emits '' for the "All" entry.
         if (!value) {
@@ -225,6 +252,7 @@ export function DeploymentManagementPage({ onNavigate } = {}) {
             <ModuleHeader
                 icon={Rocket}
                 title="Deployments"
+                description="Track active model serving deployments, inspect endpoints, and update or remove existing services."
                 actions={(
                     <>
                         {notice && (
@@ -333,11 +361,13 @@ export function DeploymentManagementPage({ onNavigate } = {}) {
                     <DeploymentTable
                         items={pagedItems}
                         mutatingId={mutatingId}
+                        connectingEndpointId={connectingEndpointId}
                         clusterNameById={clusterNameById}
                         onInspect={openDialog('details')}
                         onEdit={openDialog('edit')}
                         onDelete={openDialog('delete')}
                         onNavigate={onNavigate}
+                        onConnectLocalEndpoint={handleConnectLocalEndpoint}
                     />
                     <div className="mt-2 flex flex-col gap-3 border-t border-slate-800/60 px-1 pt-4 text-xs text-slate-400 sm:flex-row sm:items-center sm:justify-between">
                         <span>

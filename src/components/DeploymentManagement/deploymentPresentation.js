@@ -69,6 +69,14 @@ export function deploymentEndpoint(item) {
     return item?.forwarded_endpoint || item?.endpoint || '';
 }
 
+export function deploymentInternalEndpoint(item) {
+    return item?.endpoint || '';
+}
+
+export function deploymentLocalEndpoint(item) {
+    return item?.forwarded_endpoint || '';
+}
+
 export function formatTimestamp(value) {
     if (!value) return '—';
     const date = new Date(value);

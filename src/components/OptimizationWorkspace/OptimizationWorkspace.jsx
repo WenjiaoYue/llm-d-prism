@@ -32,6 +32,7 @@ import { MOCK_MODELS, MOCK_ACCELERATORS, MOCK_MACHINE_TYPES, MOCK_REGISTRY, CAND
 import { useWorkflow, STAGES, stageByView } from './workflowStore';
 import RemoteDeploymentTarget from './RemoteDeploymentTarget';
 import { cleanLocalDeploymentCase, fetchHostFingerprint, getLocalDeploymentCase, getLocalDeploymentRun, refreshLocalDeploymentCase, restartLocalDeploymentCase, searchLocalDeploymentRuns, stopLocalDeploymentCase } from './remoteDeployBackend';
+import { listStorageVolumes } from '../StorageManagement/storageManagementBackend';
 
 const PROVIDED_SERVICE_CONFIGURATIONS = [
     { id: 'optimized-baseline-replica-1-tp-1', guide: 'optimized-baseline', model: 'Qwen/Qwen3-0.6B', replicas: 1, tensorParallelSize: 1 },
@@ -619,6 +620,21 @@ function StageBody({ stageId, ctx }) {
         .filter((configuration) => configuration.sourceMode === 'provided-config')
         .map((configuration) => configuration.id));
     const [uploadError, setUploadError] = React.useState('');
+    const [storageVolumes, setStorageVolumes] = React.useState([]);
+    React.useEffect(() => {
+        const clusterId = sessionStorage.getItem('prism_cluster_server_id');
+        if (!clusterId) { setStorageVolumes([]); return undefined; }
+        const controller = new AbortController();
+        (async () => {
+            try {
+                const items = await listStorageVolumes({ clusterId, status: 'ready', signal: controller.signal });
+                setStorageVolumes(items);
+            } catch {
+                setStorageVolumes([]);
+            }
+        })();
+        return () => controller.abort();
+    }, [stageId]);
     const selectConfigurationSource = (sourceMode) => {
         setUploadError('');
         if (sourceMode === 'provided-config') {
@@ -868,7 +884,27 @@ function StageBody({ stageId, ctx }) {
 
                     <div className="rounded-xl border border-slate-800 bg-slate-950/40 p-4 mb-4">
                         <h3 className="text-sm font-semibold text-slate-200 mb-3">2. Configure model runtime</h3>
-                        <div><Label>Model source</Label><div className="mt-1 inline-flex rounded-md border border-slate-800 bg-slate-950/60 p-1"><button type="button" onClick={() => setDeploymentEnvironment({ ...deploymentEnvironment, modelSource: 'download', mountPath: '', mountModelName: '' })} className={cn('rounded px-3 py-1.5 text-xs', deploymentEnvironment.modelSource === 'download' ? 'bg-blue-500/20 text-blue-100' : 'text-slate-400 hover:text-slate-200')}>Download model</button><button type="button" onClick={() => setDeploymentEnvironment({ ...deploymentEnvironment, modelSource: 'mount' })} className={cn('rounded px-3 py-1.5 text-xs', deploymentEnvironment.modelSource === 'mount' ? 'bg-blue-500/20 text-blue-100' : 'text-slate-400 hover:text-slate-200')}>Use mounted model</button></div></div>
+                        <div><Label>Model source</Label><div className="mt-1 inline-flex rounded-md border border-slate-800 bg-slate-950/60 p-1"><button type="button" onClick={() => setDeploymentEnvironment({ ...deploymentEnvironment, modelSource: 'download', mountPath: '', mountModelName: '', storageVolumeId: '' })} className={cn('rounded px-3 py-1.5 text-xs', deploymentEnvironment.modelSource === 'download' ? 'bg-blue-500/20 text-blue-100' : 'text-slate-400 hover:text-slate-200')}>Download model</button><button type="button" onClick={() => setDeploymentEnvironment({ ...deploymentEnvironment, modelSource: 'storage-volume', mountPath: '', mountModelName: '' })} className={cn('rounded px-3 py-1.5 text-xs', deploymentEnvironment.modelSource === 'storage-volume' ? 'bg-blue-500/20 text-blue-100' : 'text-slate-400 hover:text-slate-200')}>Use registered storage volume</button><button type="button" onClick={() => setDeploymentEnvironment({ ...deploymentEnvironment, modelSource: 'mount', storageVolumeId: '' })} className={cn('rounded px-3 py-1.5 text-xs', deploymentEnvironment.modelSource === 'mount' ? 'bg-blue-500/20 text-blue-100' : 'text-slate-400 hover:text-slate-200')}>Ad-hoc host path (not recommended)</button></div></div>
+                        {deploymentEnvironment.modelSource === 'storage-volume' && (
+                            <div className="mt-3">
+                                <Label>Storage volume</Label>
+                                {storageVolumes.length ? (
+                                    <Select
+                                        value={deploymentEnvironment.storageVolumeId}
+                                        onChange={(event) => setDeploymentEnvironment({ ...deploymentEnvironment, storageVolumeId: event.target.value })}
+                                    >
+                                        <option value="">Select a storage volume</option>
+                                        {storageVolumes.map((volume) => (
+                                            <option key={volume.id} value={volume.id}>{volume.name} ({volume.kind})</option>
+                                        ))}
+                                    </Select>
+                                ) : (
+                                    <p className="mt-1 text-xs text-slate-500">
+                                        No ready storage volumes for this cluster. Register one on the Storage page first.
+                                    </p>
+                                )}
+                            </div>
+                        )}
                         {deploymentEnvironment.modelSource === 'mount' && <div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-2"><div><Label>Model cache host path</Label><Input value={deploymentEnvironment.mountPath} placeholder="/data/models" onChange={(event) => setDeploymentEnvironment({ ...deploymentEnvironment, mountPath: event.target.value.trim() })} /></div><div><Label>Mounted model name</Label><Input value={deploymentEnvironment.mountModelName} placeholder="Qwen3-0.6B" onChange={(event) => setDeploymentEnvironment({ ...deploymentEnvironment, mountModelName: event.target.value.trim() })} /></div></div>}
                         <div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-3">
                             <div><Label>HTTP_PROXY</Label><Input value={deploymentEnvironment.httpProxy} onChange={(event) => setDeploymentEnvironment({ ...deploymentEnvironment, httpProxy: event.target.value.trim() })} /></div>

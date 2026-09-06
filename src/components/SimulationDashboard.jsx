@@ -35,7 +35,6 @@ import {
     Clock3,
     Download,
     FileJson,
-    Rewind,
     Gauge,
     Info,
     MessageSquareText,
@@ -68,6 +67,7 @@ import {
 import { MultiSelectDropdown } from './common';
 import { downloadFile } from '../utils/download';
 import { connectDeploymentExecution, getDeploymentExecutions } from './OptimizationWorkspace/remoteDeployBackend';
+import SimulationIcon from './SimulationIcon';
 
 const FALLBACK_SCENARIOS = [
     { value: 'chat', label: 'Chat' },
@@ -1860,7 +1860,7 @@ export default function SimulationDashboard({ onToggleMobileNav, embedded = fals
         <ModulePage className={embedded ? 'min-h-0' : undefined} contentClassName={`space-y-5 ${embedded ? 'py-0' : ''}`}>
                 {!embedded && (
                     <ModuleHeader
-                        icon={Rewind}
+                        icon={SimulationIcon}
                         title="Simulation"
                         description="Replay production traces against an OpenAI-compatible inference endpoint."
                         onToggleMobileNav={onToggleMobileNav}

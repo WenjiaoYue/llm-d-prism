@@ -555,6 +555,14 @@ export function planDocuments(documents: any[], model: string, machine: JsonReco
     if (modelHostPath && (!path.posix.isAbsolute(modelHostPath) || modelHostPath.split('/').includes('..') || /[\r\n]/.test(modelHostPath))) {
         errors.push('Shared model path must be an absolute worker-node path without .. segments or newlines.');
     }
+    // A Model Cache storage volume of kind nfs/dynamic-pvc has no hostPath:
+    // it is backed by an already-provisioned PVC (see storage_mount.py on the
+    // Python side, which every actual Deploy provider resolves the same way).
+    // This preview renderer has no Kubernetes client of its own, so the PVC
+    // claim name is supplied directly by the caller (already fetched from the
+    // Storage API) instead of being looked up here.
+    const modelPvcClaimName = String(requested.modelPvcClaimName || '').trim();
+    const modelUsesPvc = modelSource === 'auto-cache' && Boolean(modelPvcClaimName);
     const modelArgument = modelSource === 'shared-path' && modelHostPath ? '/model-cache' : model;
     // Only genuinely dual-role guides (prefill AND decode as independent workloads) send
     // role-specific overrides (prefillReplicas/decodeTensorParallelSize/...). Single-role guides
@@ -670,13 +678,19 @@ export function planDocuments(documents: any[], model: string, machine: JsonReco
                         if (item?.valueFrom?.secretKeyRef?.name === 'llm-d-hf-token') item.valueFrom.secretKeyRef.optional = true;
                     }
                 }
-                if (container.name === 'modelserver' && modelHostPath) {
+                if (container.name === 'modelserver' && (modelHostPath || modelUsesPvc)) {
                     const podSpec = value.spec.template?.spec || {};
                     const volumes = Array.isArray(podSpec.volumes) ? podSpec.volumes : [];
                     if (!Array.isArray(podSpec.volumes)) podSpec.volumes = volumes;
                     const existingVolume = volumes.find((item: JsonRecord) => item?.name === 'model-cache');
-                    if (existingVolume) existingVolume.hostPath = { path: modelHostPath, type: 'DirectoryOrCreate' };
-                    else volumes.push({ name: 'model-cache', hostPath: { path: modelHostPath, type: 'DirectoryOrCreate' } });
+                    const volumeSource = modelUsesPvc
+                        ? { persistentVolumeClaim: { claimName: modelPvcClaimName } }
+                        : { hostPath: { path: modelHostPath, type: 'DirectoryOrCreate' } };
+                    if (existingVolume) {
+                        delete existingVolume.hostPath;
+                        delete existingVolume.persistentVolumeClaim;
+                        Object.assign(existingVolume, volumeSource);
+                    } else volumes.push({ name: 'model-cache', ...volumeSource });
                     const mounts = Array.isArray(container.volumeMounts) ? container.volumeMounts : [];
                     if (!Array.isArray(container.volumeMounts)) container.volumeMounts = mounts;
                     if (!mounts.some((item: JsonRecord) => item?.name === 'model-cache')) mounts.push({ name: 'model-cache', mountPath: '/model-cache', readOnly: modelSource === 'shared-path' });
@@ -840,7 +854,11 @@ export function planDocuments(documents: any[], model: string, machine: JsonReco
             acceleratorSource: validConfiguredDevices.length ? 'validated-pci-allowlist' : cluster?.accelerator?.source || 'machine-discovery',
             selectedDevicePciAddresses: validConfiguredDevices,
             modelEstimate,
-            modelSource: modelHostPath ? { mode: modelSource, path: modelHostPath, id: model } : { mode: 'huggingface', id: model },
+            modelSource: modelHostPath
+                ? { mode: modelSource, path: modelHostPath, id: model }
+                : modelUsesPvc
+                    ? { mode: modelSource, pvcClaimName: modelPvcClaimName, id: model }
+                    : { mode: 'huggingface', id: model },
             acceleratorMemoryGiB: acceleratorMemory || null,
             acceleratorMemorySource,
             recommendedTensorParallelSize,

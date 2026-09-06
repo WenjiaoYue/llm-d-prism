@@ -139,3 +139,54 @@ async def test_optimized_manifest_installs_router_then_applies_exact_model_manif
         "kubectl", "apply", "--namespace", "llm-d-bench-run", "--filename", str(manifest)
     ]
     assert result["namespace"] == "llm-d-bench-run"
+
+
+@pytest.mark.asyncio
+async def test_exact_manifest_ensures_storage_volume_pvc_in_deployment_namespace(monkeypatch, tmp_path: Path):
+    """Exact manifests come from Configuration with a baked PVC claimName, so
+    the manifest adapter must prepare that claim inside the per-run deployment
+    namespace before applying the manifest.
+    """
+    manifest = tmp_path / "manifest.yaml"
+    manifest.write_text("kind: Deployment\n", encoding="utf-8")
+    artifact = GuideDeploymentArtifact(
+        guide_id="optimized-baseline",
+        artifact_hash="hash",
+        manifest_ref=str(manifest),
+        deployment_contract={
+            "readinessDeployments": ["optimized-baseline-xpu-vllm-decode"],
+            "endpoint": {"protocol": "http", "serviceName": "optimized-baseline-modelserver", "port": 8000},
+        },
+    )
+    runner = _Runner()
+    delegate = _RoutedDelegate()
+    adapter = ConfigurationManifestAdapter(delegate, runner, "llm-d-bench-", 30, tmp_path)
+    volume = object()
+
+    async def fake_get_ready_volume(volume_id, *, cluster_id=None):
+        assert volume_id == "storage-6bb85a3e"
+        assert cluster_id == "d459a19d"
+        return volume
+
+    ensure_calls = []
+
+    async def fake_ensure_mount_in_namespace(resolved_volume, *, namespace, cluster_id):
+        ensure_calls.append((resolved_volume, namespace, cluster_id))
+        return "prism-storage-storage-6bb85a3e"
+
+    monkeypatch.setattr(configuration_manifest, "get_ready_volume", fake_get_ready_volume)
+    monkeypatch.setattr(configuration_manifest, "ensure_mount_in_namespace", fake_ensure_mount_in_namespace)
+
+    await adapter.deploy(
+        artifact,
+        {
+            "namespace": "llm-d-bench-run",
+            "provenance": {"cluster_server_id": "d459a19d"},
+            "runtime": {"storageVolumeId": "storage-6bb85a3e"},
+        },
+    )
+
+    assert ensure_calls == [(volume, "llm-d-bench-run", "d459a19d")]
+    assert runner.commands[-1] == [
+        "kubectl", "apply", "--namespace", "llm-d-bench-run", "--filename", str(manifest)
+    ]

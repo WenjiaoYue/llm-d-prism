@@ -241,6 +241,14 @@ class DeploymentRunWorker:
         for case in run.cases:
             if case.execution_id is None or case.status in {DeploymentCaseStatus.CLEANED, DeploymentCaseStatus.CLEANED_UP}:
                 continue
+            if self._store.get_execution(case.execution_id) is None:
+                # The execution record is already gone (e.g. removed out of
+                # band, or a previous cleanup succeeded but crashed before
+                # recording it). There is nothing left to clean up on the
+                # cluster; treat the case as cleaned instead of blocking the
+                # whole run's deletion forever with a stale reference.
+                case.status = DeploymentCaseStatus.CLEANED
+                continue
             await self.clean_case(run_id, case.id)
         self._store.delete_run(run_id)
 

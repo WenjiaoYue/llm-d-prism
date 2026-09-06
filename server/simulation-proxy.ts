@@ -26,6 +26,8 @@ function problem(res: Response, status: number, title: string, detail: string, c
 simulationProxyRouter.use([
     '/api/simulation', '/api/cluster', '/api/cluster-overview',
     '/api/v1/configurations', '/api/v1/cluster', '/api/v1/simulation', '/api/v1/deployments', '/api/v1/evaluate',
+    '/api/v1/storage',
+    '/api/v1/model-cache',
 ], async (req, res) => {
     const canonicalPath = req.originalUrl
         .replace(/^\/api\/v1\/cluster(?=\/|\?|$)/, '/api/cluster')

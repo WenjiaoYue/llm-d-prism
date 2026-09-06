@@ -1,0 +1,265 @@
+import { useEffect, useMemo, useState } from 'react';
+import { Modal } from '../ui/Modal';
+import { Button } from '../ui/Button';
+import { Input, Label, Select } from '../ui/FormControls';
+import { listStorageVolumes } from '../StorageManagement/storageManagementBackend';
+import { loadModelSecrets } from '../OptimizationWorkspace/clusterBackend';
+import { errorMessage } from './modelCachePresentation';
+import { HuggingFaceModelPickerModal } from './HuggingFaceModelPickerModal';
+
+const REPO_ID_PATTERN = /^[\w.-]+\/[\w.-]+$/;
+const MODEL_SOURCES = [{ value: 'huggingface', label: 'Hugging Face' }];
+
+export function DownloadModelModal({ clusters = [], defaultClusterId = '', defaultStorageVolumeId = '', onCancel, onCreate }) {
+    const [clusterId, setClusterId] = useState(defaultClusterId);
+    const [storageVolumeId, setStorageVolumeId] = useState(defaultStorageVolumeId);
+    const [volumes, setVolumes] = useState([]);
+    const [repoId, setRepoId] = useState('');
+    const [revision, setRevision] = useState('main');
+    const [modelSource, setModelSource] = useState('huggingface');
+    const [pickerOpen, setPickerOpen] = useState(false);
+    const [selectedModelTags, setSelectedModelTags] = useState(null);
+    const [tokenMode, setTokenMode] = useState('none');
+    const [secretChoice, setSecretChoice] = useState('');
+    const [secrets, setSecrets] = useState([]);
+    const [hostManagedAvailable, setHostManagedAvailable] = useState(false);
+    const [creating, setCreating] = useState(false);
+    const [error, setError] = useState('');
+
+    useEffect(() => {
+        if (!clusterId) {
+            setVolumes([]);
+            return undefined;
+        }
+        const controller = new AbortController();
+        (async () => {
+            try {
+                const items = await listStorageVolumes({ clusterId, status: 'ready', purpose: 'model-cache', signal: controller.signal });
+                setVolumes(items);
+                if (storageVolumeId && !items.some((item) => item.id === storageVolumeId)) setStorageVolumeId('');
+            } catch {
+                setVolumes([]);
+            }
+        })();
+        return () => controller.abort();
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [clusterId]);
+
+    useEffect(() => {
+        if (!clusterId) {
+            setSecrets([]);
+            setHostManagedAvailable(false);
+            return;
+        }
+        (async () => {
+            try {
+                const result = await loadModelSecrets(clusterId);
+                setSecrets(result.items || []);
+                setHostManagedAvailable(Boolean(result.hostManagedAvailable));
+            } catch {
+                setSecrets([]);
+                setHostManagedAvailable(false);
+            }
+        })();
+    }, [clusterId]);
+
+    const repoIdValid = REPO_ID_PATTERN.test(repoId.trim());
+    const secretValid = tokenMode !== 'existing-secret' || Boolean(secretChoice);
+    const invalid = !clusterId || !storageVolumeId || !repoIdValid || !secretValid;
+
+    const selectedVolume = useMemo(() => volumes.find((item) => item.id === storageVolumeId), [volumes, storageVolumeId]);
+
+    const submit = async (event) => {
+        event.preventDefault();
+        if (invalid || creating) return;
+        setCreating(true);
+        setError('');
+        try {
+            const [secretNamespace, secretName] = secretChoice ? secretChoice.split('::') : ['', ''];
+            const payload = {
+                clusterId,
+                storageVolumeId,
+                source: {
+                    kind: 'huggingface',
+                    huggingface: { repoId: repoId.trim(), revision: revision.trim() || 'main' },
+                },
+                tokenSource:
+                    tokenMode === 'existing-secret'
+                        ? { mode: 'existing-secret', namespace: secretNamespace, name: secretName }
+                        : { mode: tokenMode },
+            };
+            await onCreate(payload);
+        } catch (failure) {
+            setError(errorMessage(failure, 'Failed to start model download'));
+            setCreating(false);
+        }
+    };
+
+    return (
+        <Modal
+            isOpen
+            onClose={creating ? undefined : onCancel}
+            title="Download a model"
+            subtitle="Fetch a model into a storage volume so Deployments can use it as a model cache."
+            size="lg"
+            closeOnBackdrop={!creating}
+            closeOnEscape={!creating}
+            footer={
+                <>
+                    <Button variant="secondary" onClick={onCancel} disabled={creating}>Cancel</Button>
+                    <Button variant="sky" type="submit" form="download-model-form" isLoading={creating} disabled={invalid}>
+                        {creating ? 'Starting' : 'Start download'}
+                    </Button>
+                </>
+            }
+        >
+            <form id="download-model-form" onSubmit={submit} className="flex flex-col gap-4">
+                <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                    <div>
+                        <Label htmlFor="model-cache-cluster">Cluster</Label>
+                        <Select id="model-cache-cluster" value={clusterId} onChange={(event) => setClusterId(event.target.value)} disabled={creating}>
+                            <option value="">Select a cluster</option>
+                            {clusters.map((cluster) => (
+                                <option key={cluster.id} value={cluster.id}>{cluster.name || cluster.id}</option>
+                            ))}
+                        </Select>
+                    </div>
+                    <div>
+                        <Label htmlFor="model-cache-volume">Storage volume</Label>
+                        <Select
+                            id="model-cache-volume"
+                            value={storageVolumeId}
+                            onChange={(event) => setStorageVolumeId(event.target.value)}
+                            disabled={creating || !clusterId}
+                        >
+                            <option value="">Select a storage volume</option>
+                            {volumes.map((volume) => (
+                                <option key={volume.id} value={volume.id}>{volume.name || volume.id}</option>
+                            ))}
+                        </Select>
+                        {clusterId && volumes.length === 0 && (
+                            <p className="mt-1.5 text-[11px] text-amber-300">
+                                No ready storage volumes on this cluster. Register one on the Storage page first.
+                            </p>
+                        )}
+                    </div>
+                </div>
+
+                <div>
+                    <Label htmlFor="model-cache-source">Model source</Label>
+                    <div className="flex items-center gap-2">
+                        <Select
+                            id="model-cache-source"
+                            value={modelSource}
+                            onChange={(event) => setModelSource(event.target.value)}
+                            disabled={creating}
+                            className="max-w-[220px]"
+                        >
+                            {MODEL_SOURCES.map((option) => (
+                                <option key={option.value} value={option.value}>{option.label}</option>
+                            ))}
+                        </Select>
+                        {modelSource === 'huggingface' && (
+                            <Button type="button" variant="secondary" onClick={() => setPickerOpen(true)} disabled={creating}>
+                                Browse Hugging Face Hub
+                            </Button>
+                        )}
+                    </div>
+                </div>
+
+                <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                    <div>
+                        <Label htmlFor="model-cache-repo">HuggingFace repo id</Label>
+                        <Input
+                            id="model-cache-repo"
+                            value={repoId}
+                            placeholder="meta-llama/Llama-3-8B"
+                            error={Boolean(repoId) && !repoIdValid}
+                            onChange={(event) => { setRepoId(event.target.value); setSelectedModelTags(null); }}
+                            disabled={creating}
+                        />
+                    </div>
+                    <div>
+                        <Label htmlFor="model-cache-revision">Revision</Label>
+                        <Input id="model-cache-revision" value={revision} placeholder="main" onChange={(event) => setRevision(event.target.value)} disabled={creating} />
+                    </div>
+                </div>
+
+                {selectedModelTags && (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                        {selectedModelTags.pipelineTag && (
+                            <span className="rounded-full border border-sky-400/30 bg-sky-400/10 px-2 py-0.5 text-[11px] text-sky-200">
+                                {selectedModelTags.pipelineTag}
+                            </span>
+                        )}
+                        {selectedModelTags.tags.slice(0, 6).map((tag) => (
+                            <span key={tag} className="rounded-full border border-slate-700 px-2 py-0.5 text-[11px] text-slate-300">
+                                {tag}
+                            </span>
+                        ))}
+                    </div>
+                )}
+
+                {selectedVolume && (
+                    <p className="text-[11px] leading-relaxed text-slate-400">
+                        Downloaded with <code className="rounded bg-slate-800 px-1 py-0.5">huggingface-cli download</code> into
+                        the standard HuggingFace cache layout, so it is immediately usable by Deployments configured with{' '}
+                        <code className="rounded bg-slate-800 px-1 py-0.5">auto-cache</code> model source on this volume.
+                    </p>
+                )}
+
+                <div className="rounded-lg border border-slate-700/70 bg-slate-800/40 px-3 py-2.5">
+                    <Label htmlFor="model-cache-token-mode">HuggingFace token</Label>
+                    <Select
+                        id="model-cache-token-mode"
+                        value={tokenMode}
+                        onChange={(event) => { setTokenMode(event.target.value); setSecretChoice(''); }}
+                        disabled={creating}
+                    >
+                        <option value="none">None (public model)</option>
+                        <option value="existing-secret" disabled={!secrets.length}>Use an existing cluster secret</option>
+                        <option value="host" disabled={!hostManagedAvailable}>Use host-managed token</option>
+                    </Select>
+                    {tokenMode === 'existing-secret' && (
+                        <div className="mt-2">
+                            <Select id="model-cache-secret" value={secretChoice} onChange={(event) => setSecretChoice(event.target.value)} disabled={creating}>
+                                <option value="">Select a secret</option>
+                                {secrets.map((secret) => (
+                                    <option key={`${secret.namespace}/${secret.name}`} value={`${secret.namespace}::${secret.name}`}>
+                                        {secret.namespace}/{secret.name}
+                                    </option>
+                                ))}
+                            </Select>
+                        </div>
+                    )}
+                    {tokenMode === 'host' && (
+                        <p className="mt-1.5 text-[11px] text-slate-400">
+                            Uses the token cached at <code className="rounded bg-slate-900 px-1 py-0.5">~/.cache/huggingface/token</code> on
+                            the machine running Prism.
+                        </p>
+                    )}
+                </div>
+
+                {error && (
+                    <p role="alert" className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
+                        {error}
+                    </p>
+                )}
+            </form>
+
+            {pickerOpen && (
+                <HuggingFaceModelPickerModal
+                    onCancel={() => setPickerOpen(false)}
+                    onSelect={({ repoId: pickedRepoId, revision: pickedRevision, pipelineTag, tags }) => {
+                        setRepoId(pickedRepoId);
+                        setRevision(pickedRevision || 'main');
+                        setSelectedModelTags({ pipelineTag, tags: tags || [] });
+                        setPickerOpen(false);
+                    }}
+                />
+            )}
+        </Modal>
+    );
+}
+
+export default DownloadModelModal;

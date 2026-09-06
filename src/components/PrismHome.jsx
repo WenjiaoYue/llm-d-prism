@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { Activity, Zap, BarChart2, ArrowRight, Server, Cpu, CheckCircle, Shield, TrendingUp, HelpCircle, FileCode, Link, Database, Sliders, Layers, ChevronDown, ChevronUp, Lightbulb, ChevronLeft, ChevronRight } from 'lucide-react';
 import { cn } from '../utils/cn';
+import SimulationIcon from './SimulationIcon';
 
 const roadmapItems = [
         {
@@ -544,13 +545,7 @@ const PrismHome = ({ onNavigate }) => {
                             <div>
                                 <div className="relative h-20 w-full mb-2 bg-slate-950/60 rounded-xl border border-slate-900 overflow-hidden flex items-center justify-center group-hover:border-violet-500/20 transition-all duration-300">
                                     <div className="absolute inset-0 bg-[linear-gradient(to_right,#0f172a_1px,transparent_1px),linear-gradient(to_bottom,#0f172a_1px,transparent_1px)] bg-[size:8px_8px] opacity-50" />
-                                    <svg className="w-full h-full p-2.5 relative z-10" viewBox="0 0 160 50" fill="none">
-                                        <path d="M18 34 C 34 34, 37 12, 52 12 S 70 38, 84 30 S 99 15, 112 18 S 126 33, 142 20" stroke="#8b5cf6" strokeWidth="1.8" fill="none" strokeLinecap="round" />
-                                        <path d="M18 40 H142" stroke="rgba(255,255,255,0.08)" />
-                                        <circle cx="52" cy="12" r="3" fill="#a78bfa" className="animate-pulse" />
-                                        <circle cx="112" cy="18" r="3" fill="#d946ef" />
-                                        <path d="M25 9 V40 M62 9 V40 M99 9 V40 M136 9 V40" stroke="rgba(139,92,246,0.12)" strokeDasharray="2 3" />
-                                    </svg>
+                                    <SimulationIcon className="relative z-10 h-14 w-14 text-violet-300 drop-shadow-[0_0_18px_rgba(167,139,250,0.45)] transition-transform duration-300 group-hover:scale-110" strokeWidth={1.6} />
                                 </div>
                                 <div className="flex items-center mb-2">
                                     <h3 className="text-sm font-bold text-slate-200 tracking-wide transition-colors group-hover:text-violet-400 select-none">Simulation</h3>

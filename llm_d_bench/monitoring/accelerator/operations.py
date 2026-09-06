@@ -28,6 +28,7 @@ _SENSITIVE_LOG_VALUE = re.compile(
 _MAX_LOG_LINES = 2_000
 _MAX_LOG_BYTES = 2 * 1024 * 1024
 Verifier = Callable[[str], Awaitable[AcceleratorStatusResponse]]
+PostInstall = Callable[[], Awaitable[None]]
 
 
 class AcceleratorOperationStore:
@@ -98,6 +99,7 @@ class AcceleratorOperationManager:
         verifier: Verifier,
         idempotency_key: str | None,
         cluster_id: str | None = None,
+        post_install: PostInstall | None = None,
     ) -> AcceleratorOperationResponse:
         key = (context or "", request.namespace)
         async with self._lock:
@@ -120,7 +122,7 @@ class AcceleratorOperationManager:
             if idempotency_key:
                 self._idempotency[idempotency_key] = operation.operation_id
             self.store.save(operation)
-            asyncio.create_task(self._run(operation, request, key, argv, verifier, cluster_id))
+            asyncio.create_task(self._run(operation, request, key, argv, verifier, post_install, cluster_id))
             return operation
 
     def _append(self, operation: AcceleratorOperationResponse, message: str, level: str = "info") -> None:
@@ -148,6 +150,7 @@ class AcceleratorOperationManager:
         key: tuple[str, str],
         argv: list[str],
         verifier: Verifier,
+        post_install: PostInstall | None,
         cluster_id: str | None = None,
     ) -> None:
         operation.status = "running"
@@ -193,6 +196,10 @@ class AcceleratorOperationManager:
             operation.exit_code = process.returncode
             if process.returncode != 0:
                 raise RuntimeError(f"helm install exited with code {process.returncode}")
+            if post_install is not None:
+                operation.phase = "configuring_monitoring"
+                self.store.save(operation)
+                await post_install()
             operation.phase = "verifying"
             self.store.save(operation)
             snapshot = await verifier(request.namespace)

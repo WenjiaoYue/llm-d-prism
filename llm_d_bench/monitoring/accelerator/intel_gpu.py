@@ -26,6 +26,7 @@ from llm_d_bench.utils.kubernetes import (
     helm_status,
     label_node,
     list_resources,
+    scoped_runner,
 )
 from llm_d_bench.utils.shell import CommandNotFoundError, CommandResult, which
 
@@ -52,6 +53,35 @@ _MONITORING_DEFAULT_NAMESPACE = "llm-d-monitoring"
 _MONITORING_DEFAULT_RELEASE = "llmd"
 
 _RELEASE_NOT_FOUND = ("release: not found", "release not found")
+
+
+def _compute_engine_dashboard(raw: str) -> tuple[str, bool]:
+    """Restrict GPU overview panels to the aggregate compute engine metric."""
+    try:
+        dashboard = json.loads(raw)
+    except json.JSONDecodeError:
+        return raw, False
+    changed = False
+
+    def visit(panels: list[dict[str, Any]]) -> None:
+        nonlocal changed
+        for panel in panels:
+            if panel.get("title") == "GPU Utilization":
+                for target in panel.get("targets") or []:
+                    expression = target.get("expr")
+                    if not isinstance(expression, str) or "hw_gpu_utilization_ratio" not in expression:
+                        continue
+                    if 'hw_gpu_task="compute-all"' in expression:
+                        continue
+                    target["expr"] = expression.replace(
+                        "hw_gpu_utilization_ratio{",
+                        'hw_gpu_utilization_ratio{hw_gpu_task="compute-all",',
+                    )
+                    changed = changed or target["expr"] != expression
+            visit(panel.get("panels") or [])
+
+    visit(dashboard.get("panels") or [])
+    return (json.dumps(dashboard, separators=(",", ":")), True) if changed else (raw, False)
 
 
 def _json(result: CommandResult, default: Any) -> Any:
@@ -394,6 +424,47 @@ class IntelGpuProvider:
             active_operation_id=active_operation_id,
             observed_at=observed_at,
         )
+
+    async def configure_monitoring(self, monitoring_namespace: str, cluster_id: str | None) -> None:
+        """Make xpumd's Grafana GPU overview report compute-engine utilization."""
+        dashboards = await list_resources(
+            "configmaps",
+            namespace=monitoring_namespace,
+            selector="grafana_dashboard=1",
+            cluster_id=cluster_id,
+        )
+        runner = scoped_runner(cluster_id)
+        for dashboard in dashboards:
+            name = str(_metadata(dashboard).get("name") or "")
+            if _RELEASE_NAME not in name.lower() and "intel" not in name.lower():
+                continue
+            raw = (dashboard.get("data") or {}).get("dashboard.json")
+            if not isinstance(raw, str):
+                continue
+            normalized, changed = _compute_engine_dashboard(raw)
+            if not changed:
+                continue
+            result = await runner.run(
+                [
+                    "kubectl",
+                    "patch",
+                    "configmap",
+                    name,
+                    "--namespace",
+                    monitoring_namespace,
+                    "--type=merge",
+                    "--patch",
+                    json.dumps({"data": {"dashboard.json": normalized}}),
+                ],
+                timeout=30,
+            )
+            if not result.ok:
+                raise AcceleratorError(
+                    "DASHBOARD_CONFIG_FAILED",
+                    (result.stderr or result.stdout or "Unable to configure xpumd Grafana dashboard").strip(),
+                    retryable=True,
+                    status_code=502,
+                )
 
     async def preflight(
         self,

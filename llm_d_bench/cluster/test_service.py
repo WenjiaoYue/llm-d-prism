@@ -115,6 +115,26 @@ def test_hardware_summary_prefers_prometheus_gpu_and_vram_metrics():
     assert hardware["vramUsagePercent"] == 55.5
 
 
+def test_hardware_summary_prefers_free_style_prometheus_memory_usage():
+    hardware = service._hardware_summary(
+        [{"name": "node-a", "cpu": 16, "memoryBytes": 64 * 1024**3, "gpuCount": 0, "gpu": False}],
+        node_usage={"memoryBytes": 16 * 1024**3},
+        prometheus_metrics={"memoryUsagePercent": 6.25},
+    )
+
+    assert hardware["memoryUsagePercent"] == 6.2
+
+
+def test_hardware_summary_prefers_top_style_prometheus_cpu_usage():
+    hardware = service._hardware_summary(
+        [{"name": "node-a", "cpu": 16, "memoryBytes": 64 * 1024**3, "gpuCount": 0, "gpu": False}],
+        node_usage={"cpuMillicores": 4000},
+        prometheus_metrics={"cpuUsagePercent": 6.25},
+    )
+
+    assert hardware["cpuUsagePercent"] == 6.2
+
+
 def test_resource_slice_gpu_vram_bytes():
     assert service._resource_slice_gpu_vram_bytes([_memory_slice("node-a", "48Gi", "512Mi")]) == int(48.5 * 1024**3)
 
@@ -135,6 +155,40 @@ def test_prometheus_device_values_filter_workers_and_dedupe_by_device():
     values = service._latest_device_values(samples, {"worker-a"}, {})
 
     assert values == {("worker-a", "0000:01:00.0"): 51539607552.0}
+
+
+@pytest.mark.asyncio
+async def test_prometheus_hardware_metrics_uses_compute_engine_utilization(monkeypatch):
+    queries = []
+
+    async def fake_local_port(cluster_id):
+        assert cluster_id == "cluster-1"
+        return 19090
+
+    async def fake_query(_client, query):
+        queries.append(query)
+        if query == 'hw_gpu_utilization_ratio{hw_gpu_task="compute-all"}':
+            return [
+                {
+                    "metric": {"node": "worker-a", "pci_bdf": "0000:01:00.0"},
+                    "value": [1, "0.75"],
+                }
+            ]
+        return []
+
+    monkeypatch.setattr(service, "_prometheus_local_port", fake_local_port)
+    monkeypatch.setattr(service, "_prometheus_query", fake_query)
+
+    metrics = await service._prometheus_hardware_metrics(
+        "cluster-1",
+        {"worker-a"},
+        {("worker-a", "gpu-a"): {"node": "worker-a", "pciAddress": "0000:01:00.0"}},
+    )
+
+    assert 'hw_gpu_utilization_ratio{hw_gpu_task="compute-all"}' in queries
+    assert 'hw_gpu_utilization_ratio{hw_gpu_task="all"}' not in queries
+    assert metrics["gpuUsagePercent"] == 75
+    assert metrics["nodeGpu"] == {"worker-a": 75}
 
 
 def test_instance_to_node_maps_prometheus_instance_label_via_node_uname_info():
@@ -173,6 +227,30 @@ def test_annotate_node_usage_falls_back_to_prometheus_cpu_and_memory_when_metric
 
     assert annotated[0]["cpuUsagePercent"] == 38.4
     assert annotated[0]["memoryUsagePercent"] == 21.2
+
+
+def test_annotate_node_usage_prefers_free_style_prometheus_memory_usage():
+    nodes = [{"name": "worker-a", "cpu": 8, "memoryBytes": 32 * 1024**3, "gpuCount": 0, "gpu": False}]
+
+    annotated = service._annotate_node_usage(
+        nodes,
+        {"worker-a": {"memoryBytes": 8 * 1024**3}},
+        {"nodeMemory": {"worker-a": 6.2}},
+    )
+
+    assert annotated[0]["memoryUsagePercent"] == 6.2
+
+
+def test_annotate_node_usage_prefers_top_style_prometheus_cpu_usage():
+    nodes = [{"name": "worker-a", "cpu": 8, "memoryBytes": 32 * 1024**3, "gpuCount": 0, "gpu": False}]
+
+    annotated = service._annotate_node_usage(
+        nodes,
+        {"worker-a": {"cpuMillicores": 2000}},
+        {"nodeCpu": {"worker-a": 6.2}},
+    )
+
+    assert annotated[0]["cpuUsagePercent"] == 6.2
 
 
 def test_annotate_node_usage_adds_per_worker_utilization():

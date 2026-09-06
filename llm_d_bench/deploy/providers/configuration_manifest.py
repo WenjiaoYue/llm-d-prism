@@ -15,6 +15,7 @@ from llm_d_bench.deploy.providers.guide_adapter import (
     ValidationResult,
 )
 from llm_d_bench.deploy.providers.target_node import configured_target_node, write_pinned_manifest
+from llm_d_bench.storage.service import ensure_mount_in_namespace, get_ready_volume
 from llm_d_bench.utils.artifacts import DEPLOYMENT_MANIFEST_DIR, text_checksum, validate_configuration_manifest_content
 
 
@@ -153,6 +154,12 @@ class ConfigurationManifestAdapter:
             # Published manifests contain model-server resources, while these
             # providers also own Router or other Guide-specific components.
             return await self._delegate.deploy(artifact, execution_context)
+        runtime = execution_context.get("runtime") or {}
+        storage_volume_id = str(runtime.get("storageVolumeId") or "")
+        cluster_id = str((execution_context.get("provenance") or {}).get("cluster_server_id") or "")
+        if storage_volume_id:
+            volume = await get_ready_volume(storage_volume_id, cluster_id=cluster_id or None)
+            await ensure_mount_in_namespace(volume, namespace=namespace, cluster_id=cluster_id)
         status, stdout, stderr = await self._runner([
             "kubectl", "apply", "--namespace", namespace, "--filename", artifact.manifest_ref or ""
         ])

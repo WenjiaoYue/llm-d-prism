@@ -306,7 +306,7 @@ def _latest_node_percent_values(
             node = instance_to_node.get(str(labels.get("instance") or ""), "")
         if worker_node_names and (not node or node not in worker_node_names):
             continue
-        values[node] = min(100.0, max(0.0, value))
+        values[node] = round(min(100.0, max(0.0, value)), 1)
     return values
 
 
@@ -326,7 +326,7 @@ async def _prometheus_hardware_metrics(
     queries = {
         "vramBytes": "hw_memory_size_bytes",
         "vramUsedBytes": "hw_memory_usage_bytes",
-        "gpuUsagePercent": 'hw_gpu_utilization_ratio{hw_gpu_task="all"}',
+        "gpuUsagePercent": 'hw_gpu_utilization_ratio{hw_gpu_task="compute-all"}',
         "nodeCpuUsagePercent": '100 * (1 - avg by (instance) (irate(node_cpu_seconds_total{mode="idle"}[2m])))',
         "nodeMemoryUsagePercent": "100 * (1 - (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes))",
         "nodeInfo": "node_uname_info",
@@ -676,12 +676,12 @@ def _annotate_node_usage(
         vram_total = int(vram.get("totalBytes") or fallback_vram_by_node.get(node_name) or 0)
         annotated.append({
             **node,
-            "cpuUsagePercent": _usage_percent(usage.get("cpuMillicores"), (node.get("cpu") or 0) * 1000)
-            if usage.get("cpuMillicores") is not None
-            else node_cpu.get(node_name),
-            "memoryUsagePercent": _usage_percent(usage.get("memoryBytes"), node.get("memoryBytes") or 0)
-            if usage.get("memoryBytes") is not None
-            else node_memory.get(node_name),
+            "cpuUsagePercent": node_cpu.get(node_name)
+            if node_cpu.get(node_name) is not None
+            else _usage_percent(usage.get("cpuMillicores"), (node.get("cpu") or 0) * 1000),
+            "memoryUsagePercent": node_memory.get(node_name)
+            if node_memory.get(node_name) is not None
+            else _usage_percent(usage.get("memoryBytes"), node.get("memoryBytes") or 0),
             "gpuUsagePercent": round(min(100.0, max(0.0, float(gpu_usage))), 1) if gpu_usage is not None else None,
             "vramBytes": vram_total,
             "vramUsagePercent": _usage_percent(vram.get("usedBytes"), vram_total),
@@ -817,9 +817,9 @@ def _hardware_summary(
         if used_memory_bytes is not None and memory_bytes > 0:
             memory_usage_percent = round(min(100.0, max(0.0, float(used_memory_bytes) / memory_bytes * 100)), 1)
     prometheus_metrics = prometheus_metrics or {}
-    if cpu_usage_percent is None and prometheus_metrics.get("cpuUsagePercent") is not None:
+    if prometheus_metrics.get("cpuUsagePercent") is not None:
         cpu_usage_percent = round(min(100.0, max(0.0, float(prometheus_metrics["cpuUsagePercent"]))), 1)
-    if memory_usage_percent is None and prometheus_metrics.get("memoryUsagePercent") is not None:
+    if prometheus_metrics.get("memoryUsagePercent") is not None:
         memory_usage_percent = round(min(100.0, max(0.0, float(prometheus_metrics["memoryUsagePercent"]))), 1)
     gpu_usage_percent = prometheus_metrics.get("gpuUsagePercent")
     if gpu_usage_percent is None and gpu_count > 0:

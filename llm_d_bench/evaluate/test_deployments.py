@@ -12,6 +12,22 @@ from llm_d_bench.utils.artifacts import configuration_checksum
 router = importlib.import_module("llm_d_bench.evaluate.router")
 
 
+def test_xpumd_metrics_use_compute_engine_utilization():
+    metrics = router._parse_xpumd_metrics(
+        "\n".join(
+            [
+                'hw_gpu_utilization_ratio{pci_bdf="0000:01:00.0",hw_gpu_task="all"} 0.125',
+                'hw_gpu_utilization_ratio{pci_bdf="0000:01:00.0",hw_gpu_task="compute-all"} 1',
+                'hw_gpu_utilization_ratio{pci_bdf="0000:01:00.0",hw_gpu_task="copy-all"} 0',
+            ]
+        )
+    )
+
+    assert metrics["average_utilization_ratio"] == 1
+    assert metrics["maximum_utilization_ratio"] == 1
+    assert metrics["devices"][0]["utilization_ratio"] == 1
+
+
 @pytest.mark.parametrize(
     ("baseline_type", "provider_ref", "router_profile"),
     [

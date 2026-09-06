@@ -18,10 +18,12 @@ class StandardKubernetesServiceRequest(BaseModel):
 
     model: str = Field(min_length=1, max_length=300)
     deployment_name: str = Field(min_length=1, max_length=120)
+    description: str = Field(default="", max_length=1000)
     cluster_session_id: str = Field(min_length=36, max_length=36)
     replicas: int = Field(ge=1, le=32)
     tensor_parallel_size: int = Field(ge=1, le=16)
-    storage_type: Literal["local-cache", "pvc"] = "local-cache"
+    storage_type: Literal["local-cache", "pvc", "model-cache"] = "local-cache"
+    storage_volume_id: str = Field(default="", max_length=120)
     model_cache_path: str = Field(default_factory=lambda: str(Path.home() / ".cache"), min_length=1, max_length=1024)
     pvc_name: str = Field(default="", max_length=253, pattern=r"^([a-z0-9]([-a-z0-9.]*[a-z0-9])?)?$")
     max_model_len: int = Field(default=4096, ge=256, le=131072)
@@ -45,7 +47,11 @@ def build_standard_kubernetes_service_configuration(
         "imageMode": "pull-existing",
         "modelSource": "auto-cache",
     }
-    if request.storage_type == "local-cache":
+    if request.storage_type == "model-cache":
+        if not request.storage_volume_id:
+            raise ValueError("storage_volume_id is required when storage_type is model-cache")
+        runtime["storageVolumeId"] = request.storage_volume_id
+    elif request.storage_type == "local-cache":
         runtime["mountPath"] = request.model_cache_path
     else:
         if not request.pvc_name:
@@ -93,6 +99,7 @@ def build_standard_kubernetes_service_configuration(
         provenance={
             "source": "standard-kubernetes-service.v1",
             "deployment_name": request.deployment_name,
+            "description": request.description.strip(),
             "storage_type": request.storage_type,
             "namespace_policy": {"prefix": "standard-"},
         },

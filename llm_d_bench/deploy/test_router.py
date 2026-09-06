@@ -15,6 +15,7 @@ from llm_d_bench.deploy.standard_kubernetes_service import (
     StandardKubernetesServiceRequest,
     build_standard_kubernetes_service_configuration,
 )
+from llm_d_bench.storage.contracts import StorageVolumeKind, StorageVolumePurpose
 
 router = importlib.import_module("llm_d_bench.deploy.router")
 executions = importlib.import_module("llm_d_bench.deploy.executions")
@@ -143,6 +144,81 @@ def test_standard_kubernetes_service_configuration_uses_named_pvc_for_model_cach
 
     assert configuration.content["runtime"]["pvcName"] == "shared-model-cache"
     assert "mountPath" not in configuration.content["runtime"]
+
+
+def test_standard_kubernetes_service_configuration_uses_registered_model_cache_storage():
+    request = StandardKubernetesServiceRequest(
+        model="Qwen/Qwen3-0.6B",
+        deployment_name="qwen3-model-cache",
+        cluster_session_id="a" * 36,
+        replicas=1,
+        tensor_parallel_size=1,
+        storage_type="model-cache",
+        storage_volume_id="storage-model-cache",
+    )
+
+    configuration = build_standard_kubernetes_service_configuration(request)
+
+    assert configuration.content["runtime"]["storageVolumeId"] == "storage-model-cache"
+    assert "mountPath" not in configuration.content["runtime"]
+    assert "pvcName" not in configuration.content["runtime"]
+
+
+def test_ready_model_cache_entry_exists_requires_matching_ready_huggingface_model():
+    ready_entry = SimpleNamespace(
+        status="ready",
+        source=SimpleNamespace(huggingface=SimpleNamespace(repo_id="Qwen/Qwen3-0.6B")),
+    )
+    downloading_entry = SimpleNamespace(
+        status="downloading",
+        source=SimpleNamespace(huggingface=SimpleNamespace(repo_id="Qwen/Qwen3-0.6B")),
+    )
+
+    assert router._ready_model_cache_entry_exists([downloading_entry, ready_entry], "qwen/qwen3-0.6b")
+
+
+def test_ready_model_cache_entry_exists_rejects_missing_model():
+    ready_entry = SimpleNamespace(
+        status="ready",
+        source=SimpleNamespace(huggingface=SimpleNamespace(repo_id="TheBloke/Mistral-7B-Instruct-v0.2-GGUF")),
+    )
+
+    assert not router._ready_model_cache_entry_exists([ready_entry], "Qwen/Qwen3-0.6B")
+
+
+def test_standard_kubernetes_service_run_rejects_dynamic_pvc_model_cache_storage(monkeypatch):
+    import llm_d_bench.cluster.sessions as cluster_sessions
+    import llm_d_bench.storage.service as storage_service
+
+    monkeypatch.setattr(
+        cluster_sessions,
+        "require_active_session",
+        lambda _session_id: SimpleNamespace(server_id="cluster-1"),
+    )
+
+    async def get_ready_volume(_volume_id, *, cluster_id):
+        assert cluster_id == "cluster-1"
+        return SimpleNamespace(
+            kind=StorageVolumeKind.DYNAMIC_PVC,
+            purposes=[StorageVolumePurpose.MODEL_CACHE],
+        )
+
+    monkeypatch.setattr(storage_service, "get_ready_volume", get_ready_volume)
+    request = StandardKubernetesServiceRequest(
+        model="Qwen/Qwen3-0.6B",
+        deployment_name="qwen3-model-cache",
+        cluster_session_id="a" * 36,
+        replicas=1,
+        tensor_parallel_size=1,
+        storage_type="model-cache",
+        storage_volume_id="storage-dynamic-pvc",
+    )
+
+    with pytest.raises(HTTPException) as captured:
+        asyncio.run(router.create_standard_kubernetes_service_run(request))
+
+    assert captured.value.status_code == 422
+    assert "dynamic-pvc" in captured.value.detail
 
 
 def test_standard_kubernetes_service_configuration_accepts_empty_pvc_name_for_local_cache():

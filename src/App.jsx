@@ -29,6 +29,8 @@ import ClusterMonitoringStackDashboard from './components/ClusterMonitoringStack
 import OptimizationClusterOverview from './components/OptimizationClusterOverview';
 import DeploymentManagementPage from './components/DeploymentManagement/DeploymentManagementPage';
 import ModelMarketPage from './components/ModelMarketPage';
+import StorageManagementPage from './components/StorageManagement/StorageManagementPage';
+import ModelCachePage from './components/ModelCache/ModelCachePage';
 import SubmitValidationPage from './components/DataConnections/SubmitValidationPage';
 import OptimizationEvaluateWorkspace from './components/OptimizationEvaluateWorkspaceV2';
 import EvaluationDashboard from './components/EvaluationDashboard';
@@ -308,6 +310,8 @@ function App() {
             {currentView === 'regressions-analysis' && <RegressionsAnalysisDashboard onNavigateBack={() => handleNavigate('home')} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} />}
             {currentView === 'cluster-monitoring-stack' && <ClusterMonitoringStackDashboard onNavigateBack={() => handleNavigate('home')} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} initialClusterId={navigationParams.clusterId} initialProfileDeployment={navigationParams.profileDeployment} />}
             {currentView === 'clusters' && <OptimizationClusterOverview onNavigate={handleNavigate} onNavigateBack={() => handleNavigate('home')} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} />}
+            {currentView === 'storage-management' && <StorageManagementPage onNavigate={handleNavigate} />}
+            {currentView === 'model-cache' && <ModelCachePage onNavigate={handleNavigate} />}
             {currentView === 'optimization-deployments' && <DeploymentManagementPage onNavigate={handleNavigate} />}
             {currentView === 'model-market' && <ModelMarketPage onNavigate={handleNavigate} />}
             {currentView === 'optimization-evaluate' && <EvaluationDashboard onNavigate={handleNavigate} />}

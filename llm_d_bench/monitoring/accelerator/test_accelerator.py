@@ -12,7 +12,11 @@ import pytest
 from fastapi.testclient import TestClient
 
 from llm_d_bench.api.main import app
-from llm_d_bench.monitoring.accelerator.intel_gpu import IntelGpuProvider, _availability
+from llm_d_bench.monitoring.accelerator.intel_gpu import (
+    IntelGpuProvider,
+    _availability,
+    _compute_engine_dashboard,
+)
 from llm_d_bench.utils import kubernetes as kubernetes_module
 from llm_d_bench.monitoring.accelerator.models import (
     AcceleratorInstallRequest,
@@ -404,6 +408,33 @@ def test_slugify_matches_grafana_title():
     assert _slugify("GPU  Utilization / Temp!") == "gpu-utilization-temp"
 
 
+def test_compute_engine_dashboard_only_changes_gpu_overview_panels():
+    dashboard = {
+        "panels": [
+            {
+                "title": "GPU Utilization",
+                "targets": [{"expr": 'avg by (pci_bdf) (hw_gpu_utilization_ratio{node="$Node"})'}],
+            },
+            {
+                "title": "Engine Group Utilization",
+                "targets": [
+                    {"expr": 'avg by (pci_bdf,hw_gpu_task) (hw_gpu_utilization_ratio{node="$Node"})'}
+                ],
+            },
+        ]
+    }
+
+    normalized, changed = _compute_engine_dashboard(json.dumps(dashboard))
+    result = json.loads(normalized)
+
+    assert changed is True
+    assert result["panels"][0]["targets"][0]["expr"] == (
+        'avg by (pci_bdf) '
+        '(hw_gpu_utilization_ratio{hw_gpu_task="compute-all",node="$Node"})'
+    )
+    assert result["panels"][1] == dashboard["panels"][1]
+
+
 @pytest.mark.asyncio
 async def test_grafana_dashboard_path_resolves_uid_from_configmap(monkeypatch):
     async def fake_list_resources(resource, *, namespace=None, selector=None, cluster_id=None):
@@ -520,8 +551,13 @@ async def test_install_operation_requires_ready_verification(tmp_path: Path):
     )
     script.chmod(script.stat().st_mode | 0o100)
     manager = AcceleratorOperationManager(AcceleratorOperationStore(tmp_path / "operations"))
+    phases = []
+
+    async def configure_monitoring() -> None:
+        phases.append("configure")
 
     async def verify(namespace: str) -> AcceleratorStatusResponse:
+        phases.append("verify")
         return AcceleratorStatusResponse(
             accelerator="intel_gpu",
             cluster_reachable=True,
@@ -538,6 +574,7 @@ async def test_install_operation_requires_ready_verification(tmp_path: Path):
         argv=[str(script)],
         verifier=verify,
         idempotency_key="request-1",
+        post_install=configure_monitoring,
     )
     for _ in range(50):
         completed = manager.get(created.operation_id)
@@ -547,6 +584,7 @@ async def test_install_operation_requires_ready_verification(tmp_path: Path):
 
     assert completed is not None
     assert completed.status == "succeeded"
+    assert phases == ["configure", "verify"]
     assert completed.phase == "completed"
     assert all("secret-value" not in entry.message for entry in completed.logs)
     assert os.path.isfile(tmp_path / "operations" / f"{created.operation_id}.json")

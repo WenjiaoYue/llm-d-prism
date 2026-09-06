@@ -256,6 +256,42 @@ def resolve_legacy_execution_id(run_id: str | None, case_id: str | None) -> str 
     return case.execution_id if case else None
 
 
+_TERMINAL_STATUSES = {DeploymentStatus.CLEANED, DeploymentStatus.CLEANED_UP}
+
+
+def list_storage_volume_usage(volume_id: str) -> list[str]:
+    """Return execution ids of non-terminal executions referencing a storage volume.
+
+    Used by the Storage module to reject deleting a volume that is still
+    mounted by a deployment. This is a read-only cross-module query (the
+    inverse of ``deploy.usage``'s probe registry: here Storage queries Deploy
+    directly since Deploy already depends on Storage for mount resolution).
+    """
+    matches: list[str] = []
+    for run in _store.list_runs():
+        for case in run.cases:
+            if not case.execution_id:
+                continue
+            execution = _store.get_execution(case.execution_id)
+            if execution is None or execution.status in _TERMINAL_STATUSES:
+                continue
+            runtime = _case_runtime(case)
+            if str(runtime.get("storageVolumeId") or "") == volume_id:
+                matches.append(case.execution_id)
+    return matches
+
+
+def _case_runtime(case) -> dict[str, Any]:
+    if not case.create_request.configuration_artifacts:
+        return {}
+    try:
+        content = json.loads(case.create_request.configuration_artifacts[0].content or "{}")
+    except json.JSONDecodeError:
+        return {}
+    runtime = content.get("runtime") if isinstance(content, dict) else None
+    return runtime if isinstance(runtime, dict) else {}
+
+
 def get_execution_context(execution_id: str) -> DeploymentExecutionContext:
     """Resolve a deployment execution or raise :class:`DeploymentExecutionNotFoundError`.
 
