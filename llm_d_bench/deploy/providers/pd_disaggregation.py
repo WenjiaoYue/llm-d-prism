@@ -181,7 +181,7 @@ class PdDisaggregationAdapter:
             env=self._environment, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         )
         await helm.communicate()
-        status, stdout, stderr = await self._runner(["kubectl", "delete", "namespace", execution["namespace"], "--wait=false", "--ignore-not-found=true"])
+        status, stdout, stderr = await self._runner(["kubectl", "delete", "namespace", execution["namespace"], "--ignore-not-found=true"])
         if artifact.manifest_ref:
             shutil.rmtree(Path(artifact.manifest_ref).parent, ignore_errors=True)
         return {"cleaned_up": status == 0, "output": stdout, "error": stderr or None}

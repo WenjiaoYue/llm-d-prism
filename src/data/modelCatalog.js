@@ -28,6 +28,8 @@ export const MODELS = [
     { id: 'sdxl-vae-fp16-fix', repository: 'madebyollin/sdxl-vae-fp16-fix', name: 'SDXL VAE FP16', family: 'Stability AI', parameters: '83M', sizeGiB: 0.2, type: 'VAE', context: 'N/A', category: 'VAE', runtime: 'Diffusers' },
 ];
 
+export const CATEGORIES = ['All', ...new Set(MODELS.map((model) => model.category))];
+
 // Strip a HuggingFace revision suffix ("org/repo@revision" -> "org/repo") and
 // normalize case so lookups are forgiving about how the repo id was typed.
 function normalizeRepository(repository) {

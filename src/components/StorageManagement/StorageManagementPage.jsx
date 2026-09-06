@@ -180,7 +180,7 @@ export function StorageManagementPage() {
         return () => clearTimeout(timer);
     }, [notice]);
 
-    const summary = useMemo(() => summarizeStatuses(items), [items]);
+    const summary = useMemo(() => summarizeStatuses(items, resourceStatuses), [items, resourceStatuses]);
     const mergedClusters = useMemo(() => {
         const merged = new Set([...knownClusters, ...clusterOptions(items)]);
         if (clusterId) merged.add(clusterId);
@@ -281,7 +281,7 @@ export function StorageManagementPage() {
             />
 
             <section className="flex flex-col gap-3">
-                <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                <div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
                     <StatCard label="Total" value={summary.total} />
                     <StatCard label="Ready" value={summary.ready} />
                     <StatCard
@@ -289,6 +289,7 @@ export function StorageManagementPage() {
                         value={summary.pending}
                         hint="Volume created; Kubernetes PV/PVC objects are still being provisioned in the background. Becomes Ready or Failed automatically once provisioning finishes."
                     />
+                    <StatCard label="Attention" value={summary.attention} tone={summary.attention > 0 ? 'text-orange-300' : 'text-white'} />
                     <StatCard label="Failed" value={summary.failed} tone={summary.failed > 0 ? 'text-rose-300' : 'text-white'} />
                 </div>
             </section>

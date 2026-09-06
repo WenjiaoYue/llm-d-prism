@@ -81,6 +81,19 @@ class DeploymentExecutionContext:
     preserve_deployment: bool
     created_at: Any
     updated_at: Any = None
+    max_model_len: int | None = None
+    gpu_memory_utilization: Any = None
+    enable_prefix_caching: Any = None
+    max_num_seqs: Any = None
+    max_num_batched_tokens: Any = None
+    storage_type: str | None = None
+    storage_volume_id: str | None = None
+    mount_path: str | None = None
+    pvc_name: str | None = None
+    failure: dict[str, Any] | None = None
+    custom_parameters: list[dict[str, Any]] | None = None
+    baseline_endpoint: str | None = None
+    service_ref: str | None = None
 
     def api_payload(self) -> dict[str, Any]:
         """Project the execution for HTTP clients without leaking run/case ids."""
@@ -105,6 +118,19 @@ class DeploymentExecutionContext:
             "preserve_deployment": self.preserve_deployment,
             "created_at": created_at.isoformat() if hasattr(created_at, "isoformat") else created_at,
             "updated_at": _isoformat(self.updated_at),
+            "max_model_len": self.max_model_len,
+            "gpu_memory_utilization": self.gpu_memory_utilization,
+            "enable_prefix_caching": self.enable_prefix_caching,
+            "max_num_seqs": self.max_num_seqs,
+            "max_num_batched_tokens": self.max_num_batched_tokens,
+            "storage_type": self.storage_type,
+            "storage_volume_id": self.storage_volume_id,
+            "mount_path": self.mount_path,
+            "pvc_name": self.pvc_name,
+            "failure": self.failure,
+            "custom_parameters": self.custom_parameters or [],
+            "baseline_endpoint": self.baseline_endpoint,
+            "service_ref": self.service_ref,
         }
 
     def search_haystack(self) -> str:
@@ -146,6 +172,13 @@ def serving_metadata(case, execution) -> dict[str, Any]:
     model = content.get("model") if isinstance(content, dict) else {}
     decode = content.get("decode") if isinstance(content, dict) else {}
     runtime = content.get("runtime") if isinstance(content, dict) else {}
+    custom_params = content.get("customParameters") if isinstance(content, dict) and isinstance(content.get("customParameters"), list) else []
+
+    params_map = {}
+    for p in custom_params:
+        if isinstance(p, dict) and p.get("name"):
+            params_map[p["name"]] = p.get("value")
+
     manifest_ref = str(execution.artifact.manifest_ref or "") if execution else ""
     provider_ref = case.provider_ref if case else ""
     policy = case.create_request.deployment_policy.value if case else {}
@@ -157,6 +190,12 @@ def serving_metadata(case, execution) -> dict[str, Any]:
         if "vllm" in manifest_ref or provider_ref == "optimized-baseline"
         else None
     )
+    storage_type = (
+        runtime.get("storageType")
+        or ("model-cache" if "storageVolumeId" in runtime else "pvc" if "pvcName" in runtime else "local-cache" if "mountPath" in runtime else None)
+        if isinstance(runtime, dict)
+        else None
+    )
     return {
         "name": deployment_name or None,
         "guide": provider_ref or None,
@@ -164,20 +203,49 @@ def serving_metadata(case, execution) -> dict[str, Any]:
         "model_name": model.get("name") if isinstance(model, dict) else None,
         "replicas": decode.get("replicaCount") if isinstance(decode, dict) else None,
         "tensor_parallel_size": decode.get("tensorParallelSize") if isinstance(decode, dict) else None,
+        "max_model_len": decode.get("maxModelLen") if isinstance(decode, dict) else None,
         "image": runtime.get("image") if isinstance(runtime, dict) else None,
+        "storage_type": storage_type,
+        "storage_volume_id": runtime.get("storageVolumeId") if isinstance(runtime, dict) else None,
+        "mount_path": runtime.get("mountPath") if isinstance(runtime, dict) else None,
+        "pvc_name": runtime.get("pvcName") if isinstance(runtime, dict) else None,
+        "gpu_memory_utilization": params_map.get("gpu-memory-utilization"),
+        "enable_prefix_caching": params_map.get("enable-prefix-caching"),
+        "max_num_seqs": params_map.get("max-num-seqs"),
+        "max_num_batched_tokens": params_map.get("max-num-batched-tokens"),
+        "custom_parameters": custom_params,
     }
 
 
 def _context(run, case, execution) -> DeploymentExecutionContext:
     serving = serving_metadata(case, execution)
     metadata = getattr(execution, "metadata", None) or DeploymentMetadata()
+    exec_prov = getattr(execution, "provenance", {}) or {}
+    run_prov = getattr(run, "provenance", {}) or {}
+    cluster_id = _optional_str(exec_prov.get("cluster_server_id")) or _optional_str(run_prov.get("cluster_server_id"))
+    cluster_session_id = _optional_str(exec_prov.get("cluster_session_id")) or _optional_str(run_prov.get("cluster_session_id"))
+
+    failure_obj = getattr(case, "failure", None)
+    failure_dict = None
+    if failure_obj:
+        failure_dict = {
+            "title": getattr(failure_obj, "title", None),
+            "detail": getattr(failure_obj, "detail", None),
+            "code": getattr(failure_obj, "code", None),
+            "status": getattr(failure_obj, "status", None),
+        }
+
+    endpoint_obj = getattr(execution, "endpoint", None)
+    baseline_endpoint = getattr(endpoint_obj, "baseline_url", None) if endpoint_obj else None
+    service_ref = getattr(endpoint_obj, "service_ref", None) if endpoint_obj else None
+
     return DeploymentExecutionContext(
         execution_id=execution.execution_id,
-        run_id=run.id,
-        case_id=case.id,
-        status=execution.status.value,
-        cluster_id=_optional_str(execution.provenance.get("cluster_server_id")),
-        cluster_session_id=_optional_str(execution.provenance.get("cluster_session_id")),
+        run_id=run.id if run else "",
+        case_id=case.id if case else "",
+        status=execution.status.value if hasattr(execution.status, "value") else str(execution.status),
+        cluster_id=cluster_id,
+        cluster_session_id=cluster_session_id,
         namespace=execution.namespace,
         name=serving["name"],
         display_name=metadata.display_name,
@@ -193,6 +261,19 @@ def _context(run, case, execution) -> DeploymentExecutionContext:
         preserve_deployment=bool(execution.provenance.get("preserve_deployment")),
         created_at=getattr(execution, "created_at", None) or getattr(run, "created_at", None),
         updated_at=getattr(execution, "updated_at", None),
+        max_model_len=serving["max_model_len"],
+        gpu_memory_utilization=serving["gpu_memory_utilization"],
+        enable_prefix_caching=serving["enable_prefix_caching"],
+        max_num_seqs=serving["max_num_seqs"],
+        max_num_batched_tokens=serving["max_num_batched_tokens"],
+        storage_type=serving["storage_type"],
+        storage_volume_id=serving["storage_volume_id"],
+        mount_path=serving["mount_path"],
+        pvc_name=serving["pvc_name"],
+        failure=failure_dict,
+        custom_parameters=serving["custom_parameters"],
+        baseline_endpoint=baseline_endpoint,
+        service_ref=service_ref,
     )
 
 
@@ -214,10 +295,21 @@ def list_execution_contexts(
         wanted.add(status)
     needle = query.strip().lower()
     contexts: list[DeploymentExecutionContext] = []
+    executions_by_request_id = {}
+    if hasattr(_store, "list_executions"):
+        try:
+            executions_by_request_id = {
+                e.request_id: e for e in _store.list_executions() if getattr(e, "request_id", None)
+            }
+        except Exception:
+            executions_by_request_id = {}
+
     for run in reversed(_store.list_runs()):
         if cluster_id and str(run.provenance.get("cluster_server_id") or "") != cluster_id:
             continue
         for case in run.cases:
+            if not case.execution_id and case.create_request and case.create_request.request_id in executions_by_request_id:
+                case.execution_id = executions_by_request_id[case.create_request.request_id].execution_id
             if not case.execution_id:
                 continue
             execution = _store.get_execution(case.execution_id)
@@ -235,12 +327,95 @@ def list_execution_contexts(
 def find_execution_context(execution_id: str) -> DeploymentExecutionContext | None:
     """Resolve one deployment execution and its owning run/case."""
     execution = _store.get_execution(execution_id)
-    if execution is None:
-        return None
-    for run in reversed(_store.list_runs()):
-        for case in run.cases:
-            if case.execution_id == execution_id:
-                return _context(run, case, execution)
+    if execution is None and execution_id.startswith("pending:"):
+        parts = execution_id.split(":", 2)
+        if len(parts) == 3:
+            run_id, case_id = parts[1], parts[2]
+            case = _store.get_case(run_id, case_id)
+            if case:
+                if case.execution_id:
+                    execution = _store.get_execution(case.execution_id)
+                    if execution:
+                        execution_id = case.execution_id
+                if execution is None and case.create_request and hasattr(_store, "list_executions"):
+                    req_id = case.create_request.request_id
+                    try:
+                        execution = next((e for e in _store.list_executions() if getattr(e, "request_id", None) == req_id), None)
+                    except Exception:
+                        execution = None
+                    if execution:
+                        case.execution_id = execution.execution_id
+                        execution_id = execution.execution_id
+
+    if execution is not None:
+        for run in reversed(_store.list_runs()):
+            for case in run.cases:
+                if case.execution_id == execution_id or (
+                    case.create_request and case.create_request.request_id == execution.request_id
+                ):
+                    if not case.execution_id:
+                        case.execution_id = execution.execution_id
+                    return _context(run, case, execution)
+        serving = serving_metadata(None, execution)
+        metadata = getattr(execution, "metadata", None) or DeploymentMetadata()
+        return DeploymentExecutionContext(
+            execution_id=execution.execution_id,
+            run_id="",
+            case_id="",
+            status=execution.status.value if hasattr(execution.status, "value") else str(execution.status),
+            cluster_id=_optional_str(execution.provenance.get("cluster_server_id")),
+            cluster_session_id=_optional_str(execution.provenance.get("cluster_session_id")),
+            namespace=execution.namespace,
+            name=serving["name"],
+            display_name=metadata.display_name,
+            description=metadata.description,
+            model=serving["model_name"],
+            backend=serving["backend"],
+            guide=serving["guide"],
+            endpoint=execution.endpoint.url if execution.endpoint else None,
+            forwarded_endpoint=execution.forwarded_endpoint,
+            replicas=serving["replicas"],
+            tensor_parallel_size=serving["tensor_parallel_size"],
+            image=serving["image"],
+            preserve_deployment=bool(execution.provenance.get("preserve_deployment")),
+            created_at=getattr(execution, "created_at", None),
+            updated_at=getattr(execution, "updated_at", None),
+        )
+
+    if execution_id.startswith("pending:"):
+        parts = execution_id.split(":", 2)
+        if len(parts) == 3:
+            run_id, case_id = parts[1], parts[2]
+            run = _store.get_run(run_id)
+            case = _store.get_case(run_id, case_id)
+            if run and case:
+                provenance = case.create_request.provenance or run.provenance or {}
+                serving = serving_metadata(case, None)
+                metadata = DeploymentMetadata(description=str(provenance.get("description") or "").strip())
+                return DeploymentExecutionContext(
+                    execution_id=execution_id,
+                    run_id=run.id,
+                    case_id=case.id,
+                    status=case.status.value if hasattr(case.status, "value") else str(case.status),
+                    cluster_id=_optional_str(provenance.get("cluster_server_id")),
+                    cluster_session_id=_optional_str(provenance.get("cluster_session_id")),
+                    namespace=_optional_str(provenance.get("deployment_namespace")),
+                    name=serving["name"] or provenance.get("deployment_name"),
+                    display_name=metadata.display_name or str(provenance.get("deployment_name") or ""),
+                    description=metadata.description,
+                    model=serving["model_name"],
+                    backend=serving["backend"],
+                    guide=serving["guide"],
+                    endpoint=None,
+                    forwarded_endpoint=None,
+                    replicas=serving["replicas"],
+                    tensor_parallel_size=serving["tensor_parallel_size"],
+                    image=serving["image"],
+                    preserve_deployment=bool(provenance.get("preserve_deployment")),
+                    created_at=getattr(run, "created_at", None),
+                    updated_at=getattr(run, "finished_at", None),
+                )
+
     return None
 
 

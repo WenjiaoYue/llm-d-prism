@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, Database, HardDrive, Network, Search } from 'lucide-react';
 import { cn } from '../../utils/cn';
-import { kindLabel } from '../StorageManagement/storagePresentation';
+import { kindLabel, statusDotClass, statusLabel } from '../StorageManagement/storagePresentation';
 
 const KIND_ICONS = {
     'local-disk': HardDrive,
@@ -12,6 +12,22 @@ const KIND_ICONS = {
 function StorageKindIcon({ kind, className = 'text-slate-400' }) {
     const Icon = KIND_ICONS[kind] || HardDrive;
     return <Icon size={14} className={cn('shrink-0', className)} aria-hidden="true" />;
+}
+
+function StorageStatusDot({ status }) {
+    return (
+        <span
+            className={cn('h-1.5 w-1.5 shrink-0 rounded-full motion-safe:animate-pulse [animation-duration:2.4s]', statusDotClass(status))}
+            title={statusLabel(status)}
+            aria-label={statusLabel(status)}
+        />
+    );
+}
+
+// Only `ready` volumes actually have a usable PVC/PV -- others (pending,
+// failed, deleting) are shown for visibility but cannot be picked.
+function isVolumeSelectable(volume) {
+    return volume?.status === 'ready';
 }
 
 export function StorageVolumeSelect({
@@ -66,8 +82,9 @@ export function StorageVolumeSelect({
         };
     }, []);
 
-    const choose = (id) => {
-        onChange(id);
+    const choose = (volume) => {
+        if (!isVolumeSelectable(volume)) return;
+        onChange(volume.id);
         setSearch('');
         setOpen(false);
     };
@@ -90,6 +107,7 @@ export function StorageVolumeSelect({
                 )}
             >
                 <span className="flex min-w-0 items-center gap-2">
+                    {selected && <StorageStatusDot status={selected.status} />}
                     {selected && <StorageKindIcon kind={selected.kind} />}
                     <span className={cn('truncate', !selected && 'text-slate-500')}>{volumes.length ? label : emptyLabel}</span>
                 </span>
@@ -111,25 +129,32 @@ export function StorageVolumeSelect({
                         </div>
                     </div>
                     <div className="max-h-56 overflow-auto py-1">
-                        {filteredVolumes.map((volume) => (
-                            <button
-                                key={volume.id}
-                                type="button"
-                                onClick={() => choose(volume.id)}
-                                className={cn(
-                                    'flex w-full items-start gap-2 px-3 py-2 text-left text-sm hover:bg-slate-800/80',
-                                    volume.id === value ? 'bg-cyan-500/10 text-cyan-100' : 'text-slate-200',
-                                )}
-                            >
-                                <StorageKindIcon kind={volume.kind} className={volume.id === value ? 'text-cyan-300' : 'text-slate-400'} />
-                                <span className="min-w-0 flex-1">
-                                    <span className="block truncate">{volume.name}</span>
-                                    <span className="mt-0.5 block truncate text-[10px] text-slate-500">
-                                        {optionDetail ? optionDetail(volume) : kindLabel(volume.kind)}
+                        {filteredVolumes.map((volume) => {
+                            const selectable = isVolumeSelectable(volume);
+                            return (
+                                <button
+                                    key={volume.id}
+                                    type="button"
+                                    onClick={() => choose(volume)}
+                                    disabled={!selectable}
+                                    title={selectable ? undefined : `Not selectable: storage is ${statusLabel(volume.status).toLowerCase()}, not ready`}
+                                    className={cn(
+                                        'flex w-full items-start gap-2 px-3 py-2 text-left text-sm hover:bg-slate-800/80 disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-transparent',
+                                        volume.id === value ? 'bg-cyan-500/10 text-cyan-100' : 'text-slate-200',
+                                    )}
+                                >
+                                    <StorageStatusDot status={volume.status} />
+                                    <StorageKindIcon kind={volume.kind} className={volume.id === value ? 'text-cyan-300' : 'text-slate-400'} />
+                                    <span className="min-w-0 flex-1">
+                                        <span className="min-w-0 truncate">{volume.name}</span>
+                                        <span className="mt-0.5 block truncate text-[10px] text-slate-500">
+                                            {optionDetail ? optionDetail(volume) : kindLabel(volume.kind)}
+                                            {!selectable ? ` · ${statusLabel(volume.status)}` : ''}
+                                        </span>
                                     </span>
-                                </span>
-                            </button>
-                        ))}
+                                </button>
+                            );
+                        })}
                         {!filteredVolumes.length && (
                             <div className="px-3 py-3 text-xs text-slate-500">No matching storage volumes</div>
                         )}

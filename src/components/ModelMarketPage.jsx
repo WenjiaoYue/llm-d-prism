@@ -1,12 +1,10 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { ArrowLeft, Box, CheckCircle2, ChevronDown, Cpu, Database, Rocket, Sparkles } from 'lucide-react';
 import { Button, Input, ModuleHeader, ModulePage } from './ui';
-import { MODELS } from '../data/modelCatalog';
+import { CATEGORIES, MODELS } from '../data/modelCatalog';
 import { listStorageVolumes } from './StorageManagement/storageManagementBackend';
 import { listModelCacheEntries } from './ModelCache/modelCacheBackend';
 import { StorageVolumeSelect } from './common/StorageVolumeSelect';
-
-const CATEGORIES = ['All', ...new Set(MODELS.map((model) => model.category))];
 
 const formatDefaultName = (model) => `${model.id}-${new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '')}`;
 const GiB = 1024 ** 3;
@@ -30,7 +28,7 @@ function standardRecommendation(model, hardware) {
     };
 }
 
-function ModelCard({ model, onSelect }) {
+export function ModelCard({ model, onSelect }) {
     return (
         <button
             type="button"
@@ -119,10 +117,11 @@ export default function ModelMarketPage({ onNavigate }) {
         fetch(`/api/cluster/overview?clusterId=${encodeURIComponent(cluster)}`)
             .then(async (response) => {
                 const payload = await response.json().catch(() => ({}));
-                if (!response.ok) throw new Error(payload.detail || 'Unable to load cluster hardware');
-                if (!cancelled) setHardware(payload.kubernetes?.hardware || null);
+                if (!cancelled) {
+                    setHardware(response.ok ? (payload.kubernetes?.hardware || null) : null);
+                }
             })
-            .catch((failure) => !cancelled && setError(failure.message));
+            .catch(() => !cancelled && setHardware(null));
         return () => { cancelled = true; };
     }, [cluster]);
 
@@ -135,7 +134,10 @@ export default function ModelMarketPage({ onNavigate }) {
         let cancelled = false;
         setStorageLoading(true);
         setStorageVolumeId('');
-        listStorageVolumes({ clusterId: cluster, purpose: 'model-cache', status: 'ready' })
+        // Fetch every status (not just "ready") so the picker can show
+        // non-ready volumes as visible-but-unselectable instead of hiding
+        // them entirely.
+        listStorageVolumes({ clusterId: cluster, purpose: 'model-cache' })
             .then((volumes) => {
                 if (!cancelled) setModelCacheVolumes(volumes);
             })
@@ -298,7 +300,7 @@ export default function ModelMarketPage({ onNavigate }) {
                         <label className="text-sm text-slate-300 md:col-span-2">Description<textarea className="mt-2 min-h-24 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-200 outline-none transition placeholder:text-slate-600 focus:border-cyan-400 focus:ring-2 focus:ring-cyan-500/10" value={deploymentDescription} onChange={(event) => setDeploymentDescription(event.target.value)} maxLength={1000} placeholder="Optional deployment description" /></label>
                         <label className="text-sm text-slate-300">Cluster<select className="mt-2 h-10 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 text-sm text-slate-200" value={cluster} onChange={(event) => setCluster(event.target.value)} required><option value="">Select cluster</option>{clusters.map((item) => <option key={item.id} value={item.id} disabled={!item.ready}>{item.name}{item.ready ? '' : ' (not ready)'}</option>)}</select></label>
                         <label className="text-sm text-slate-300">Replicas<input className="mt-2 h-10 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 text-sm text-slate-200" type="number" min="1" max="32" value={replicas} onChange={(event) => setReplicas(Number(event.target.value))} /></label>
-                        <label className="text-sm text-slate-300">Model cache storage<StorageVolumeSelect className="mt-2" value={storageVolumeId} onChange={setStorageVolumeId} volumes={modelCacheVolumes} loading={storageLoading} disabled={!cluster} placeholder="Select model cache storage" emptyLabel={storageLoading ? 'Loading model cache storage...' : 'No ready model-cache storage'} optionDetail={(volume) => volume.capacity || volume.kind} />{!storageLoading && cluster && modelCacheVolumes.length === 0 && <p role="alert" className="mt-2 text-xs text-amber-300">No ready model-cache storage is available for this cluster.</p>}{storageVolumeId && cacheCheckLoading && <p className="mt-2 text-xs text-slate-500">Checking whether this model is cached…</p>}{storageVolumeId && cacheCheckError && <p role="alert" className="mt-2 text-xs text-rose-300">{cacheCheckError}</p>}{storageVolumeId && !cacheCheckLoading && !cacheCheckError && !cacheReady && <p role="alert" className="mt-2 text-xs text-amber-300">This model is not ready in the selected model cache storage. Ask an admin to download it before deploying.</p>}{storageVolumeId && !cacheCheckLoading && cacheReady && <p className="mt-2 text-xs text-emerald-300">This model is ready in the selected cache.</p>}</label>
+                        <label className="text-sm text-slate-300">Model cache storage<StorageVolumeSelect className="mt-2" value={storageVolumeId} onChange={setStorageVolumeId} volumes={modelCacheVolumes} loading={storageLoading} disabled={!cluster} placeholder="Select model cache storage" emptyLabel={storageLoading ? 'Loading model cache storage...' : 'No model-cache storage registered'} optionDetail={(volume) => volume.capacity || volume.kind} />{!storageLoading && cluster && modelCacheVolumes.length === 0 && <p role="alert" className="mt-2 text-xs text-amber-300">No model-cache storage is registered for this cluster.</p>}{!storageLoading && cluster && modelCacheVolumes.length > 0 && !modelCacheVolumes.some((volume) => volume.status === 'ready') && <p role="alert" className="mt-2 text-xs text-amber-300">No model-cache storage on this cluster is ready yet.</p>}{storageVolumeId && cacheCheckLoading && <p className="mt-2 text-xs text-slate-500">Checking whether this model is cached…</p>}{storageVolumeId && cacheCheckError && <p role="alert" className="mt-2 text-xs text-rose-300">{cacheCheckError}</p>}{storageVolumeId && !cacheCheckLoading && !cacheCheckError && !cacheReady && <p role="alert" className="mt-2 text-xs text-amber-300">This model is not ready in the selected model cache storage. Ask an admin to download it before deploying.</p>}{storageVolumeId && !cacheCheckLoading && cacheReady && <p className="mt-2 text-xs text-emerald-300">This model is ready in the selected cache.</p>}</label>
                     </div>
                     {!selected.vllmSupported && <p role="alert" className="mt-5 text-sm text-amber-300">{selected.type} requires the {selected.runtime} runtime. Raw vLLM Standard deployment is unavailable until this provider is added.</p>}
                     {topologyError && <p role="alert" className="mt-5 text-sm text-amber-300">{topologyError} Modify replicas before creating this deployment.</p>}

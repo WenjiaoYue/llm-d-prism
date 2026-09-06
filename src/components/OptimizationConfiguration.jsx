@@ -234,6 +234,11 @@ export default function OptimizationConfiguration({ onNavigate }) {
         setModelSource('auto-cache');
         setModelPath('/mnt/data/huggingface-cache');
         setSelectedClusterId(modelMarketDraft.cluster || '');
+        // Carry over the storage volume chosen on Model Market's one-click
+        // deployment form -- the volumes list for this cluster hasn't loaded
+        // yet, but the effect below re-selects it once fetched as long as it
+        // still exists and is ready (same fallback logic as manual picking).
+        if (modelMarketDraft.storageVolumeId) setModelCacheVolumeId(modelMarketDraft.storageVolumeId);
         if (Number.isInteger(parsedReplicas) && parsedReplicas > 0) {
             setReplicas(parsedReplicas);
             setReplicaVariants(String(parsedReplicas));
@@ -283,22 +288,26 @@ export default function OptimizationConfiguration({ onNavigate }) {
         setClusterSessionLoading(true);
         setClusterHardwareLoading(true);
         setClusterError('');
-        Promise.all([resolveClusterSession(selectedClusterId), loadClusterOverview(selectedClusterId)])
-            .then(([cluster, overview]) => {
+        resolveClusterSession(selectedClusterId)
+            .then((cluster) => {
                 if (!active) return;
                 persistClusterSession(cluster);
                 setConnectedCluster(cluster);
-                setClusterHardware(overview?.kubernetes?.hardware || null);
+                loadClusterOverview(selectedClusterId)
+                    .then((overview) => active && setClusterHardware(overview?.kubernetes?.hardware || null))
+                    .catch(() => active && setClusterHardware(null))
+                    .finally(() => active && setClusterHardwareLoading(false));
             })
             .catch((error) => {
                 if (!active) return;
                 persistClusterSession(null);
+                setClusterHardware(null);
+                setClusterHardwareLoading(false);
                 setClusterError(error.message || 'Could not activate the selected cluster');
             })
             .finally(() => {
                 if (!active) return;
                 setClusterSessionLoading(false);
-                setClusterHardwareLoading(false);
             });
         return () => { active = false; };
     }, [selectedClusterId]);
@@ -318,11 +327,17 @@ export default function OptimizationConfiguration({ onNavigate }) {
         let active = true;
         setModelCacheVolumesLoading(true);
         setModelCacheVolumesError('');
-        listStorageVolumes({ clusterId: selectedClusterId, purpose: 'model-cache', status: 'ready' })
+        // Fetch every status (not just "ready") so the picker can show
+        // non-ready volumes as visible-but-unselectable instead of hiding
+        // them entirely.
+        listStorageVolumes({ clusterId: selectedClusterId, purpose: 'model-cache' })
             .then((items) => {
                 if (!active) return;
                 setModelCacheVolumes(items);
-                setModelCacheVolumeId((current) => (items.some((item) => item.id === current) ? current : items[0]?.id || ''));
+                setModelCacheVolumeId((current) => {
+                    if (items.some((item) => item.id === current && item.status === 'ready')) return current;
+                    return items.find((item) => item.status === 'ready')?.id || '';
+                });
             })
             .catch((error) => {
                 if (!active) return;

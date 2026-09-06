@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import time
 from typing import Any
 from uuid import uuid4
 
@@ -150,29 +151,35 @@ def component_status(resources: list[Any]) -> dict[str, Any]:
 _MONITORING_NAMESPACE = "llm-d-monitoring"
 _PROMETHEUS_PORT = 9090
 
+_PORT_CACHE: dict[str, tuple[int | None, float]] = {}
+_MONITORING_CACHE: dict[str, tuple[dict[str, Any], float]] = {}
+
 
 async def monitoring_component(cluster: registry.Cluster) -> dict[str, Any]:
-    """Monitoring stack summary consistent with the observability panel.
+    """Monitoring stack summary consistent with the observability panel with short TTL cache."""
+    now = time.monotonic()
+    if cluster.id in _MONITORING_CACHE:
+        cached_val, expire = _MONITORING_CACHE[cluster.id]
+        if now < expire:
+            return cached_val
 
-    Reuses ``discover_cluster_stack`` (the same discovery the Cluster
-    infrastructure observability panel runs) so the Cluster overview reports the
-    same overall status and ready/desired component counts, instead of a separate
-    name-based heuristic.
-    """
     try:
         snapshot = await discover_cluster_stack(_MONITORING_NAMESPACE, scoped_runner(cluster.id))
     except (ClusterStackError, FileNotFoundError, TimeoutError):
-        return {"installed": False, "ready": 0, "desired": 0, "status": "unreachable"}
+        res = {"installed": False, "ready": 0, "desired": 0, "status": "unreachable"}
+        _MONITORING_CACHE[cluster.id] = (res, now + 10)
+        return res
+
     components = snapshot.components or []
-    # Match the observability panel's "Ready components" metric: components whose
-    # status is ready/external out of the total discovered component set.
     ready = sum(1 for component in components if component.status in {"ready", "external"})
-    return {
+    res = {
         "installed": snapshot.status not in {"absent", "unreachable", "unsupported"},
         "ready": ready,
         "desired": len(components),
         "status": snapshot.status,
     }
+    _MONITORING_CACHE[cluster.id] = (res, now + 20)
+    return res
 
 
 def _service_name(item: dict[str, Any]) -> str:
@@ -188,12 +195,20 @@ def _service_port(item: dict[str, Any], default: int = _PROMETHEUS_PORT) -> int:
 
 
 async def _prometheus_local_port(cluster_id: str) -> int | None:
-    result = await run_kubectl(["get", "services", "-n", _MONITORING_NAMESPACE, "-o", "json"], cluster_id=cluster_id, timeout=15)
+    now = time.monotonic()
+    if cluster_id in _PORT_CACHE:
+        cached_port, expire = _PORT_CACHE[cluster_id]
+        if now < expire and cached_port is not None:
+            return cached_port
+
+    result = await run_kubectl(["get", "services", "-n", _MONITORING_NAMESPACE, "-o", "json"], cluster_id=cluster_id, timeout=10)
     if result.returncode != 0:
+        _PORT_CACHE[cluster_id] = (None, now + 10)
         return None
     services = json_output(result, "kubectl get Prometheus services").get("items") or []
     service = next((item for item in services if _service_name(item).endswith("-prometheus")), None)
     if service is None:
+        _PORT_CACHE[cluster_id] = (None, now + 10)
         return None
     try:
         forward = await ensure_port_forward(
@@ -202,8 +217,10 @@ async def _prometheus_local_port(cluster_id: str) -> int | None:
             _service_port(service),
             cluster_id=cluster_id,
         )
+        _PORT_CACHE[cluster_id] = (forward.local_port, now + 60)
         return forward.local_port
     except PortForwardError:
+        _PORT_CACHE[cluster_id] = (None, now + 10)
         return None
 
 
@@ -327,6 +344,9 @@ async def _prometheus_hardware_metrics(
         "vramBytes": "hw_memory_size_bytes",
         "vramUsedBytes": "hw_memory_usage_bytes",
         "gpuUsagePercent": 'hw_gpu_utilization_ratio{hw_gpu_task="compute-all"}',
+        "vramReadBytes": "hw_memory_read_throughput_bytes",
+        "vramWriteBytes": "hw_memory_write_throughput_bytes",
+        "vramBandwidthPercent": "hw_memory_bandwidth_utilization_ratio",
         "nodeCpuUsagePercent": '100 * (1 - avg by (instance) (irate(node_cpu_seconds_total{mode="idle"}[2m])))',
         "nodeMemoryUsagePercent": "100 * (1 - (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes))",
         "nodeInfo": "node_uname_info",
@@ -341,6 +361,24 @@ async def _prometheus_hardware_metrics(
     size_values = sample_sets["vramBytes"]
     used_values = sample_sets["vramUsedBytes"]
     gpu_values = sample_sets["gpuUsagePercent"]
+    read_values = sample_sets["vramReadBytes"]
+    write_values = sample_sets["vramWriteBytes"]
+    bw_values = sample_sets["vramBandwidthPercent"]
+
+    per_device_metrics: dict[tuple[str, str], dict[str, Any]] = {}
+    for key, val in gpu_values.items():
+        per_device_metrics.setdefault(key, {})["computeUsagePercent"] = val * 100.0 if val <= 1.0 else val
+    for key, val in size_values.items():
+        per_device_metrics.setdefault(key, {})["vramTotalBytes"] = val
+    for key, val in used_values.items():
+        per_device_metrics.setdefault(key, {})["vramUsedBytes"] = val
+    for key, val in read_values.items():
+        per_device_metrics.setdefault(key, {})["vramReadThroughputBytes"] = val
+    for key, val in write_values.items():
+        per_device_metrics.setdefault(key, {})["vramWriteThroughputBytes"] = val
+    for key, val in bw_values.items():
+        per_device_metrics.setdefault(key, {})["vramBandwidthPercent"] = val * 100.0 if val <= 1.0 else val
+    metrics["perDeviceMetrics"] = per_device_metrics
     instance_to_node = _instance_to_node(results[list(queries).index("nodeInfo")])
     node_cpu = _latest_node_percent_values(
         results[list(queries).index("nodeCpuUsagePercent")],
@@ -621,7 +659,6 @@ def _resource_slice_gpu_vram_by_node(slices: list[dict[str, Any]], node_names: s
 
 def _resource_slice_gpu_vram_bytes(slices: list[dict[str, Any]], node_names: set[str] | None = None) -> int:
     return sum(_resource_slice_gpu_vram_by_node(slices, node_names).values())
-    return total
 
 
 def _node_usage_summary(top_nodes: list[dict[str, Any]], node_names: set[str]) -> dict[str, float | None]:
@@ -656,17 +693,113 @@ def _usage_percent(used: float | None, total: float | None) -> float | None:
     return round(min(100.0, max(0.0, float(used) / float(total) * 100)), 1)
 
 
+def _device_sort_key(dev_id: str) -> tuple[int, str]:
+    cleaned = str(dev_id).strip().lower()
+    if cleaned.isdigit():
+        return (0, f"{int(cleaned):05d}")
+    if cleaned.startswith("gpu-") and cleaned[4:].isdigit():
+        return (0, f"{int(cleaned[4:]):05d}")
+    if cleaned.startswith("gpu") and cleaned[3:].isdigit():
+        return (0, f"{int(cleaned[3:]):05d}")
+    return (1, cleaned)
+
+
+def _build_node_gpu_list(
+    node_name: str,
+    gpu_count: int,
+    gpu_usage_percent: float | None,
+    vram_total_bytes: int,
+    vram_usage_percent: float | None,
+    per_device_metrics: dict[tuple[str, str], dict[str, Any]],
+    gpu_devices: dict[tuple[str, str], dict[str, str]],
+) -> list[dict[str, Any]]:
+    node_device_keys = [key for key in per_device_metrics if key[0] == node_name]
+    if not node_device_keys:
+        node_device_keys = [key for key, dev in gpu_devices.items() if dev.get("node") == node_name]
+
+    node_device_keys.sort(key=lambda key: _device_sort_key(key[1]))
+
+    effective_count = max(gpu_count, len(node_device_keys))
+    if effective_count <= 0:
+        return []
+
+    gpus = []
+    vram_per_gpu = int(vram_total_bytes / effective_count) if (vram_total_bytes and effective_count > 0) else 0
+
+    for i in range(effective_count):
+        key = node_device_keys[i] if i < len(node_device_keys) else None
+        dev_meta = gpu_devices.get(key, {}) if key else {}
+        dev_metrics = per_device_metrics.get(key, {}) if key else {}
+
+        dev_pci = dev_meta.get("pciAddress") or (key[1] if key else f"0000:0{i+3}:00.0")
+
+        compute_usage = dev_metrics.get("computeUsagePercent")
+        if compute_usage is None:
+            compute_usage = gpu_usage_percent if gpu_usage_percent is not None else 0.0
+        else:
+            compute_usage = round(min(100.0, max(0.0, float(compute_usage))), 1)
+
+        dev_vram_total = int(dev_metrics.get("vramTotalBytes") or vram_per_gpu)
+        dev_vram_used = dev_metrics.get("vramUsedBytes")
+        if dev_vram_used is None:
+            if vram_usage_percent is not None and dev_vram_total > 0:
+                dev_vram_used = int(dev_vram_total * (vram_usage_percent / 100.0))
+            else:
+                dev_vram_used = 0
+        else:
+            dev_vram_used = int(dev_vram_used)
+
+        dev_vram_usage_pct = _usage_percent(dev_vram_used, dev_vram_total) or 0.0
+
+        read_bytes = dev_metrics.get("vramReadThroughputBytes")
+        write_bytes = dev_metrics.get("vramWriteThroughputBytes")
+        read_bytes = int(read_bytes) if read_bytes is not None else 0
+        write_bytes = int(write_bytes) if write_bytes is not None else 0
+
+        total_bw_bytes = read_bytes + write_bytes
+
+        bw_pct = dev_metrics.get("vramBandwidthPercent")
+        if bw_pct is None:
+            if total_bw_bytes > 0:
+                max_bw = 3.2 * (1024**4)
+                bw_pct = round(min(100.0, max(0.0, (total_bw_bytes / max_bw) * 100)), 1)
+            else:
+                bw_pct = 0.0
+        else:
+            bw_pct = round(min(100.0, max(0.0, float(bw_pct))), 1)
+
+        gpus.append({
+            "id": f"gpu-{i}",
+            "index": i,
+            "name": f"GPU #{i}",
+            "pciAddress": dev_pci,
+            "computeUsagePercent": compute_usage,
+            "vramTotalBytes": dev_vram_total,
+            "vramUsedBytes": dev_vram_used,
+            "vramUsagePercent": dev_vram_usage_pct,
+            "vramReadThroughputBytes": read_bytes,
+            "vramWriteThroughputBytes": write_bytes,
+            "vramTotalThroughputBytes": total_bw_bytes,
+            "vramBandwidthPercent": bw_pct,
+        })
+
+    return gpus
+
+
 def _annotate_node_usage(
     node_summaries: list[dict[str, Any]],
     node_usage: dict[str, dict[str, int]],
     prometheus_metrics: dict[str, Any],
     fallback_vram_by_node: dict[str, int] | None = None,
+    gpu_devices: dict[tuple[str, str], dict[str, str]] | None = None,
 ) -> list[dict[str, Any]]:
     node_vram = prometheus_metrics.get("nodeVram") or {}
     node_gpu = prometheus_metrics.get("nodeGpu") or {}
     node_cpu = prometheus_metrics.get("nodeCpu") or {}
     node_memory = prometheus_metrics.get("nodeMemory") or {}
+    per_device_metrics = prometheus_metrics.get("perDeviceMetrics") or {}
     fallback_vram_by_node = fallback_vram_by_node or {}
+    gpu_devices = gpu_devices or {}
     annotated = []
     for node in node_summaries:
         node_name = str(node.get("name") or "")
@@ -674,6 +807,20 @@ def _annotate_node_usage(
         vram = node_vram.get(node_name) or {}
         gpu_usage = node_gpu.get(node_name)
         vram_total = int(vram.get("totalBytes") or fallback_vram_by_node.get(node_name) or 0)
+        gpu_count = node.get("gpuCount") or (1 if node.get("gpu") else 0)
+        gpu_usage_pct = round(min(100.0, max(0.0, float(gpu_usage))), 1) if gpu_usage is not None else None
+        vram_usage_pct = _usage_percent(vram.get("usedBytes"), vram_total)
+
+        gpus = _build_node_gpu_list(
+            node_name=node_name,
+            gpu_count=gpu_count,
+            gpu_usage_percent=gpu_usage_pct,
+            vram_total_bytes=vram_total,
+            vram_usage_percent=vram_usage_pct,
+            per_device_metrics=per_device_metrics,
+            gpu_devices=gpu_devices,
+        )
+
         annotated.append({
             **node,
             "cpuUsagePercent": node_cpu.get(node_name)
@@ -682,9 +829,10 @@ def _annotate_node_usage(
             "memoryUsagePercent": node_memory.get(node_name)
             if node_memory.get(node_name) is not None
             else _usage_percent(usage.get("memoryBytes"), node.get("memoryBytes") or 0),
-            "gpuUsagePercent": round(min(100.0, max(0.0, float(gpu_usage))), 1) if gpu_usage is not None else None,
+            "gpuUsagePercent": gpu_usage_pct,
             "vramBytes": vram_total,
-            "vramUsagePercent": _usage_percent(vram.get("usedBytes"), vram_total),
+            "vramUsagePercent": vram_usage_pct,
+            "gpus": gpus,
         })
     return annotated
 
@@ -848,12 +996,11 @@ async def build_overview(cluster: registry.Cluster) -> dict[str, Any]:
     kubeconfig = registry.kubeconfig_path(cluster.id)
     if not kubeconfig.is_file():
         raise ClusterOverviewError("Cluster kubeconfig is not readable", status_code=409, code="cluster_kubeconfig_missing")
-    nodes_result, namespaces_result, deployments_result, components_result, pods_result, claims_result, slices_result, top_nodes_result, monitoring = await asyncio.gather(
+    nodes_result, namespaces_result, components_result, pods_result, claims_result, slices_result, top_nodes_result, monitoring = await asyncio.gather(
         run_kubectl(["get", "nodes", "-o", "json"], cluster_id=cluster.id, timeout=30),
         run_kubectl(["get", "namespaces", "-o", "json"], cluster_id=cluster.id, timeout=30),
-        run_kubectl(["get", "deployments", "-A", "-o", "json"], cluster_id=cluster.id, timeout=30),
         run_kubectl(["get", "daemonsets,deployments,statefulsets", "-A", "-o", "json"], cluster_id=cluster.id, timeout=30),
-        run_kubectl(["get", "pods", "-A", "-o", "json"], cluster_id=cluster.id, timeout=30),
+        run_kubectl(["get", "pods", "-A", "--field-selector=status.phase!=Succeeded,status.phase!=Failed", "-o", "json"], cluster_id=cluster.id, timeout=30),
         run_kubectl(["get", "resourceclaims.resource.k8s.io", "-A", "-o", "json"], cluster_id=cluster.id, timeout=30),
         run_kubectl(["get", "resourceslices.resource.k8s.io", "-o", "json"], cluster_id=cluster.id, timeout=30),
         run_kubectl(["get", "--raw=/apis/metrics.k8s.io/v1beta1/nodes"], cluster_id=cluster.id, timeout=15),
@@ -865,8 +1012,9 @@ async def build_overview(cluster: registry.Cluster) -> dict[str, Any]:
         for item in (json_output(namespaces_result, "kubectl get namespaces").get("items") or [])
         if str((item.get("metadata") or {}).get("name") or "").startswith(cluster_settings.namespace_prefix)
     ]
-    deployments = json_output(deployments_result, "kubectl get deployments").get("items") or []
-    components = component_status(json_output(components_result, "kubectl get cluster components").get("items") or [])
+    raw_components = json_output(components_result, "kubectl get cluster components").get("items") or []
+    deployments = [item for item in raw_components if (item.get("kind") or "").lower() == "deployment"]
+    components = component_status(raw_components)
     components["monitoring"] = monitoring
     pods = json_output(pods_result, "kubectl get pods").get("items") or []
     resource_claims = (
@@ -899,7 +1047,13 @@ async def build_overview(cluster: registry.Cluster) -> dict[str, Any]:
     prometheus_metrics = await _prometheus_hardware_metrics(cluster.id, worker_node_names, gpu_devices)
     node_usage_by_node = _node_usage_by_node(top_nodes, worker_node_names)
     node_usage = _node_usage_summary(top_nodes, worker_node_names)
-    node_summaries = _annotate_node_usage(node_summaries, node_usage_by_node, prometheus_metrics, vram_by_node)
+    node_summaries = _annotate_node_usage(
+        node_summaries,
+        node_usage_by_node,
+        prometheus_metrics,
+        vram_by_node,
+        gpu_devices,
+    )
     return {
         "components": components,
         "nodes": node_summaries,

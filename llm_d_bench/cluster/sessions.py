@@ -96,7 +96,13 @@ def get_session(session_id: object) -> ClusterSession | None:
         value = _session_value(session_id)
     except ValueError:
         return None
-    return _sessions.get(value)
+    session = _sessions.get(value)
+    if session is None:
+        try:
+            return require_active_session(value)
+        except ValueError:
+            return None
+    return session
 
 
 def require_active_session(session_id: object) -> ClusterSession:

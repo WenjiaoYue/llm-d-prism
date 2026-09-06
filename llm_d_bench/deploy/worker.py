@@ -276,6 +276,9 @@ class DeploymentRunWorker:
         cleaned_statuses = {DeploymentCaseStatus.CLEANED, DeploymentCaseStatus.CLEANED_UP}
         if delete_namespace and case.execution_id is not None and case.status not in cleaned_statuses:
             await self.clean_case(run_id, case_id)
+            updated_case = self._store.get_case(run_id, case_id)
+            if updated_case and updated_case.status not in cleaned_statuses:
+                raise ValueError("failed to delete Kubernetes namespace; deployment record retained")
         run = self._store.get_run(run_id)
         if run is None:
             raise ValueError("deployment run not found")
@@ -347,7 +350,17 @@ class DeploymentRunWorker:
 
     async def _execute_case(self, run, case, *, model_token: str | None = None) -> None:
         try:
-            execution = await self._service.create(case.create_request, model_token=model_token)
+            def _on_initial_execution(initial_exec):
+                self._store.save_execution(initial_exec)
+                case.execution_id = initial_exec.execution_id
+                case.status = DeploymentCaseStatus.DEPLOYING
+                self._store.save_run(run)
+
+            execution = await self._service.create(
+                case.create_request,
+                model_token=model_token,
+                on_initial_execution=_on_initial_execution,
+            )
             self._store.save_execution(execution)
             case.execution_id = execution.execution_id
             if execution.status == DeploymentStatus.READY:

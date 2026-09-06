@@ -227,7 +227,7 @@ class ConfigurationManifestAdapter:
             return await self._delegate.cleanup(execution, artifact, force=force)
         namespace = self._namespace(execution)
         status, stdout, stderr = await self._runner([
-            "kubectl", "delete", "namespace", namespace, "--wait=false", "--ignore-not-found=true"
+            "kubectl", "delete", "namespace", namespace, "--ignore-not-found=true"
         ])
         return {"cleaned_up": status == 0, "output": stdout, "error": stderr or None}
 

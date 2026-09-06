@@ -49,6 +49,21 @@ class ComponentsSummary(StrictModel):
     monitoring: ComponentSummary
 
 
+class GpuDeviceSummary(StrictModel):
+    id: str
+    index: int = 0
+    name: str
+    pci_address: str = Field(alias="pciAddress")
+    compute_usage_percent: float = Field(default=0.0, alias="computeUsagePercent")
+    vram_total_bytes: int = Field(default=0, alias="vramTotalBytes")
+    vram_used_bytes: int = Field(default=0, alias="vramUsedBytes")
+    vram_usage_percent: float = Field(default=0.0, alias="vramUsagePercent")
+    vram_read_throughput_bytes: int = Field(default=0, alias="vramReadThroughputBytes")
+    vram_write_throughput_bytes: int = Field(default=0, alias="vramWriteThroughputBytes")
+    vram_total_throughput_bytes: int = Field(default=0, alias="vramTotalThroughputBytes")
+    vram_bandwidth_percent: float = Field(default=0.0, alias="vramBandwidthPercent")
+
+
 class NodeSummary(StrictModel):
     name: str
     version: str
@@ -64,6 +79,7 @@ class NodeSummary(StrictModel):
     vram_bytes: int = Field(default=0, alias="vramBytes")
     vram_usage_percent: float | None = Field(default=None, alias="vramUsagePercent")
     role: str = "worker"
+    gpus: list[GpuDeviceSummary] = Field(default_factory=list)
 
 
 class ClusterHardwareSummary(StrictModel):

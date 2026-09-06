@@ -20,6 +20,7 @@ import { DeploymentTable } from './DeploymentTable';
 import { DeploymentDetailsModal } from './DeploymentDetailsModal';
 import { EditDeploymentModal } from './EditDeploymentModal';
 import { DeleteDeploymentModal } from './DeleteDeploymentModal';
+import { DeploymentPodsLogsModal } from './DeploymentPodsLogsModal';
 import {
     STATUS_FILTER_OPTIONS,
     clusterOptions,
@@ -271,10 +272,10 @@ export function DeploymentManagementPage({ onNavigate } = {}) {
             <section className="flex flex-col gap-3">
                 <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
                     <StatCard label="Total" value={summary.total} />
-                    <StatCard label="Ready" value={summary.Ready} tone="text-emerald-300" />
-                    <StatCard label="In progress" value={summary['In progress']} tone="text-cyan-300" />
-                    <StatCard label="Failed" value={summary.Failed} tone="text-rose-300" />
-                    <StatCard label="Cleaned" value={summary.Cleaned + summary.Stopped} tone="text-slate-400" />
+                    <StatCard label="Ready" value={summary.Ready} />
+                    <StatCard label="In progress" value={summary['In progress']} />
+                    <StatCard label="Failed" value={summary.Failed} tone={summary.Failed > 0 ? 'text-rose-500 font-extrabold' : 'text-white'} />
+                    <StatCard label="Cleaned" value={summary.Cleaned} />
                 </div>
             </section>
 
@@ -364,6 +365,7 @@ export function DeploymentManagementPage({ onNavigate } = {}) {
                         connectingEndpointId={connectingEndpointId}
                         clusterNameById={clusterNameById}
                         onInspect={openDialog('details')}
+                        onViewPodsLogs={openDialog('pods-logs')}
                         onEdit={openDialog('edit')}
                         onDelete={openDialog('delete')}
                         onNavigate={onNavigate}
@@ -413,9 +415,10 @@ export function DeploymentManagementPage({ onNavigate } = {}) {
               </div>
             </section>
 
-            {dialog === 'details' && <DeploymentDetailsModal deployment={selected} clusterNameById={clusterNameById} onClose={closeDialog} />}
+            {dialog === 'details' && <DeploymentDetailsModal deployment={selected} clusterNameById={clusterNameById} onClose={closeDialog} onViewPodsLogs={openDialog('pods-logs')} />}
             {dialog === 'edit' && <EditDeploymentModal deployment={selected} onCancel={closeDialog} onSave={handleSave} />}
             {dialog === 'delete' && <DeleteDeploymentModal deployment={selected} onCancel={closeDialog} onDelete={handleDelete} />}
+            {dialog === 'pods-logs' && <DeploymentPodsLogsModal deployment={selected} onClose={closeDialog} />}
         </ModulePage>
     );
 }

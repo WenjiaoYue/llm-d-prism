@@ -4,32 +4,41 @@
 
 export const STATUS_GROUPS = {
     ready: 'Ready',
+    succeeded: 'Ready',
+    partially_succeeded: 'Ready',
+
     deploying: 'In progress',
     rendered: 'In progress',
     validated: 'In progress',
     draft: 'In progress',
     rolling_back: 'In progress',
+    queued: 'In progress',
+    rendering: 'In progress',
+    running: 'In progress',
+    cancelling: 'In progress',
+
     failed: 'Failed',
-    rolled_back: 'Stopped',
+
     cleaned: 'Cleaned',
     cleaned_up: 'Cleaned',
+    rolled_back: 'Cleaned',
+    stopped: 'Cleaned',
+    cancelled: 'Cleaned',
 };
 
 const STATUS_TONES = {
     Ready: 'border-emerald-400/30 bg-emerald-400/10 text-emerald-200',
-    'In progress': 'border-cyan-400/30 bg-cyan-400/10 text-cyan-200',
+    'In progress': 'border-sky-400/30 bg-sky-400/10 text-sky-200',
     Failed: 'border-rose-400/30 bg-rose-400/10 text-rose-200',
-    Stopped: 'border-slate-400/30 bg-slate-400/10 text-slate-300',
-    Cleaned: 'border-slate-400/30 bg-slate-400/10 text-slate-300',
-    Unknown: 'border-slate-400/30 bg-slate-400/10 text-slate-300',
+    Cleaned: 'border-slate-400/30 bg-slate-400/10 text-slate-400',
+    Unknown: 'border-slate-400/30 bg-slate-400/10 text-slate-400',
 };
 
 // Pulsing status-dot colors, matching the dot used on the Clusters page.
 const STATUS_DOT_CLASSES = {
     Ready: 'bg-emerald-400',
-    'In progress': 'bg-amber-400',
+    'In progress': 'bg-sky-400',
     Failed: 'bg-red-400',
-    Stopped: 'bg-slate-500',
     Cleaned: 'bg-slate-500',
     Unknown: 'bg-slate-500',
 };
@@ -102,10 +111,14 @@ export function deletionBlockedReason(item) {
 }
 
 export function summarizeStatuses(items) {
-    const summary = { total: items.length, Ready: 0, 'In progress': 0, Failed: 0, Stopped: 0, Cleaned: 0, Unknown: 0 };
+    const summary = { total: items.length, Ready: 0, 'In progress': 0, Failed: 0, Cleaned: 0 };
     for (const item of items) {
         const group = statusGroup(item?.status);
-        summary[group] = (summary[group] || 0) + 1;
+        if (group in summary) {
+            summary[group] += 1;
+        } else {
+            summary.Cleaned += 1;
+        }
     }
     return summary;
 }

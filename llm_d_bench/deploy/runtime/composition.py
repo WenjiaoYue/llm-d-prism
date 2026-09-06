@@ -333,6 +333,9 @@ class RestrictedKubectlRunner:
         is_async_namespace_delete = namespace_operation == ("kubectl", "delete", "namespace") and command[4:] in (
             ["--wait=false"],
             ["--wait=false", "--ignore-not-found=true"],
+            ["--ignore-not-found=true"],
+            ["--wait=true", "--ignore-not-found=true"],
+            ["--wait=true"],
         )
         is_namespace_command = is_namespace_command or is_async_namespace_delete
         namespace = command[3] if is_namespace_command else _argument_after(command, "--namespace")

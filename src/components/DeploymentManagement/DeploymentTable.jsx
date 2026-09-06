@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Check, Copy, Info, Loader2, Pencil, Trash2 } from 'lucide-react';
+import { Check, Copy, FileText, Info, Loader2, Pencil, Trash2 } from 'lucide-react';
 import {
     deletionBlockedReason,
     deploymentInternalEndpoint,
@@ -8,7 +8,9 @@ import {
     deploymentTitle,
     shortId,
     statusDotClass,
+    statusGroup,
     statusLabel,
+    statusTone,
 } from './deploymentPresentation';
 import { DeploymentMonitoringButton } from './DeploymentMonitoringButton';
 
@@ -68,14 +70,14 @@ function LocalEndpointCell({ item, connecting, copiedEndpoint, onCopy, onConnect
     );
 }
 
-function RowActions({ item, busy, onInspect, onEdit, onDelete, onNavigate }) {
+function RowActions({ item, busy, onInspect, onViewPodsLogs, onEdit, onDelete, onNavigate }) {
     const blocked = deletionBlockedReason(item);
     const name = deploymentTitle(item);
+    const isInProgress = statusGroup(item.status) === 'In progress';
     return (
         <div className="flex items-center justify-end gap-1">
             <>
                 {busy && <Loader2 size={14} className="mr-1 animate-spin text-cyan-300" aria-hidden="true" />}
-                {!item.pending && <DeploymentMonitoringButton deployment={item} onNavigate={onNavigate} />}
                 <button
                     type="button"
                     onClick={() => onInspect(item)}
@@ -92,10 +94,25 @@ function RowActions({ item, busy, onInspect, onEdit, onDelete, onNavigate }) {
                     disabled={busy}
                     aria-label={`Edit description of ${name}`}
                     title="Edit name and description"
-                    className="rounded-lg p-1.5 text-slate-400 transition hover:bg-slate-800/70 hover:text-cyan-300 disabled:opacity-40"
+                    className="rounded-lg p-1.5 text-slate-400 transition hover:bg-slate-800/70 hover:text-slate-100 disabled:opacity-40"
                 >
                     <Pencil size={14} />
                 </button>}
+                <button
+                    type="button"
+                    onClick={() => onViewPodsLogs?.(item)}
+                    disabled={busy}
+                    aria-label={`View pods and logs of ${name}`}
+                    title="View Pods & Logs"
+                    className={`rounded-lg p-1.5 transition disabled:opacity-40 ${
+                        isInProgress
+                            ? 'text-sky-400 bg-sky-500/10 border border-sky-500/30 animate-pulse hover:bg-sky-500/20'
+                            : 'text-slate-400 hover:bg-slate-800/70 hover:text-slate-100'
+                    }`}
+                >
+                    <FileText size={14} />
+                </button>
+                {!item.pending && <DeploymentMonitoringButton deployment={item} onNavigate={onNavigate} />}
                 {!item.pending && <button
                     type="button"
                     onClick={() => onDelete(item)}
@@ -111,7 +128,7 @@ function RowActions({ item, busy, onInspect, onEdit, onDelete, onNavigate }) {
     );
 }
 
-export function DeploymentTable({ items, mutatingId, connectingEndpointId = '', clusterNameById = {}, onInspect, onEdit, onDelete, onNavigate, onConnectLocalEndpoint }) {
+export function DeploymentTable({ items, mutatingId, connectingEndpointId = '', clusterNameById = {}, onInspect, onViewPodsLogs, onEdit, onDelete, onNavigate, onConnectLocalEndpoint }) {
     const [copiedEndpoint, setCopiedEndpoint] = useState('');
 
     const copyEndpoint = async (value) => {
@@ -153,7 +170,7 @@ export function DeploymentTable({ items, mutatingId, connectingEndpointId = '', 
                                     className="align-top transition-colors hover:bg-slate-800/40"
                                 >
                                     <td className="max-w-[260px] px-4 py-3">
-                                        <div className="flex items-center gap-2">
+                                        <div className="flex flex-wrap items-center gap-1.5">
                                             <StatusDot status={item.status} />
                                             <span className="truncate font-semibold text-slate-100" title={deploymentTitle(item)}>
                                                 {deploymentTitle(item)}
@@ -162,13 +179,19 @@ export function DeploymentTable({ items, mutatingId, connectingEndpointId = '', 
                                         <div className="mt-0.5 line-clamp-2 text-[11px] text-slate-500" title={item.description || ''}>
                                             {item.description || 'No description'}
                                         </div>
-                                        <div className="mt-1 font-mono text-[10px] text-slate-600">#{shortId(item.execution_id)}</div>
                                     </td>
                                     <td className="max-w-[180px] truncate px-4 py-3 text-slate-300" title={item.model || ''}>{item.model || '—'}</td>
                                     <td className="px-4 py-3 text-slate-400">{deploymentKind(item)}</td>
                                     <td className="max-w-[200px] px-4 py-3">
                                         <div className="truncate text-slate-300" title={item.cluster_id || ''}>{clusterNameById[item.cluster_id] || item.cluster_id || '—'}</div>
-                                        <div className="truncate text-[11px] text-slate-500" title={item.namespace || ''}>{item.namespace || '—'}</div>
+                                        {item.namespace ? (
+                                            <div className="flex items-center gap-1.5 mt-0.5">
+                                                <span className="truncate text-[11px] font-mono text-slate-500" title={item.namespace}>{item.namespace}</span>
+                                                <CopyButton value={item.namespace} copied={copiedEndpoint === item.namespace} onCopy={copyEndpoint} />
+                                            </div>
+                                        ) : (
+                                            <div className="text-[11px] text-slate-500">—</div>
+                                        )}
                                     </td>
                                     <td className="max-w-[220px] px-4 py-3">
                                         <EndpointCell value={internalEndpoint} copiedEndpoint={copiedEndpoint} onCopy={copyEndpoint} />
@@ -183,7 +206,7 @@ export function DeploymentTable({ items, mutatingId, connectingEndpointId = '', 
                                         />
                                     </td>
                                     <td className="px-4 py-3">
-                                        <RowActions item={item} busy={busy} onInspect={onInspect} onEdit={onEdit} onDelete={onDelete} onNavigate={onNavigate} />
+                                        <RowActions item={item} busy={busy} onInspect={onInspect} onViewPodsLogs={onViewPodsLogs} onEdit={onEdit} onDelete={onDelete} onNavigate={onNavigate} />
                                     </td>
                                 </tr>
                             );
@@ -207,7 +230,7 @@ export function DeploymentTable({ items, mutatingId, connectingEndpointId = '', 
                         >
                             <div className="flex items-start justify-between gap-2">
                                 <div className="min-w-0">
-                                    <div className="flex items-center gap-2">
+                                    <div className="flex flex-wrap items-center gap-2">
                                         <StatusDot status={item.status} />
                                         <span className="truncate text-sm font-semibold text-slate-100">{deploymentTitle(item)}</span>
                                     </div>
@@ -218,6 +241,13 @@ export function DeploymentTable({ items, mutatingId, connectingEndpointId = '', 
                                 <div><dt className="text-slate-600">Model</dt><dd className="truncate text-slate-300">{item.model || '—'}</dd></div>
                                 <div><dt className="text-slate-600">Type</dt><dd className="truncate text-slate-300">{deploymentKind(item)}</dd></div>
                                 <div><dt className="text-slate-600">Cluster</dt><dd className="truncate text-slate-300">{clusterNameById[item.cluster_id] || item.cluster_id || '—'}</dd></div>
+                                <div>
+                                    <dt className="text-slate-600">Namespace</dt>
+                                    <dd className="flex items-center gap-1.5 truncate text-slate-300">
+                                        <span className="truncate font-mono">{item.namespace || '—'}</span>
+                                        {item.namespace && <CopyButton value={item.namespace} copied={copiedEndpoint === item.namespace} onCopy={copyEndpoint} />}
+                                    </dd>
+                                </div>
                             </dl>
                             {(internalEndpoint || localEndpoint || (!item.pending && item.status === 'ready')) && (
                                 <div className="mt-3 grid gap-2 text-[11px]">
@@ -238,7 +268,7 @@ export function DeploymentTable({ items, mutatingId, connectingEndpointId = '', 
                                 </div>
                             )}
                             <div className="mt-3 border-t border-slate-800/60 pt-2">
-                                <RowActions item={item} busy={busy} onInspect={onInspect} onEdit={onEdit} onDelete={onDelete} onNavigate={onNavigate} />
+                                <RowActions item={item} busy={busy} onInspect={onInspect} onViewPodsLogs={onViewPodsLogs} onEdit={onEdit} onDelete={onDelete} onNavigate={onNavigate} />
                             </div>
                         </div>
                     );

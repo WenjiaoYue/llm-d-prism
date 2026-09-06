@@ -98,6 +98,56 @@ def test_hardware_summary_reports_usage_and_vram():
     assert hardware["vramUsagePercent"] is None
 
 
+def test_node_summary_with_gpus_validates_in_pydantic():
+    from llm_d_bench.cluster.models import KubernetesSummary
+
+    node = {
+        "name": "worker-1",
+        "version": "v1.28.0",
+        "osImage": "Ubuntu 22.04",
+        "ready": True,
+        "cpu": 16.0,
+        "cpuUsagePercent": 25.0,
+        "memoryBytes": 64 * 1024**3,
+        "memoryUsagePercent": 50.0,
+        "gpu": True,
+        "gpuCount": 2,
+        "gpuUsagePercent": 80.0,
+        "vramBytes": 96 * 1024**3,
+        "vramUsagePercent": 40.0,
+        "role": "worker",
+        "gpus": [
+            {
+                "id": "gpu-0",
+                "index": 0,
+                "name": "GPU #0",
+                "pciAddress": "0000:03:00.0",
+                "computeUsagePercent": 80.0,
+                "vramTotalBytes": 48 * 1024**3,
+                "vramUsedBytes": 20 * 1024**3,
+                "vramUsagePercent": 41.6,
+                "vramReadThroughputBytes": 10000,
+                "vramWriteThroughputBytes": 20000,
+                "vramTotalThroughputBytes": 30000,
+                "vramBandwidthPercent": 15.0,
+            }
+        ],
+    }
+    overview = {
+        "components": {
+            "intelDevicePlugin": {"installed": True, "ready": 1, "desired": 1, "status": "ready"},
+            "monitoring": {"installed": True, "ready": 5, "desired": 5, "status": "ready"},
+        },
+        "nodes": [node],
+        "namespaces": [],
+        "hardware": {},
+    }
+    parsed = KubernetesSummary.model_validate(overview)
+    assert len(parsed.nodes) == 1
+    assert parsed.nodes[0].gpus[0].pci_address == "0000:03:00.0"
+    assert parsed.nodes[0].gpus[0].vram_bandwidth_percent == 15.0
+
+
 def test_hardware_summary_prefers_prometheus_gpu_and_vram_metrics():
     hardware = service._hardware_summary(
         [{"name": "node-a", "cpu": 16, "memoryBytes": 64 * 1024**3, "gpuCount": 4, "gpu": True}],

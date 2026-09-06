@@ -113,6 +113,14 @@ class JsonDeploymentRunStore:
         path = self._execution_path(execution_id)
         return self._load(path, DeploymentExecution) if path.exists() else None
 
+    def list_executions(self) -> list[DeploymentExecution]:
+        executions = [
+            execution
+            for path in self._executions_dir.glob("*.json")
+            if (execution := self._load(path, DeploymentExecution)) is not None
+        ]
+        return sorted(executions, key=lambda item: (getattr(item, "created_at", ""), item.execution_id))
+
     def delete_execution(self, execution_id: str) -> None:
         """Remove one execution record without touching its sibling executions."""
         with self._lock:
