@@ -287,6 +287,10 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
     const [openingLink, setOpeningLink] = useState(null);
     const [linksError, setLinksError] = useState('');
     const [openMonitoringMenu, setOpenMonitoringMenu] = useState(null);
+    const [selectedNodeNames, setSelectedNodeNames] = useState(() => new Set());
+    const [maintenanceBusy, setMaintenanceBusy] = useState(false);
+    const [maintenanceError, setMaintenanceError] = useState('');
+    const [maintenanceConfirm, setMaintenanceConfirm] = useState(null);
 
     const loadClusters = async (preferredId) => {
         try {
@@ -327,6 +331,12 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
         poll();
         const interval = window.setInterval(poll, 5000);
         return () => { cancelled = true; window.clearInterval(interval); };
+    }, [selectedId]);
+
+    useEffect(() => {
+        setSelectedNodeNames(new Set());
+        setMaintenanceError('');
+        setMaintenanceConfirm(null);
     }, [selectedId]);
 
     useEffect(() => {
@@ -513,6 +523,53 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
     };
     const nodesReady = nodes.filter((node) => node.ready).length;
     const nodesTotal = nodes.length;
+    const workerNodes = nodes.filter((node) => node.role === 'worker');
+    const selectableWorkerNames = workerNodes.map((node) => node.name);
+    const selectedWorkerNodes = workerNodes.filter((node) => selectedNodeNames.has(node.name));
+    const allWorkersSelected = selectableWorkerNames.length > 0 && selectedWorkerNodes.length === selectableWorkerNames.length;
+    const toggleNodeSelected = (name) => {
+        setSelectedNodeNames((current) => {
+            const next = new Set(current);
+            if (next.has(name)) next.delete(name); else next.add(name);
+            return next;
+        });
+    };
+    const toggleAllWorkersSelected = () => {
+        setSelectedNodeNames((current) => (
+            current.size === selectableWorkerNames.length && selectableWorkerNames.every((name) => current.has(name))
+                ? new Set()
+                : new Set(selectableWorkerNames)
+        ));
+    };
+    const requestNodeMaintenance = (disabled) => {
+        if (!selectedWorkerNodes.length) return;
+        setMaintenanceError('');
+        setMaintenanceConfirm({ disabled, names: selectedWorkerNodes.map((node) => node.name) });
+    };
+    const confirmNodeMaintenance = async () => {
+        if (!maintenanceConfirm) return;
+        const { disabled, names } = maintenanceConfirm;
+        setMaintenanceBusy(true);
+        setMaintenanceError('');
+        try {
+            const payload = await request(
+                `/api/cluster/clusters/${encodeURIComponent(selectedId)}/nodes/${disabled ? 'cordon' : 'uncordon'}`,
+                { method: 'POST', body: JSON.stringify({ names }) },
+            );
+            const failures = (payload.items || []).filter((item) => !item.ok);
+            if (failures.length) {
+                setMaintenanceError(failures.map((item) => `${item.name}: ${item.error || 'failed'}`).join('; '));
+            }
+            setSelectedNodeNames(new Set());
+            const refreshed = await request(`/api/cluster/overview?clusterId=${encodeURIComponent(selectedId)}`);
+            setOverview(refreshed);
+        } catch (nextError) {
+            setMaintenanceError(nextError.message);
+        } finally {
+            setMaintenanceBusy(false);
+            setMaintenanceConfirm(null);
+        }
+    };
     const workersMetric = nodesTotal === 0
         ? { status: 'absent', label: 'No workers' }
         : nodesReady === nodesTotal
@@ -773,11 +830,35 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
 
                     <section className="relative overflow-hidden border border-slate-800/80 rounded-2xl bg-gradient-to-br from-slate-900/90 via-slate-900/50 to-slate-950/90 shadow-2xl backdrop-blur-xl">
                         <div className="relative p-6">
-                            <SectionLabel>{`Workers (${nodesTotal})`}</SectionLabel>
+                            <div className="flex flex-wrap items-center justify-between gap-3">
+                                <SectionLabel>{`Workers (${nodesTotal})`}</SectionLabel>
+                                {selectedWorkerNodes.length > 0 && (
+                                    <div className="flex flex-wrap items-center gap-2">
+                                        <span className="text-xs text-slate-400">{selectedWorkerNodes.length} selected</span>
+                                        <Button variant="sky" size="sm" onClick={() => requestNodeMaintenance(true)} disabled={maintenanceBusy}>
+                                            Enter maintenance mode
+                                        </Button>
+                                        <Button variant="sky" size="sm" onClick={() => requestNodeMaintenance(false)} disabled={maintenanceBusy}>
+                                            Exit maintenance mode
+                                        </Button>
+                                    </div>
+                                )}
+                            </div>
+                            {maintenanceError && <p className="mt-2 text-xs text-rose-300">{maintenanceError}</p>}
                             <div className="mt-2 overflow-x-auto rounded-xl border border-slate-800/60">
                                 <table className="w-full min-w-[56rem] text-left text-sm">
                                     <thead className="bg-slate-950/60 text-slate-400">
                                         <tr>
+                                            <th className="w-10 px-5 py-3">
+                                                <input
+                                                    type="checkbox"
+                                                    className="h-3.5 w-3.5 rounded border-slate-600 bg-slate-800 accent-cyan-500"
+                                                    checked={allWorkersSelected}
+                                                    onChange={toggleAllWorkersSelected}
+                                                    disabled={!selectableWorkerNames.length}
+                                                    aria-label="Select all worker nodes"
+                                                />
+                                            </th>
                                             <th className="px-5 py-3 text-[10px] font-semibold uppercase tracking-wider">Node</th>
                                             <th className="px-5 py-3 text-[10px] font-semibold uppercase tracking-wider">CPU</th>
                                             <th className="px-5 py-3 text-[10px] font-semibold uppercase tracking-wider">Memory</th>
@@ -789,16 +870,30 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
                                         {nodes.map((node) => {
                                             const isExpanded = expandedNodeName === node.name;
                                             const nodeGpus = getNodeGpus(node);
+                                            const isMaintenance = Boolean(node.schedulingDisabled);
                                             return (
                                                 <Fragment key={node.name}>
                                                     <tr
-                                                        onClick={() => setExpandedNodeName(isExpanded ? null : node.name)}
-                                                        className={`cursor-pointer transition-colors ${
+                                                        className={`transition-colors ${
                                                             isExpanded ? 'bg-slate-800/80' : 'hover:bg-slate-800/40'
                                                         }`}
-                                                        title="Click to expand/collapse GPU details"
                                                     >
-                                                        <td className="px-5 py-3 font-mono text-xs text-slate-200">
+                                                        <td className="w-10 px-5 py-3" onClick={(event) => event.stopPropagation()}>
+                                                            {node.role === 'worker' && (
+                                                                <input
+                                                                    type="checkbox"
+                                                                    className="h-3.5 w-3.5 rounded border-slate-600 bg-slate-800 accent-cyan-500"
+                                                                    checked={selectedNodeNames.has(node.name)}
+                                                                    onChange={() => toggleNodeSelected(node.name)}
+                                                                    aria-label={`Select ${node.name}`}
+                                                                />
+                                                            )}
+                                                        </td>
+                                                        <td
+                                                            className="px-5 py-3 font-mono text-xs text-slate-200 cursor-pointer"
+                                                            onClick={() => setExpandedNodeName(isExpanded ? null : node.name)}
+                                                            title="Click to expand/collapse GPU details"
+                                                        >
                                                             <span className="inline-flex items-center gap-2">
                                                                 {isExpanded ? (
                                                                     <ChevronUp size={14} className="text-cyan-400 shrink-0" />
@@ -811,16 +906,22 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
                                                                     aria-label={node.ready ? 'Ready' : 'Not ready'}
                                                                 />
                                                                 {node.name}
+                                                                {isMaintenance && (
+                                                                    <span className="rounded-full border border-amber-400/40 bg-amber-400/10 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-amber-300">
+                                                                        Maintenance
+                                                                    </span>
+                                                                )}
                                                             </span>
                                                         </td>
-                                                        <td className="px-5 py-3"><UtilizationBar capacity={`${formatCores(node.cpu)} cores`} value={node.cpuUsagePercent} /></td>
-                                                        <td className="px-5 py-3"><UtilizationBar capacity={formatBytes(node.memoryBytes)} value={node.memoryUsagePercent} /></td>
-                                                        <td className="px-5 py-3"><UtilizationBar capacity={node.gpu ? `${node.gpuCount || 0} GPU` : '—'} value={node.gpuUsagePercent} /></td>
-                                                        <td className="px-5 py-3"><UtilizationBar capacity={formatBytes(node.vramBytes)} value={node.vramUsagePercent} /></td>
+                                                        <td className="px-5 py-3" onClick={() => setExpandedNodeName(isExpanded ? null : node.name)}><UtilizationBar capacity={`${formatCores(node.cpu)} cores`} value={node.cpuUsagePercent} /></td>
+                                                        <td className="px-5 py-3" onClick={() => setExpandedNodeName(isExpanded ? null : node.name)}><UtilizationBar capacity={formatBytes(node.memoryBytes)} value={node.memoryUsagePercent} /></td>
+                                                        <td className="px-5 py-3" onClick={() => setExpandedNodeName(isExpanded ? null : node.name)}><UtilizationBar capacity={node.gpu ? `${node.gpuCount || 0} GPU` : '—'} value={node.gpuUsagePercent} /></td>
+                                                        <td className="px-5 py-3" onClick={() => setExpandedNodeName(isExpanded ? null : node.name)}><UtilizationBar capacity={formatBytes(node.vramBytes)} value={node.vramUsagePercent} /></td>
                                                     </tr>
                                                     {isExpanded && (
                                                         <tr className="bg-slate-950/90 border-t border-b border-cyan-500/30">
-                                                            <td colSpan={5} className="p-4">
+                                                            <td colSpan={6} className="p-4">
+
                                                                 <div className="rounded-xl border border-slate-700/80 bg-slate-900/90 p-4 space-y-4">
                                                                     <div className="flex items-center justify-between pb-2.5 border-b border-slate-800">
                                                                         <div className="flex items-center gap-2">
@@ -1225,6 +1326,30 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
                         Its kubeconfig and metadata will be permanently removed.
                     </p>
                     {deleteError && <p role="alert" className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-sm text-rose-400">{deleteError}</p>}
+                </div>
+            </Modal>
+
+            <Modal
+                isOpen={!!maintenanceConfirm}
+                onClose={() => !maintenanceBusy && setMaintenanceConfirm(null)}
+                title={maintenanceConfirm?.disabled ? 'Enter maintenance mode' : 'Exit maintenance mode'}
+                size="sm"
+                footer={<>
+                    <Button variant="secondary" onClick={() => setMaintenanceConfirm(null)} disabled={maintenanceBusy}>Cancel</Button>
+                    <Button variant={maintenanceConfirm?.disabled ? 'danger' : 'primary'} onClick={confirmNodeMaintenance} isLoading={maintenanceBusy}>
+                        {maintenanceConfirm?.disabled ? 'Cordon nodes' : 'Uncordon nodes'}
+                    </Button>
+                </>}
+            >
+                <div className="space-y-3">
+                    <p className="text-sm text-slate-300">
+                        {maintenanceConfirm?.disabled
+                            ? 'The following worker nodes will stop receiving new Pods. Pods already running on them keep running until they finish or are rescheduled manually.'
+                            : 'The following worker nodes will become schedulable again and may receive new Pods.'}
+                    </p>
+                    <ul className="max-h-32 overflow-y-auto rounded-lg border border-slate-800 bg-slate-950/60 p-2 font-mono text-xs text-slate-200">
+                        {(maintenanceConfirm?.names || []).map((name) => <li key={name}>{name}</li>)}
+                    </ul>
                 </div>
             </Modal>
         </ModulePage>

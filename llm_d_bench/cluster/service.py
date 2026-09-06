@@ -50,6 +50,45 @@ async def cluster_is_ready(cluster: registry.Cluster) -> bool:
     return result.returncode == 0 and "ok" in (result.stdout or "").lower()
 
 
+async def set_node_maintenance(
+    cluster: registry.Cluster, names: list[str], *, disabled: bool
+) -> list[dict[str, Any]]:
+    """Cordon (``disabled=True``) or uncordon (``disabled=False``) worker nodes.
+
+    Cordoning only flips ``spec.unschedulable``, which stops the scheduler
+    from placing *new* Pods on the node; it deliberately does not evict Pods
+    already running there (that would be ``kubectl drain``, a separate and
+    more disruptive operation not requested here). Control-plane nodes are
+    rejected without touching the cluster, matching the worker-only
+    restriction enforced in the UI.
+    """
+    nodes_result = await run_kubectl(["get", "nodes", "-o", "json"], cluster_id=cluster.id, timeout=30)
+    nodes = json_output(nodes_result, "kubectl get nodes").get("items") or []
+    roles = {summary["name"]: summary["role"] for summary in (_node_summary(node) for node in nodes)}
+
+    async def _apply(name: str) -> dict[str, Any]:
+        if name not in roles:
+            return {"name": name, "ok": False, "error": f"Node '{name}' was not found in this cluster"}
+        if roles[name] != "worker":
+            return {
+                "name": name,
+                "ok": False,
+                "error": f"Node '{name}' is a control-plane node and cannot be put into maintenance mode",
+            }
+        verb = "cordon" if disabled else "uncordon"
+        try:
+            result = await run_kubectl([verb, name], cluster_id=cluster.id, timeout=15)
+        except FileNotFoundError as error:
+            return {"name": name, "ok": False, "error": str(error)}
+        except TimeoutError as error:
+            return {"name": name, "ok": False, "error": str(error)}
+        if result.returncode != 0:
+            return {"name": name, "ok": False, "error": (result.stderr or result.stdout or f"kubectl {verb} failed").strip()}
+        return {"name": name, "ok": True, "schedulingDisabled": disabled}
+
+    return list(await asyncio.gather(*(_apply(name) for name in names)))
+
+
 async def list_model_secrets(cluster: registry.Cluster) -> list[dict[str, str]]:
     """List external Secret coordinates containing HF_TOKEN without exposing values."""
     result = await run_kubectl(["get", "secrets", "-A", "-o", "json"], cluster_id=cluster.id, timeout=30)
@@ -887,6 +926,10 @@ def _node_summary(node: dict[str, Any], resource_slice_counts: dict[str, int] | 
         "version": str(node_info.get("kubeletVersion") or "unknown"),
         "osImage": str(node_info.get("osImage") or "unknown"),
         "ready": any(condition.get("type") == "Ready" and condition.get("status") == "True" for condition in conditions),
+        # `spec.unschedulable` is the field `kubectl cordon`/`kubectl uncordon`
+        # toggle; surfaced so the UI can show a "Maintenance" state distinct
+        # from Ready/Not Ready.
+        "schedulingDisabled": bool((node.get("spec") or {}).get("unschedulable", False)),
         "cpu": _cpu_cores(capacity.get("cpu")),
         "memoryBytes": _memory_bytes(capacity.get("memory")),
         "gpu": gpu_label or gpu_count > 0,

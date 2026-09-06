@@ -14,6 +14,62 @@ def _claim(*results: dict) -> dict:
     return {"status": {"allocation": {"devices": {"results": list(results)}}}}
 
 
+def test_node_summary_reports_scheduling_disabled_from_spec_unschedulable():
+    cordoned = {
+        "metadata": {"name": "worker-1", "labels": {}},
+        "spec": {"unschedulable": True},
+        "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+    }
+    schedulable = {
+        "metadata": {"name": "worker-2", "labels": {}},
+        "spec": {},
+        "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+    }
+
+    assert service._node_summary(cordoned)["schedulingDisabled"] is True
+    assert service._node_summary(schedulable)["schedulingDisabled"] is False
+
+
+@pytest.mark.asyncio
+async def test_set_node_maintenance_cordons_worker_but_rejects_control_plane(monkeypatch):
+    nodes_payload = {
+        "items": [
+            {
+                "metadata": {"name": "worker-1", "labels": {}},
+                "spec": {"taints": []},
+                "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+            },
+            {
+                "metadata": {"name": "cp-1", "labels": {"node-role.kubernetes.io/control-plane": ""}},
+                "spec": {"taints": [{"key": "node-role.kubernetes.io/control-plane", "effect": "NoSchedule"}]},
+                "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+            },
+        ]
+    }
+
+    calls: list[list[str]] = []
+
+    async def fake_kubectl(command, *_args, **_kwargs):
+        if command[:2] == ["get", "nodes"]:
+            return CommandResult(("kubectl",), 0, json.dumps(nodes_payload), "")
+        calls.append(command)
+        return CommandResult(("kubectl",), 0, "node/worker-1 cordoned", "")
+
+    monkeypatch.setattr(service, "run_kubectl", fake_kubectl)
+
+    results = await service.set_node_maintenance(
+        SimpleNamespace(id="cluster"), ["worker-1", "cp-1", "missing-node"], disabled=True
+    )
+
+    by_name = {item["name"]: item for item in results}
+    assert by_name["worker-1"]["ok"] is True
+    assert by_name["worker-1"]["schedulingDisabled"] is True
+    assert by_name["cp-1"]["ok"] is False
+    assert "control-plane" in by_name["cp-1"]["error"]
+    assert by_name["missing-node"]["ok"] is False
+    assert calls == [["cordon", "worker-1"]]
+
+
 def test_active_gpu_allocations_ignore_admin_access_monitoring_claims():
     claims = [
         _claim(

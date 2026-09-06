@@ -29,6 +29,24 @@ class ClusterSessionResponse(StrictModel):
     session_id: str = Field(alias="sessionId")
 
 
+# --- Node maintenance (cordon/uncordon) DTOs ---
+
+
+class NodeMaintenanceRequest(StrictModel):
+    names: list[str] = Field(min_length=1, max_length=256)
+
+
+class NodeMaintenanceResult(StrictModel):
+    name: str
+    ok: bool
+    scheduling_disabled: bool | None = Field(default=None, alias="schedulingDisabled")
+    error: str | None = None
+
+
+class NodeMaintenanceResponse(StrictModel):
+    items: list[NodeMaintenanceResult] = Field(default_factory=list)
+
+
 class CreateClusterResponse(StrictModel):
     cluster: ClusterRecord
     session_id: str | None = Field(default=None, alias="sessionId")
@@ -69,6 +87,7 @@ class NodeSummary(StrictModel):
     version: str
     os_image: str = Field(alias="osImage")
     ready: bool
+    scheduling_disabled: bool = Field(default=False, alias="schedulingDisabled")
     cpu: float = 0.0
     cpu_usage_percent: float | None = Field(default=None, alias="cpuUsagePercent")
     memory_bytes: int = Field(default=0, alias="memoryBytes")

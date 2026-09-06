@@ -16,6 +16,8 @@ from llm_d_bench.cluster.models import (
     ClustersResponse,
     CreateClusterResponse,
     KubernetesSummary,
+    NodeMaintenanceRequest,
+    NodeMaintenanceResponse,
     OverviewResponse,
 )
 
@@ -110,6 +112,37 @@ async def model_secrets(
         "hostManagedAvailable": (Path.home() / ".cache" / "huggingface" / "token").is_file(),
         "items": await service.list_model_secrets(cluster),
     }
+
+
+async def _apply_node_maintenance(
+    cluster_id: str, payload: NodeMaintenanceRequest, *, disabled: bool
+) -> NodeMaintenanceResponse:
+    cluster = registry.require_cluster(cluster_id)
+    try:
+        items = await service.set_node_maintenance(cluster, payload.names, disabled=disabled)
+    except ClusterOverviewError:
+        raise
+    except FileNotFoundError as error:
+        raise ClusterOverviewError(str(error), status_code=503, code="kubectl_unavailable") from error
+    except TimeoutError as error:
+        raise ClusterOverviewError(str(error), status_code=504, code="kubectl_timeout") from error
+    return NodeMaintenanceResponse(items=items)
+
+
+@router.post("/clusters/{cluster_id}/nodes/cordon", response_model=NodeMaintenanceResponse)
+async def cordon_nodes(cluster_id: str, payload: NodeMaintenanceRequest) -> NodeMaintenanceResponse:
+    """Enter maintenance mode: mark the given worker nodes unschedulable.
+
+    This only stops *new* Pods from being scheduled onto these nodes; Pods
+    already running there keep running (no eviction/drain is performed).
+    """
+    return await _apply_node_maintenance(cluster_id, payload, disabled=True)
+
+
+@router.post("/clusters/{cluster_id}/nodes/uncordon", response_model=NodeMaintenanceResponse)
+async def uncordon_nodes(cluster_id: str, payload: NodeMaintenanceRequest) -> NodeMaintenanceResponse:
+    """Exit maintenance mode: mark the given worker nodes schedulable again."""
+    return await _apply_node_maintenance(cluster_id, payload, disabled=False)
 
 
 @legacy_router.get("/sessions/{session_id}")
