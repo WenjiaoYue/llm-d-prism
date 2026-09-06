@@ -13,6 +13,7 @@ from typing import Any, ClassVar
 from urllib.parse import urlparse
 
 from ..errors import SimulationConfigurationError, SimulationError
+from ..incluster import execute_command_in_pod, resolve_incluster_target
 from ..models import (
     ArtifactRecord,
     BackendAvailability,
@@ -434,6 +435,16 @@ class Backend(ABC):
 
 
 class CommandBackend(Backend):
+    #: Bare command name (e.g. ``"aiperf"``) if this backend can be installed
+    #: on demand *inside* an in-cluster simulation pod via ``pip install``.
+    #: When set, in-cluster runs skip host-side installation/availability
+    #: checks entirely (the host never needs the tool) and the pod-side
+    #: bootstrap in :mod:`llm_d_bench.simulation.incluster` installs it by
+    #: name. Backends that require a host toolchain to build (e.g.
+    #: trace-replayer via cargo) leave this ``None`` and keep relying on the
+    #: host-built artifact being staged into the pod.
+    pip_installable_in_pod: ClassVar[str | None] = None
+
     @property
     @abstractmethod
     def executable(self) -> str: ...
@@ -458,10 +469,29 @@ class CommandBackend(Backend):
     async def run(self, task: SimulationTask, context: RunContext) -> SimulationResult:
         context.progress(0, "Preparing simulation")
         await self.validate(task)
-        executable = await self.prepare_executable(context)
-        availability = executable_availability(executable)
-        if not availability.available:
-            raise SimulationConfigurationError(availability.unavailable_reason or "Backend unavailable")
+        incluster_target = resolve_incluster_target(task)
+        if task.endpoint_mode == "deployment" and incluster_target is None:
+            # Deployment-bound tasks must always run from inside an in-cluster
+            # test pod so traffic is load-balanced across every replica the
+            # same way real clients see it; there is no host-side fallback
+            # ("local endpoint") execution path anymore. Reaching this means
+            # the deployment's namespace/cluster could not be resolved.
+            raise SimulationConfigurationError(
+                "Deployment-bound simulation tasks require an in-cluster test pod, but the "
+                "target deployment's namespace/cluster could not be resolved."
+            )
+        detected_version: str | None = None
+        if incluster_target is not None and self.pip_installable_in_pod:
+            # The tool is installed on demand inside the pod; the host
+            # never needs it, so skip the host-side install/probe and just
+            # use the bare command name for logging and pod execution.
+            executable = self.pip_installable_in_pod
+        else:
+            executable = await self.prepare_executable(context)
+            availability = executable_availability(executable)
+            if not availability.available:
+                raise SimulationConfigurationError(availability.unavailable_reason or "Backend unavailable")
+            detected_version = availability.version
         command = await self.command(task)
         trace = task.prompt.trace
         if trace.end_seconds is not None:
@@ -479,17 +509,33 @@ class CommandBackend(Backend):
         context.log(f"Command: {command_for_log(executable, command.args)}")
         expected_requests = await asyncio.to_thread(self.expected_request_count, task)
         context.progress(0, "Starting simulation backend")
-        result = await execute_command(
-            executable,
-            command.args,
-            Path(task.task_dir) / "artifacts" / self.name,
-            command.timeout_seconds,
-            context,
-            progress_request_counts=lambda: (self.completed_request_count(task), expected_requests),
-            tolerate_timeout=self.tolerate_timeout,
-        )
+        artifact_dir = Path(task.task_dir) / "artifacts" / self.name
+        if incluster_target is not None:
+            namespace, cluster_id = incluster_target
+            result = await execute_command_in_pod(
+                namespace=namespace,
+                cluster_id=cluster_id,
+                task_dir=Path(task.task_dir),
+                executable=executable,
+                args=command.args,
+                artifact_dir=artifact_dir,
+                timeout_seconds=command.timeout_seconds,
+                context=context,
+                progress_request_counts=lambda: (self.completed_request_count(task), expected_requests),
+                tolerate_timeout=self.tolerate_timeout,
+            )
+        else:
+            result = await execute_command(
+                executable,
+                command.args,
+                artifact_dir,
+                command.timeout_seconds,
+                context,
+                progress_request_counts=lambda: (self.completed_request_count(task), expected_requests),
+                tolerate_timeout=self.tolerate_timeout,
+            )
         context.progress(99, "Processing simulation results")
-        parsed = await self.parse(task, result, self.backend_version(availability.version))
+        parsed = await self.parse(task, result, self.backend_version(detected_version))
         context.progress(99, "Finalizing simulation results")
         return parsed
 

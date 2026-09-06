@@ -34,6 +34,11 @@ class RunContext:
     log: Callable[[str], None]
     progress: Callable[[float, str], None]
     process: asyncio.subprocess.Process | None = None
+    # Called (at most once) the moment the backend tool is confirmed staged/
+    # installed and the real benchmark command starts running, so callers can
+    # anchor an elapsed-time clock to "tool ready" rather than "task picked
+    # up" (which also covers pod launch/data staging/on-demand tool install).
+    on_ready: Callable[[], None] | None = None
 
 
 def executable_availability(executable: str) -> BackendAvailability:
@@ -100,6 +105,11 @@ async def execute_command(
         except OSError as error:
             raise SimulationExecutionError(str(error)) from error
         context.process = process
+        # Host-mode execution has no in-process install/staging step (the
+        # backend's ``prepare_executable`` already finished before this is
+        # called), so the tool is ready the instant the process is spawned.
+        if context.on_ready is not None:
+            context.on_ready()
         assert process.stdout is not None and process.stderr is not None
         stdout_task = asyncio.create_task(_copy_stream(process.stdout, stdout, context.log))
         stderr_task = asyncio.create_task(_copy_stream(process.stderr, stderr, context.log))

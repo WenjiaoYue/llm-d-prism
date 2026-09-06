@@ -46,6 +46,11 @@ class KubernetesGuideAdapter(GuideAdapter):
     def discover(self) -> GuideDefinition:
         return self._definition
 
+    def register_restored_namespace(self, namespace: str) -> None:
+        register = getattr(self._command_runner, "register_restored_namespace", None)
+        if callable(register):
+            register(namespace)
+
     def validate_inputs(
         self,
         definition: GuideDefinition,

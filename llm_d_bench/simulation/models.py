@@ -230,6 +230,7 @@ class SimulationTask(BaseModel):
     error_message: str | None = None
     created_at: str
     started_at: str | None = None
+    execution_started_at: str | None = None
     completed_at: str | None = None
     owner_pid: int | None = None
     owner_instance_id: str | None = None
@@ -242,7 +243,7 @@ class SimulationTask(BaseModel):
             raise ValueError("task id must be 8 lowercase hexadecimal characters")
         return value
 
-    @field_validator("created_at", "started_at", "completed_at")
+    @field_validator("created_at", "started_at", "execution_started_at", "completed_at")
     @classmethod
     def validate_timestamp(cls, value: str | None) -> str | None:
         if value is not None:

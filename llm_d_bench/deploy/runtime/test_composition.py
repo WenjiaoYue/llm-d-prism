@@ -125,11 +125,18 @@ def test_registered_guide_allows_idempotent_namespace_cleanup(tmp_path: Path):
         timeout_seconds=30,
         rendered_overlay_root=tmp_path,
     )
-    runner._kubectl.register_restored_namespace(namespace)
+    runner.register_restored_namespace(namespace)
 
     runner._validate_kustomize([
         "kubectl", "delete", "namespace", namespace,
         "--wait=false", "--ignore-not-found=true",
+    ])
+    runner._validate_kustomize([
+        "kubectl", "delete", "namespace", namespace,
+        "--ignore-not-found=true",
+    ])
+    runner._validate_kustomize([
+        "kubectl", "delete", "namespace", namespace,
     ])
 
 

@@ -42,6 +42,11 @@ class PdDisaggregationAdapter:
     def discover(self):
         return self._definition
 
+    def register_restored_namespace(self, namespace: str) -> None:
+        register = getattr(self._runner, "register_restored_namespace", None)
+        if callable(register):
+            register(namespace)
+
     def validate_inputs(self, definition, cluster_snapshot, overrides):
         try:
             parameters = self._parameters(overrides)

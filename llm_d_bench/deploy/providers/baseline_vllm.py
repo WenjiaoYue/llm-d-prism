@@ -264,7 +264,10 @@ class BaselineVllmAdapter:
             "enableServiceLinks": False,
             "containers": [{
                 "name": "modelserver", "image": parameters["image"], "command": ["vllm", "serve"], "args": args,
-                "env": environment, "ports": [{"containerPort": 8000}],
+                # Named "modelserver" to match the PodMonitor's named-port
+                # selector (see monitoring/deployment/service.py); an unnamed
+                # port cannot be scraped by that PodMonitor at all.
+                "env": environment, "ports": [{"name": "modelserver", "containerPort": 8000}],
                 "resources": {"claims": [{"name": claim_name}]},
                 "readinessProbe": {"httpGet": {"path": "/health", "port": 8000}, "periodSeconds": 5, "failureThreshold": 360},
             }],

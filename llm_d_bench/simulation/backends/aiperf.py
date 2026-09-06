@@ -116,6 +116,9 @@ class AIPerfBackend(CommandBackend):
     name = "aiperf"
     display_name = "AIPerf"
     VERSION = "0.12.0"
+    # aiperf is a pure Python PyPI package, so an in-cluster simulation pod
+    # can ``pip install`` it itself — the host does not need it at all.
+    pip_installable_in_pod = "aiperf"
     _install_lock = asyncio.Lock()
     trace_formats: ClassVar[list[str]] = [
         "mooncake_trace",

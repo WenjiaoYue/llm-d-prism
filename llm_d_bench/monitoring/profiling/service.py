@@ -401,7 +401,7 @@ async def _role_queries(
         name = instance_names[0] if instance_names else "epp"
         return {name: {key: _scalar(result) for key, result in zip(keys, results)}}
 
-    pod_re = "|".join(instance_names)
+    pod_re = "|".join(_re2_escape(pod) for pod in instance_names)
     matcher = f'{{namespace="{namespace}", pod=~"{pod_re}"}}'
     promqls = {
         "request_rate": (
