@@ -1083,6 +1083,17 @@ export default function SimulationDashboard({ onToggleMobileNav, embedded = fals
         () => backends.find((item) => (item.name || item.id || item.value) === form.backend),
         [backends, form.backend]
     );
+    const selectedEndpointDeployment = useMemo(
+        () => endpointDeployments.find((deployment) => deployment.execution_id === form.endpointDeployment),
+        [endpointDeployments, form.endpointDeployment]
+    );
+    const incompatibleDeploymentGuideError = (
+        form.endpointMode === 'deployment'
+        && selectedEndpointDeployment?.guide
+        && (selectedBackend?.capabilities?.incompatible_deployment_guides || []).includes(selectedEndpointDeployment.guide)
+    )
+        ? `${selectedBackend?.display_name || displayName(form.backend)} does not support the "${selectedEndpointDeployment.guide}" deployment guide. Choose a different backend or target a different deployment.`
+        : '';
     const traceFormatCapabilities = (
         selectedBackend?.capabilities?.trace_format_capabilities?.[form.traceFormat] || {}
     );
@@ -1379,6 +1390,7 @@ export default function SimulationDashboard({ onToggleMobileNav, embedded = fals
                 }
             }
             if (!form.modelName.trim()) next.push('Model name is required.');
+            if (incompatibleDeploymentGuideError) next.push(incompatibleDeploymentGuideError);
             if (form.backend === 'aiperf') {
                 aiperfAdvancedOptions.forEach((option) => {
                     const value = form[AIPERF_OPTION_FORM_KEYS[option.name]];

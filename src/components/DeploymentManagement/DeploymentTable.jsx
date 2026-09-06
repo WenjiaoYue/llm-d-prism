@@ -1,27 +1,35 @@
-import { useState } from 'react';
-import { Check, Copy, FileText, Info, Loader2, Pencil, Trash2 } from 'lucide-react';
+import { Fragment, useEffect, useRef, useState } from 'react';
+import { Check, ChevronDown, ChevronRight, Copy, FileText, Info, Loader2, Pencil, Trash2 } from 'lucide-react';
 import {
-    deletionBlockedReason,
     deploymentInternalEndpoint,
     deploymentKind,
     deploymentLocalEndpoint,
     deploymentTitle,
+    effectiveStatusGroup,
+    effectiveStatusLabel,
     shortId,
-    statusDotClass,
+    statusDotClassForGroup,
     statusGroup,
-    statusLabel,
-    statusTone,
 } from './deploymentPresentation';
+import { getDeploymentExecutionPods } from '../OptimizationWorkspace/remoteDeployBackend';
 import { DeploymentMonitoringButton } from './DeploymentMonitoringButton';
+import { PodStatusBadge } from './PodStatusBadge';
 
-function StatusDot({ status }) {
-    return (
-        <span
-            className={`h-1.5 w-1.5 shrink-0 rounded-full motion-safe:animate-pulse [animation-duration:2.4s] ${statusDotClass(status)}`}
-            title={statusLabel(status)}
-            aria-label={statusLabel(status)}
-        />
-    );
+const PODS_POLL_INTERVAL_MS = 5000;
+
+function StatusDot({ item, pods }) {
+    if (item) {
+        const group = effectiveStatusGroup(item, pods);
+        const label = effectiveStatusLabel(item, pods);
+        return (
+            <span
+                className={`h-1.5 w-1.5 shrink-0 rounded-full motion-safe:animate-pulse [animation-duration:2.4s] ${statusDotClassForGroup(group)}`}
+                title={label}
+                aria-label={label}
+            />
+        );
+    }
+    return null;
 }
 
 function CopyButton({ value, copied, onCopy }) {
@@ -71,7 +79,6 @@ function LocalEndpointCell({ item, connecting, copiedEndpoint, onCopy, onConnect
 }
 
 function RowActions({ item, busy, onInspect, onViewPodsLogs, onEdit, onDelete, onNavigate }) {
-    const blocked = deletionBlockedReason(item);
     const name = deploymentTitle(item);
     const isInProgress = statusGroup(item.status) === 'In progress';
     return (
@@ -116,9 +123,9 @@ function RowActions({ item, busy, onInspect, onViewPodsLogs, onEdit, onDelete, o
                 {!item.pending && <button
                     type="button"
                     onClick={() => onDelete(item)}
-                    disabled={busy || Boolean(blocked)}
+                    disabled={busy}
                     aria-label={`Delete ${name}`}
-                    title={blocked || 'Delete deployment'}
+                    title="Delete deployment"
                     className="rounded-lg p-1.5 text-slate-400 transition hover:bg-rose-500/10 hover:text-rose-300 disabled:opacity-40"
                 >
                     <Trash2 size={14} />
@@ -128,8 +135,75 @@ function RowActions({ item, busy, onInspect, onViewPodsLogs, onEdit, onDelete, o
     );
 }
 
+function PodsExpandPanel({ pods, loading, error }) {
+    if (loading && pods === undefined) {
+        return (
+            <div className="flex items-center gap-2 px-4 py-3 text-[11px] text-slate-500">
+                <Loader2 size={12} className="animate-spin" aria-hidden="true" /> Loading pods…
+            </div>
+        );
+    }
+    const list = pods || [];
+    return (
+        <div className="px-4 py-3">
+            {error && <p className="mb-2 text-[11px] text-rose-300">{error}</p>}
+            {list.length === 0 ? (
+                <p className="text-[11px] text-slate-500">No pods found in namespace.</p>
+            ) : (
+                <table className="w-full min-w-[40rem] border-collapse text-left text-[11px]">
+                    <thead className="text-slate-500">
+                        <tr>
+                            <th scope="col" className="py-1 pr-3 font-medium">Pod</th>
+                            <th scope="col" className="py-1 pr-3 font-medium">Status</th>
+                            <th scope="col" className="py-1 pr-3 font-medium">Restarts</th>
+                            <th scope="col" className="py-1 pr-3 font-medium">Node</th>
+                            <th scope="col" className="py-1 pr-3 font-medium">Pod IP</th>
+                        </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800/40">
+                        {list.map((pod) => (
+                            <tr key={pod.name}>
+                                <td className="py-1 pr-3 font-mono text-slate-300">{pod.name}</td>
+                                <td className="py-1 pr-3">
+                                    <div className="flex items-center gap-1.5 text-slate-300">
+                                        <PodStatusBadge phase={pod.phase} reason={pod.status_reason} ready={pod.ready} />
+                                        <span>{pod.status_reason || pod.phase || 'Unknown'}</span>
+                                    </div>
+                                </td>
+                                <td className="py-1 pr-3 text-slate-400">{pod.restarts ?? 0}</td>
+                                <td className="py-1 pr-3 text-slate-400">{pod.node_name || '—'}</td>
+                                <td className="py-1 pr-3 font-mono text-slate-500">{pod.pod_ip || '—'}</td>
+                            </tr>
+                        ))}
+                    </tbody>
+                </table>
+            )}
+        </div>
+    );
+}
+
+function ExpandToggle({ expanded, onToggle, name }) {
+    return (
+        <button
+            type="button"
+            onClick={onToggle}
+            aria-expanded={expanded}
+            aria-label={expanded ? `Hide pods for ${name}` : `Show pods for ${name}`}
+            title={expanded ? 'Hide pods' : 'Show pods'}
+            className="shrink-0 rounded p-0.5 text-slate-500 transition hover:bg-slate-800/70 hover:text-slate-200"
+        >
+            {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+        </button>
+    );
+}
+
 export function DeploymentTable({ items, mutatingId, connectingEndpointId = '', clusterNameById = {}, onInspect, onViewPodsLogs, onEdit, onDelete, onNavigate, onConnectLocalEndpoint }) {
     const [copiedEndpoint, setCopiedEndpoint] = useState('');
+    const [expandedId, setExpandedId] = useState('');
+    const [podsById, setPodsById] = useState({});
+    const [podsLoadingId, setPodsLoadingId] = useState('');
+    const [podsErrorById, setPodsErrorById] = useState({});
+    const pollTimerRef = useRef(null);
 
     const copyEndpoint = async (value) => {
         if (!value) return;
@@ -141,6 +215,39 @@ export function DeploymentTable({ items, mutatingId, connectingEndpointId = '', 
             // Clipboard access can be denied by the browser; silently ignore.
         }
     };
+
+    const fetchPodsFor = async (executionId, silent = false) => {
+        if (!executionId) return;
+        if (!silent) setPodsLoadingId(executionId);
+        try {
+            const data = await getDeploymentExecutionPods(executionId);
+            const list = Array.isArray(data?.pods) ? data.pods : [];
+            setPodsById((current) => ({ ...current, [executionId]: list }));
+            setPodsErrorById((current) => ({ ...current, [executionId]: data?.error || '' }));
+        } catch (err) {
+            setPodsErrorById((current) => ({ ...current, [executionId]: err.message || 'Failed to fetch pods' }));
+        } finally {
+            if (!silent) setPodsLoadingId((current) => (current === executionId ? '' : current));
+        }
+    };
+
+    const toggleExpand = (executionId) => {
+        setExpandedId((current) => {
+            const next = current === executionId ? '' : executionId;
+            if (next) fetchPodsFor(next);
+            return next;
+        });
+    };
+
+    // Keep the expanded row's pod list live while it's open; pause entirely
+    // once collapsed so we don't poll pods for every deployment on the page.
+    useEffect(() => {
+        if (pollTimerRef.current) clearInterval(pollTimerRef.current);
+        if (!expandedId) return undefined;
+        pollTimerRef.current = setInterval(() => fetchPodsFor(expandedId, true), PODS_POLL_INTERVAL_MS);
+        return () => clearInterval(pollTimerRef.current);
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [expandedId]);
 
     return (
         <>
@@ -159,19 +266,24 @@ export function DeploymentTable({ items, mutatingId, connectingEndpointId = '', 
                         </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-800/70">
-                        {items.map((item) => {
+        {items.map((item) => {
                             const internalEndpoint = deploymentInternalEndpoint(item);
                             const busy = mutatingId === item.execution_id;
                             const connecting = connectingEndpointId === item.execution_id;
+                            const expanded = expandedId === item.execution_id;
+                            const pods = podsById[item.execution_id];
                             return (
+                                <Fragment key={item.execution_id}>
                                 <tr
-                                    key={item.execution_id}
                                     aria-busy={busy}
                                     className="align-top transition-colors hover:bg-slate-800/40"
                                 >
                                     <td className="max-w-[260px] px-4 py-3">
                                         <div className="flex flex-wrap items-center gap-1.5">
-                                            <StatusDot status={item.status} />
+                                            {!item.pending && (
+                                                <ExpandToggle expanded={expanded} onToggle={() => toggleExpand(item.execution_id)} name={deploymentTitle(item)} />
+                                            )}
+                                            <StatusDot item={item} pods={pods} />
                                             <span className="truncate font-semibold text-slate-100" title={deploymentTitle(item)}>
                                                 {deploymentTitle(item)}
                                             </span>
@@ -209,6 +321,18 @@ export function DeploymentTable({ items, mutatingId, connectingEndpointId = '', 
                                         <RowActions item={item} busy={busy} onInspect={onInspect} onViewPodsLogs={onViewPodsLogs} onEdit={onEdit} onDelete={onDelete} onNavigate={onNavigate} />
                                     </td>
                                 </tr>
+                                {expanded && (
+                                    <tr className="bg-slate-950/50">
+                                        <td colSpan={7} className="border-t border-slate-800/60 p-0">
+                                            <PodsExpandPanel
+                                                pods={pods}
+                                                loading={podsLoadingId === item.execution_id}
+                                                error={podsErrorById[item.execution_id]}
+                                            />
+                                        </td>
+                                    </tr>
+                                )}
+                                </Fragment>
                             );
                         })}
                     </tbody>
@@ -222,6 +346,8 @@ export function DeploymentTable({ items, mutatingId, connectingEndpointId = '', 
                     const internalEndpoint = deploymentInternalEndpoint(item);
                     const localEndpoint = deploymentLocalEndpoint(item);
                     const connecting = connectingEndpointId === item.execution_id;
+                    const expanded = expandedId === item.execution_id;
+                    const pods = podsById[item.execution_id];
                     return (
                         <div
                             key={item.execution_id}
@@ -231,7 +357,10 @@ export function DeploymentTable({ items, mutatingId, connectingEndpointId = '', 
                             <div className="flex items-start justify-between gap-2">
                                 <div className="min-w-0">
                                     <div className="flex flex-wrap items-center gap-2">
-                                        <StatusDot status={item.status} />
+                                        {!item.pending && (
+                                            <ExpandToggle expanded={expanded} onToggle={() => toggleExpand(item.execution_id)} name={deploymentTitle(item)} />
+                                        )}
+                                        <StatusDot item={item} pods={pods} />
                                         <span className="truncate text-sm font-semibold text-slate-100">{deploymentTitle(item)}</span>
                                     </div>
                                     <div className="mt-0.5 line-clamp-2 text-[11px] text-slate-500">{item.description || 'No description'}</div>
@@ -270,6 +399,15 @@ export function DeploymentTable({ items, mutatingId, connectingEndpointId = '', 
                             <div className="mt-3 border-t border-slate-800/60 pt-2">
                                 <RowActions item={item} busy={busy} onInspect={onInspect} onViewPodsLogs={onViewPodsLogs} onEdit={onEdit} onDelete={onDelete} onNavigate={onNavigate} />
                             </div>
+                            {expanded && (
+                                <div className="mt-3 rounded-lg border border-slate-800/60 bg-slate-950/60">
+                                    <PodsExpandPanel
+                                        pods={pods}
+                                        loading={podsLoadingId === item.execution_id}
+                                        error={podsErrorById[item.execution_id]}
+                                    />
+                                </div>
+                            )}
                         </div>
                     );
                 })}

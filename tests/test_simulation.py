@@ -1722,6 +1722,42 @@ def test_resolve_task_endpoint_url_rejects_deployment_without_endpoint(monkeypat
         )
 
 
+def test_resolve_task_endpoint_url_rejects_incompatible_deployment_guide(monkeypatch):
+    import types
+
+    context = types.SimpleNamespace(
+        endpoint="http://pd-disaggregation-epp.my-namespace.svc:80",
+        namespace="my-namespace",
+        cluster_id="cluster-123",
+        display_name="test1",
+        guide="pd-disaggregation",
+    )
+    monkeypatch.setattr("llm_d_bench.deploy.executions.get_execution_context", lambda execution_id: context)
+
+    with pytest.raises(SimulationConfigurationError, match="pd-disaggregation"):
+        asyncio.run(
+            simulation_service._resolve_task_endpoint_url(
+                endpoint_mode="deployment",
+                endpoint_url="http://127.0.0.1:18042",
+                endpoint_deployment_execution_id="exec-1",
+                backend_name="trace-replayer",
+                backend_capabilities={"incompatible_deployment_guides": ["pd-disaggregation"]},
+            )
+        )
+
+    # A guide not on the backend's incompatibility list is unaffected.
+    resolved = asyncio.run(
+        simulation_service._resolve_task_endpoint_url(
+            endpoint_mode="deployment",
+            endpoint_url="http://127.0.0.1:18042",
+            endpoint_deployment_execution_id="exec-1",
+            backend_name="aiperf",
+            backend_capabilities={"incompatible_deployment_guides": []},
+        )
+    )
+    assert resolved.url == "http://pd-disaggregation-epp.my-namespace.svc:80"
+
+
 def test_resolve_incluster_target_only_applies_to_deployment_mode_with_namespace():
     task = task_record(Path("/tmp"), "1234abcd")
     assert resolve_incluster_target(task) is None

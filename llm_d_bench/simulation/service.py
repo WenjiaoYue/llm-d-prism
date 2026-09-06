@@ -482,6 +482,8 @@ async def _resolve_task_endpoint_url(
     endpoint_mode: str,
     endpoint_url: str,
     endpoint_deployment_execution_id: str | None,
+    backend_name: str | None = None,
+    backend_capabilities: dict | None = None,
 ) -> ResolvedTaskEndpoint:
     """Resolve the reachable endpoint URL for a task.
 
@@ -506,6 +508,15 @@ async def _resolve_task_endpoint_url(
         context = get_execution_context(endpoint_deployment_execution_id)
     except DeploymentExecutionNotFoundError as error:
         raise SimulationConfigurationError(str(error)) from error
+    incompatible_guides = (backend_capabilities or {}).get("incompatible_deployment_guides") or []
+    context_guide = getattr(context, "guide", None)
+    if context_guide and context_guide in incompatible_guides:
+        raise SimulationConfigurationError(
+            f"Backend '{backend_name}' does not support the '{context_guide}' deployment guide: "
+            "its prefill/decode routing forces max_tokens=1 on the prefill sub-request, which is "
+            "incompatible with requests that also set min_tokens (as this backend always does). "
+            "Pick a different backend or target a non-PD-disaggregation deployment."
+        )
     if not context.endpoint:
         raise SimulationConfigurationError(
             "Deployment does not expose an in-cluster endpoint yet; wait for it to become ready"
@@ -607,6 +618,8 @@ async def create_task(request: SimulationTaskCreateRequest) -> SimulationTask:
             endpoint_mode=request.endpoint_mode,
             endpoint_url=request.endpoint_url,
             endpoint_deployment_execution_id=request.endpoint_deployment_execution_id,
+            backend_name=request.backend,
+            backend_capabilities=descriptor.capabilities,
         )
         endpoint_url = resolved_endpoint.url
         while True:
@@ -707,10 +720,16 @@ async def rerun_task(
     async with _get_create_lock():
         pending_creates += 1
     try:
+        try:
+            backend_capabilities = get_backend(source.simulation.backend).descriptor().capabilities
+        except Exception:
+            backend_capabilities = None
         resolved_endpoint = await _resolve_task_endpoint_url(
             endpoint_mode=source.endpoint_mode,
             endpoint_url=base_url,
             endpoint_deployment_execution_id=execution_id,
+            backend_name=source.simulation.backend,
+            backend_capabilities=backend_capabilities,
         )
         endpoint_url = resolved_endpoint.url
         cluster_id = cluster_id or resolved_endpoint.cluster_id
