@@ -120,12 +120,38 @@ def test_rate_stage_comparison_computes_geometric_mean_and_suite_normalized_thro
     assert statistics["geometric_mean_ratio_p99"]["ttft_ms"] == pytest.approx(0.5)
     assert statistics["suite_normalized_throughput_ratio"] == pytest.approx(2.0)
     assert statistics["rows"][0]["rate"] == 1.0
+    assert statistics["rows"][0]["guide"]["throughput_tps"] == 200.0
+    assert statistics["rows"][0]["baseline"]["throughput_tps"] == 100.0
+    assert statistics["rows"][0]["guide"]["ttft_ms"] == 500.0
+    assert statistics["rows"][0]["baseline"]["ttft_ms"] == 1000.0
+    assert statistics["rows"][0]["guide_p90"]["ttft_ms"] == 550.0
+    assert statistics["rows"][0]["baseline_p90"]["ttft_ms"] == 1100.0
+    assert statistics["rows"][0]["guide_p90"]["request_latency_ms"] == 1650.0
+    assert statistics["rows"][0]["baseline_p90"]["request_latency_ms"] == 1650.0
     assert statistics["rows"][1]["rate"] == 2.0
 
 
 def test_rate_stage_comparison_returns_none_without_both_sides():
     assert router._rate_stage_comparison([], [{"rate": 1.0, "metrics": {}}]) is None
     assert router._rate_stage_comparison([{"rate": 1.0, "metrics": {}}], []) is None
+
+
+def test_legacy_rate_stage_report_requires_refresh():
+    legacy = {
+        "comparisons": [{
+            "rate_stage_statistics": {"rows": [{"rate": 1.0, "ratio": {"ttft_ms": 0.5}}]},
+        }],
+    }
+    current = {
+        "comparisons": [{
+            "guide_configuration": {"guide": "tiered-prefix-cache"},
+            "baseline_configuration": {"guide_variant": "base"},
+            "rate_stage_statistics": {"rows": [{"rate": 1.0, "guide": {}, "baseline": {}}]},
+        }],
+    }
+
+    assert router._comparison_report_needs_refresh(legacy) is True
+    assert router._comparison_report_needs_refresh(current) is False
 
 
 def test_evaluate_run_request_defaults_to_no_shared_prefix():

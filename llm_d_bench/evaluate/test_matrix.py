@@ -212,6 +212,29 @@ def test_comparison_report_can_disable_pairwise_configuration_comparisons(monkey
     assert report["topology_comparisons"] == []
 
 
+def test_comparison_report_includes_guide_and_baseline_configuration_facts(monkeypatch):
+    cases = [
+        {
+            "id": "guide", "kind": "guide", "workload_ids": ["shared-prefix"],
+            "metrics": {}, "baseline_case_ids": ["baseline"],
+        },
+        {
+            "id": "baseline", "kind": "baseline", "baseline_type": "direct-vllm",
+            "workload_ids": ["shared-prefix"], "metrics": {},
+        },
+    ]
+    facts = {
+        "guide": {"guide": "tiered-prefix-cache", "guide_variant": "native/cpu/base", "model": "Qwen/Qwen3-8B"},
+        "baseline": {"guide": "tiered-prefix-cache", "guide_variant": "base", "model": "Qwen/Qwen3-8B"},
+    }
+    monkeypatch.setattr(router, "_configuration_facts", lambda case: facts[case["id"]])
+
+    comparison = router._comparison_report({"cases": cases, "compare_configurations": False})["comparisons"][0]
+
+    assert comparison["guide_configuration"] == facts["guide"]
+    assert comparison["baseline_configuration"] == facts["baseline"]
+
+
 def test_evaluate_run_request_defaults_to_no_matrix():
     request = router.EvaluateRunRequest(deployment_execution_id="00000000-0000-4000-8000-000000000001")
 

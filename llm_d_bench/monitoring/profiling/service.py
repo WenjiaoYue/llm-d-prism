@@ -538,6 +538,10 @@ async def collect_benchmark_observability(
             f'sum(rate(vllm:prefix_cache_hits_total{matcher}[30s]))'
             f' / sum(rate(vllm:prefix_cache_queries_total{matcher}[30s])) * 100'
         ),
+        "external_prefix_cache_hit_percent": (
+            f'sum(rate(vllm:external_prefix_cache_hits_total{matcher}[30s]))'
+            f' / sum(rate(vllm:external_prefix_cache_queries_total{matcher}[30s])) * 100'
+        ),
         "epp_inflight_requests": f'sum(llm_d_epp_request_running{matcher})',
         "failed_request_rate_rps": (
             f'sum(rate(vllm:request_success_total{{namespace="{namespace}", '

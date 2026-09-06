@@ -24,7 +24,6 @@ from pydantic import BaseModel, Field, model_validator
 from llm_d_bench.cluster import deployment_runtime_overrides, sessions
 from llm_d_bench.configuration.service import get_configuration_artifact
 from llm_d_bench.deploy.application import deployment_run_manager
-from llm_d_bench.deploy.capabilities import provider_capability
 from llm_d_bench.deploy.contracts import DeployableConfiguration, DeploymentRunCreateRequest, DeploymentStatus, RuntimeBinding
 from llm_d_bench.deploy.usage import register_usage_probe
 from llm_d_bench.evaluate.models import BenchmarkSource, ConcurrencyStage, EvaluationCreateRequest, RateStage, SharedPrefixWorkloadSpec, WorkloadMatrixPoint
@@ -274,11 +273,6 @@ def _baseline_configuration(
     )
 
 
-def _supports_kubernetes_service_baseline(provider_ref: str) -> bool:
-    capability = provider_capability(provider_ref)
-    return bool(capability and capability.get("supports_kubernetes_service_baseline"))
-
-
 def _evaluation_cases(request: EvaluationCreateRequest, artifacts: dict) -> list[dict]:
     cases: list[dict] = []
     baseline_ids: dict[str, str] = {}
@@ -286,11 +280,10 @@ def _evaluation_cases(request: EvaluationCreateRequest, artifacts: dict) -> list
         artifact = artifacts[plan.configuration_artifact_id]
         if (
             "kubernetes-service" in plan.baseline_types
-            and not _supports_kubernetes_service_baseline(artifact.deployable_configuration.provider_ref)
+            and artifact.deployable_configuration.provider_ref != "precise-prefix-cache-routing"
         ):
             raise ValueError(
-                "kubernetes-service baseline is not supported by this configuration's provider "
-                f"({artifact.deployable_configuration.provider_ref})"
+                "kubernetes-service baseline is supported only for precise-prefix-cache-routing configurations"
             )
         scenarios = plan.scenarios or [None]
         for scenario_ordinal, scenario in enumerate(scenarios):
@@ -866,6 +859,8 @@ def _rate_stage_comparison(guide_stages: list[dict], baseline_stages: list[dict]
         baseline_distributions = baseline_metrics.get("latency_distributions") or {}
         row = {
             "rate": guide_stage.get("rate"), "duration": guide_stage.get("duration"),
+            "guide": {}, "guide_p90": {}, "guide_p99": {},
+            "baseline": {}, "baseline_p90": {}, "baseline_p99": {},
             "ratio": {}, "ratio_p90": {}, "ratio_p99": {},
         }
         for metric_key in metric_keys:
@@ -884,6 +879,18 @@ def _rate_stage_comparison(guide_stages: list[dict], baseline_stages: list[dict]
                 baseline_value_p90 = (baseline_distributions.get(distribution_name) or {}).get("p90_ms")
                 guide_value_p99 = (guide_distributions.get(distribution_name) or {}).get("p99_ms")
                 baseline_value_p99 = (baseline_distributions.get(distribution_name) or {}).get("p99_ms")
+            if isinstance(guide_value, (int, float)):
+                row["guide"][metric_key] = round(guide_value, 4)
+            if isinstance(baseline_value, (int, float)):
+                row["baseline"][metric_key] = round(baseline_value, 4)
+            if isinstance(guide_value_p90, (int, float)):
+                row["guide_p90"][metric_key] = round(guide_value_p90, 4)
+            if isinstance(baseline_value_p90, (int, float)):
+                row["baseline_p90"][metric_key] = round(baseline_value_p90, 4)
+            if isinstance(guide_value_p99, (int, float)):
+                row["guide_p99"][metric_key] = round(guide_value_p99, 4)
+            if isinstance(baseline_value_p99, (int, float)):
+                row["baseline_p99"][metric_key] = round(baseline_value_p99, 4)
             if isinstance(guide_value, (int, float)) and isinstance(baseline_value, (int, float)) and baseline_value:
                 ratio = guide_value / baseline_value
                 row["ratio"][metric_key] = round(ratio, 4)
@@ -943,6 +950,8 @@ def _comparison_report(workflow: dict) -> dict:
         )
         baselines = [by_id[item] for item in baseline_case_ids if item in by_id] or [None]
         for baseline in baselines:
+            guide_configuration = _configuration_facts(case)
+            baseline_configuration = _configuration_facts(baseline) if baseline else {}
             baseline_metrics = baseline.get("metrics") if baseline else {}
             baseline_matrix = (baseline.get("matrix_results") if baseline else None) or []
             baseline_rate_stages = (baseline.get("rate_stage_results") if baseline else None) or []
@@ -951,7 +960,9 @@ def _comparison_report(workflow: dict) -> dict:
                 "scenario_id": case.get("scenario_id"),
                 "scenario_name": case.get("scenario_name"),
                 "sla": _sla_evaluation(guide_metrics, case.get("sla_targets") or {}),
-                "guide": _configuration_facts(case).get("guide"),
+                "guide": guide_configuration.get("guide"),
+                "guide_configuration": guide_configuration,
+                "baseline_configuration": baseline_configuration,
                 "guide_case_id": case["id"],
                 "baseline_case_id": baseline.get("id") if baseline else None,
                 "baseline_type": baseline.get("baseline_type", "direct-vllm") if baseline else None,
@@ -1008,6 +1019,21 @@ def _comparison_report(workflow: dict) -> dict:
         "comparisons": comparisons,
         "topology_comparisons": topology_comparisons,
     }
+
+
+def _comparison_report_needs_refresh(report: dict | None) -> bool:
+    """Detect reports created before rate-stage absolutes/config identities were persisted."""
+    if not report:
+        return True
+    for comparison in report.get("comparisons") or []:
+        statistics = comparison.get("rate_stage_statistics") or {}
+        if statistics.get("rows") and (
+            not comparison.get("guide_configuration")
+            or not comparison.get("baseline_configuration")
+            or any("guide" not in row or "baseline" not in row for row in statistics["rows"])
+        ):
+            return True
+    return False
 
 
 
@@ -2462,11 +2488,10 @@ async def create_evaluation(request: EvaluationCreateRequest) -> dict:
             _validate_evaluation_capacity(artifact.deployable_configuration)
             if (
                 "kubernetes-service" in plan.baseline_types
-                and not _supports_kubernetes_service_baseline(artifact.deployable_configuration.provider_ref)
+                and artifact.deployable_configuration.provider_ref != "precise-prefix-cache-routing"
             ):
                 raise ValueError(
-                    "kubernetes-service baseline is not supported by this configuration's provider "
-                    f"({artifact.deployable_configuration.provider_ref})"
+                    "kubernetes-service baseline is supported only for precise-prefix-cache-routing configurations"
                 )
             artifacts[artifact_id] = artifact
     except ValueError as error:
@@ -2756,7 +2781,7 @@ async def get_workflow_run_details(workflow_id: str) -> dict:
         metrics_changed = False
         for case in workflow["cases"]:
             metrics_changed = _backfill_metric_summary(case) or metrics_changed
-        if metrics_changed:
+        if metrics_changed or _comparison_report_needs_refresh(workflow.get("report")):
             workflow["report"] = _comparison_report(workflow)
             _save(workflow)
         if not workflow_terminal and _restore_deployment_links(workflow):

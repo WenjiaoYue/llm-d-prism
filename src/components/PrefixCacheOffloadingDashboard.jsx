@@ -12,16 +12,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo } from 'react';
 import {
     BarChart, Bar, Cell, CartesianGrid, Tooltip, ResponsiveContainer
 } from 'recharts';
 import {
     Download,
-    ExternalLink, HardDrive, ChevronDown, ChevronUp, Check
+    ExternalLink, HardDrive, ChevronDown, ChevronUp, Check, Database,
+    Gauge, Zap, ArrowDownUp, Layers3
 } from 'lucide-react';
-import { WellLitHeader, Button, Badge, Panel, ToggleGroup, LoadingState, ChartTooltip, ChartTooltipRow, ChartXAxis, ChartYAxis, gridProps, seriesColor, CHART_STATUS } from './ui';
+import { WellLitHeader, Button, Badge, Panel, ToggleGroup, ChartTooltip, ChartTooltipRow, ChartXAxis, ChartYAxis, gridProps, seriesColor, CHART_STATUS } from './ui';
 import { cn } from '../utils/cn';
+import { buildCacheReport, formatBytes, formatCompact } from '../utils/prefixCacheMetrics';
+import { TIERED_PREFIX_CACHE_BENCHMARK } from '../data/tieredPrefixCacheBenchmark';
 
 
 const getMachineType = (gpu) => {
@@ -48,7 +51,7 @@ const ThroughputBarTooltip = ({ active, payload, yMetric }) => {
 const LatencyBarTooltip = ({ active, payload, xMetric }) => {
     if (!active || !payload?.length) return null;
     const d = payload[0].payload;
-    const metricLabels = { ntpot: 'NTPOT', tpot: 'TPOT', ttft: 'TTFT', itl: 'ITL', e2e: 'E2E' };
+    const metricLabels = { ttft: 'Mean TTFT', e2e: 'Mean E2E' };
     return (
         <ChartTooltip title={d.name}>
             <div className="text-[10px] text-theme-muted mb-1.5">{metricLabels[xMetric] || 'Latency'}</div>
@@ -56,7 +59,7 @@ const LatencyBarTooltip = ({ active, payload, xMetric }) => {
             {payload.map((entry, i) => (
                 <div key={i} className="flex items-center justify-between gap-4 text-[11px]">
                     <div className="flex items-center gap-1.5">
-                        <span className="w-3 h-3 rounded-sm shrink-0" style={{ backgroundColor: d.fill, opacity: entry.name === 'P50' ? 1 : entry.name === 'P90' ? 0.6 : 0.35 }} aria-hidden="true" />
+                        <span className="w-3 h-3 rounded-sm shrink-0" style={{ backgroundColor: d.fill }} aria-hidden="true" />
                         <span className="text-theme-muted font-medium">{entry.name}</span>
                     </div>
                     <span className="font-mono font-bold text-theme-text whitespace-nowrap">
@@ -68,59 +71,45 @@ const LatencyBarTooltip = ({ active, payload, xMetric }) => {
     );
 };
 
+const metricValue = (value, suffix = '', decimals = 1) => (
+    typeof value === 'number' && Number.isFinite(value) ? `${value.toFixed(decimals)}${suffix}` : 'Not reported'
+);
+
+const ImpactCard = ({ icon, label, value, detail, tone = 'cyan', available = true }) => {
+    const tones = {
+        cyan: 'text-cyan-300 border-cyan-500/20 from-cyan-500/10',
+        emerald: 'text-emerald-300 border-emerald-500/20 from-emerald-500/10',
+        violet: 'text-violet-300 border-violet-500/20 from-violet-500/10',
+        amber: 'text-amber-300 border-amber-500/20 from-amber-500/10',
+    };
+    return (
+        <div className={cn('rounded-xl border bg-gradient-to-br to-slate-950 p-4', tones[tone], !available && 'opacity-70')}>
+            <div className="flex items-center justify-between gap-3">
+                <p className="text-[10px] font-bold uppercase tracking-widest text-slate-400">{label}</p>
+                {React.createElement(icon, { className: cn('h-4 w-4', available ? tones[tone].split(' ')[0] : 'text-slate-600') })}
+            </div>
+            <p className={cn('mt-3 font-mono text-2xl font-black', available ? tones[tone].split(' ')[0] : 'text-slate-500')}>{value}</p>
+            <p className="mt-1 text-[10px] leading-4 text-slate-500">{detail}</p>
+        </div>
+    );
+};
+
 export default function PrefixCacheOffloadingDashboard({ onNavigateBack, onToggleMobileNav }) {
     // Primary Controls State
-    const [workloadSize, setWorkloadSize] = useState('50k'); // '30k' | '50k' | '70k'
-    const [selectedModel] = useState('qwen3_32b'); // single option; selector rendered as static text
+    const [workloadSize] = useState('shared-prefix');
+    const [selectedModel] = useState('qwen3_8b'); // single option; selector rendered as static text
     const [selectedConnector] = useState('all'); // single option; selector rendered as static text
-    const [fetchedData, setFetchedData] = useState([]);
-    const [isLoading, setIsLoading] = useState(true);
-
-    useEffect(() => {
-        let active = true;
-        fetch('/api/prefix-cache/data')
-            .then(res => res.json())
-            .then(data => {
-                if (active) {
-                    // Hide Llama benchmarks and all LMCache benchmarks: not comparable
-                    // to the current Qwen HBM/LLM-D-FS runs (different config baselines).
-                    const filtered = (data || []).filter(
-                        r => r.model !== 'llama_3_3_70b' && r.tech !== 'lm-cache'
-                    );
-                    setFetchedData(filtered);
-                    setIsLoading(false);
-                }
-            })
-            .catch(err => {
-                console.error("Failed to load prefix cache reports data:", err);
-                if (active) setIsLoading(false);
-            });
-        return () => { active = false; };
-    }, []);
-
-    useEffect(() => {
-        if (!fetchedData || fetchedData.length === 0) return;
-        const availableSizes = [...new Set(
-            fetchedData
-                .filter(r => r.model === selectedModel)
-                .map(r => r.workloadSize)
-        )];
-        if (availableSizes.length > 0 && !availableSizes.includes(workloadSize)) {
-            setWorkloadSize(availableSizes[0]);
-        }
-    }, [selectedModel, fetchedData]);
+    const fetchedData = TIERED_PREFIX_CACHE_BENCHMARK;
 
     const [activeTiers, setActiveTiers] = useState({
         baseline: true,
-        cpu: true,
-        cpuLustre: true
+        cpu: true
     });
 
     // Chart Filters Pattern State
     const [showChartFilters, setShowChartFilters] = useState(true);
-    const [visiblePercentiles, setVisiblePercentiles] = useState(['P50', 'P90', 'P99']);
-    const [xMetric, setXMetric] = useState('ttft'); // 'ntpot' | 'tpot' | 'ttft' | 'itl' | 'e2e'
-    const [yMetric, setYMetric] = useState('output'); // 'output' | 'input' | 'total' | 'qps'
+    const [xMetric, setXMetric] = useState('ttft'); // 'ttft' | 'e2e'
+    const [yMetric, setYMetric] = useState('output'); // 'output' | 'qps'
 
     const handleExportData = () => {
         const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(barChartData, null, 2));
@@ -151,7 +140,6 @@ export default function PrefixCacheOffloadingDashboard({ onNavigateBack, onToggl
         const tierFiltered = connFiltered.filter(r => {
             if (r.tech === 'pure-vllm' && r.setup === 'hbm') return activeTiers.baseline;
             if (r.setup === 'cpu') return activeTiers.cpu;
-            if (r.setup === 'cpu-lustre') return activeTiers.cpuLustre;
             return true;
         });
 
@@ -191,9 +179,7 @@ export default function PrefixCacheOffloadingDashboard({ onNavigateBack, onToggl
             return {
                 name: getName(r),
                 throughput: getY(r),
-                latency_p50: (latSrc?.p50 || 0) * 1000,
-                latency_p90: (latSrc?.p90 || 0) * 1000,
-                latency_p99: (latSrc?.p99 || 0) * 1000,
+                latency_mean: (latSrc?.mean ?? 0) * 1000,
                 fill: getColor(r),
             };
         });
@@ -204,9 +190,7 @@ export default function PrefixCacheOffloadingDashboard({ onNavigateBack, onToggl
     const derivedHeatmapData = useMemo(() => {
         if (!fetchedData || fetchedData.length === 0) return [];
 
-        const sizes = ['30k', '50k', '70k'].filter(size =>
-            fetchedData.some(r => r.model === selectedModel && r.workloadSize === size)
-        );
+        const sizes = [...new Set(fetchedData.filter(r => r.model === selectedModel).map(r => r.workloadSize))];
 
         return sizes.map(size => {
             const sizeRuns = fetchedData.filter(r => r.model === selectedModel && r.workloadSize === size);
@@ -222,7 +206,7 @@ export default function PrefixCacheOffloadingDashboard({ onNavigateBack, onToggl
             const getValStr = (run) => {
                 if (!run) return 'N/A';
                 if (run === refRun) {
-                    return `${Math.round(run.throughput)} T/s (TTFT ${Math.round(run.ttft.p50)}s)`;
+                    return `${Math.round(run.throughput)} T/s (TTFT ${Math.round(run.ttft.p50 ?? run.ttft.mean)}s)`;
                 }
                 const tputPct = ((run.throughput - refRun.throughput) / refRun.throughput) * 100;
                 return `${Math.round(run.throughput)} T/s (${tputPct >= 0 ? '+' : ''}${Math.round(tputPct)}%)`;
@@ -258,7 +242,7 @@ export default function PrefixCacheOffloadingDashboard({ onNavigateBack, onToggl
     const derivedOutcomesMap = useMemo(() => {
         if (!fetchedData || fetchedData.length === 0) return {};
 
-        const sizes = ['30k', '50k', '70k'];
+        const sizes = [...new Set(fetchedData.filter(r => r.model === selectedModel).map(r => r.workloadSize))];
         const map = {};
 
         sizes.forEach(size => {
@@ -279,7 +263,10 @@ export default function PrefixCacheOffloadingDashboard({ onNavigateBack, onToggl
 
             const getLatencyPct = (run, refRun) => {
                 if (!run || !refRun) return 'N/A';
-                const pct = ((run.ttft.p50 - refRun.ttft.p50) / refRun.ttft.p50) * 100;
+                const runTtft = run.ttft.p50 ?? run.ttft.mean;
+                const refTtft = refRun.ttft.p50 ?? refRun.ttft.mean;
+                if (typeof runTtft !== 'number' || typeof refTtft !== 'number' || refTtft === 0) return 'N/A';
+                const pct = ((runTtft - refTtft) / refTtft) * 100;
                 return `${pct <= 0 ? '' : '+'}${Math.round(pct)}%`;
             };
 
@@ -317,6 +304,11 @@ export default function PrefixCacheOffloadingDashboard({ onNavigateBack, onToggl
         };
     }, [fetchedData, selectedModel, workloadSize]);
 
+    const cacheReport = useMemo(
+        () => buildCacheReport(fetchedData.filter(run => run.model === selectedModel), workloadSize),
+        [fetchedData, selectedModel, workloadSize]
+    );
+
 
     const xLabels = {
         ntpot: 'Normalized TPOT (ms)',
@@ -335,14 +327,6 @@ export default function PrefixCacheOffloadingDashboard({ onNavigateBack, onToggl
 
     const xAxisLabel = xLabels[xMetric] || 'Latency (ms)';
     const yAxisLabel = yLabels[yMetric] || 'Throughput';
-
-    if (isLoading) {
-        return (
-            <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col justify-center items-center w-full">
-                <LoadingState label="Loading telemetry database..." />
-            </div>
-        );
-    }
 
     return (
         <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col items-center pt-16 md:pl-24 w-full font-sans relative overflow-hidden bg-[radial-gradient(#334155_1.2px,transparent_1.2px)] bg-[size:24px_24px] bg-repeat">
@@ -370,10 +354,9 @@ export default function PrefixCacheOffloadingDashboard({ onNavigateBack, onToggl
                             <div>
                                 <div className="text-[10px] font-extrabold text-cyan-400 uppercase tracking-widest mb-2">Overview</div>
                                 <p className="text-xs text-slate-300 leading-relaxed">
-                                    Evaluates dynamic capacity and saturation boundaries under Tiered Prefix Caching. 
-                                    Unlike standard metrics that show static averages, these telemetry charts expose the exact load stage 
-                                    where native HBM VRAM hits the <strong>"Memory Wall" (OOM)</strong> on long contexts, proving how offloading to Host CPU RAM 
-                                    and CPU + Lustre storage extends serving capacity without latency degradation.
+                                    Compares VRAM-only serving with VRAM + CPU RAM tiered prefix caching for a shared-prefix workload.
+                                    The report connects measured TTFT, E2E latency, and throughput improvements with the configured KV-cache
+                                    capacity expansion. Metrics absent from the published benchmark are explicitly omitted.
                                 </p>
                             </div>
                         </div>
@@ -440,38 +423,9 @@ export default function PrefixCacheOffloadingDashboard({ onNavigateBack, onToggl
                                 </div>
                             </button>
 
-                            {/* CPU + Lustre */}
-                            <button
-                                onClick={() => setActiveTiers(prev => ({ ...prev, cpuLustre: !prev.cpuLustre }))}
-                                className={cn(
-                                    'w-full text-left border rounded-lg p-2 flex items-center justify-between transition-all cursor-pointer',
-                                    activeTiers.cpuLustre
-                                        ? 'border-emerald-500/30 bg-slate-900/60'
-                                        : 'border-slate-800/50 bg-slate-900/20 opacity-60'
-                                )}
-                            >
-                                <div>
-                                    <div className="text-xs font-semibold text-slate-200">CPU + Lustre Offloading</div>
-                                    <p className="text-[10px] text-slate-500">Multi-connector offload to Lustre storage</p>
-                                </div>
-                                <div className="flex items-center space-x-2">
-                                    <a
-                                        href="https://github.com/llm-d/llm-d/tree/main/guides/tiered-prefix-cache"
-                                        target="_blank"
-                                        rel="noreferrer"
-                                        onClick={e => e.stopPropagation()}
-                                        className="text-slate-500 hover:text-slate-300 transition-colors flex items-center space-x-1"
-                                    >
-                                        <span className="text-[10px]">Guide</span>
-                                        <ExternalLink className="w-3 h-3" />
-                                    </a>
-                                    {activeTiers.cpuLustre ? (
-                                        <Badge tone="brand" size="xs">Active</Badge>
-                                    ) : (
-                                        <Badge tone="neutral" size="xs">Inactive</Badge>
-                                    )}
-                                </div>
-                            </button>
+                            <div className="rounded-lg border border-slate-800/50 bg-slate-900/30 p-2 text-[10px] leading-4 text-slate-500">
+                                This report compares the published VRAM-only and VRAM + CPU RAM runs. Storage-tier results are not included in this benchmark.
+                            </div>
                         </div>
 
                         {/* Col 3: Upcoming / Contribute */}
@@ -563,7 +517,7 @@ export default function PrefixCacheOffloadingDashboard({ onNavigateBack, onToggl
                                 <div className="flex flex-col gap-2 text-xs">
                                     <div>
                                         <span className="block text-[10px] text-slate-500 font-semibold mb-0.5 truncate">Model name</span>
-                                        <span className="font-mono font-bold text-white truncate block">Qwen3-32B</span>
+                                        <span className="font-mono font-bold text-white truncate block">Qwen3-8B</span>
                                     </div>
                                     <div>
                                         <span className="block text-[10px] text-slate-500 font-semibold mb-0.5 truncate">Strategy</span>
@@ -597,8 +551,20 @@ export default function PrefixCacheOffloadingDashboard({ onNavigateBack, onToggl
                                     </div>
                                     <div>
                                         <span className="block text-[10px] text-slate-500 font-semibold mb-0.5 truncate">Context length</span>
-                                        <span className="font-mono font-bold text-white truncate block">{workloadSize} tokens</span>
+                                        <span className="font-mono font-bold text-white truncate block">4,256 input / 256 output</span>
                                     </div>
+                                    {typeof cacheReport.workload.numGroups === 'number' && (
+                                        <div>
+                                            <span className="block text-[10px] text-slate-500 font-semibold mb-0.5 truncate">Prefix groups</span>
+                                            <span className="font-mono font-bold text-white truncate block">{cacheReport.workload.numGroups} × {cacheReport.workload.promptsPerGroup ?? '?'} prompts</span>
+                                        </div>
+                                    )}
+                                    {typeof cacheReport.workload.systemPromptTokens === 'number' && (
+                                        <div>
+                                            <span className="block text-[10px] text-slate-500 font-semibold mb-0.5 truncate">Prompt shape</span>
+                                            <span className="font-mono font-bold text-white truncate block">{formatCompact(cacheReport.workload.systemPromptTokens)} prefix + {formatCompact(cacheReport.workload.questionTokens)} question</span>
+                                        </div>
+                                    )}
                                 </div>
                             </div>
                         </div>
@@ -626,7 +592,6 @@ export default function PrefixCacheOffloadingDashboard({ onNavigateBack, onToggl
                             {(() => {
                                 const activeOpts = [];
                                 if (activeTiers.cpu) activeOpts.push({ id: 'cpu', label: 'CPU RAM', colorClass: 'text-sky-400', hoverBorderClass: 'hover:border-sky-500/20' });
-                                if (activeTiers.cpuLustre) activeOpts.push({ id: 'ssd', label: 'CPU+Lustre', colorClass: 'text-emerald-400', hoverBorderClass: 'hover:border-emerald-500/20' });
 
                                 if (activeOpts.length === 0) {
                                     return (
@@ -664,7 +629,7 @@ export default function PrefixCacheOffloadingDashboard({ onNavigateBack, onToggl
                                                         Latency reduction
                                                     </h3>
                                                     <div className="text-[10px] text-slate-500 font-normal uppercase truncate">
-                                                        (TTFT P50)
+                                                        (Mean TTFT · 1.5 QPS)
                                                     </div>
                                                 </div>
                                                 <h4 className={cn('text-base font-black font-mono', outcomes.latency === 'OOM' ? 'text-red-500' : 'text-amber-400')}>
@@ -704,7 +669,7 @@ export default function PrefixCacheOffloadingDashboard({ onNavigateBack, onToggl
                                         <div className="space-y-1.5">
                                             <div className="flex justify-between items-center text-[10px] font-extrabold text-slate-400 uppercase tracking-widest">
                                                 <span>Latency reduction</span>
-                                                <span className="text-[8px] text-slate-500 lowercase font-normal">(TTFT P50)</span>
+                                                <span className="text-[8px] text-slate-500 lowercase font-normal">(mean TTFT · 1.5 QPS)</span>
                                             </div>
                                             <div className={cn('grid gap-2', activeOpts.length > 1 ? 'grid-cols-2' : 'grid-cols-1')}>
                                                 {activeOpts.map(opt => {
@@ -754,6 +719,59 @@ export default function PrefixCacheOffloadingDashboard({ onNavigateBack, onToggl
                     </Panel>
                 </div>
 
+                {/* Cache Efficiency & Optimization Report */}
+                <section className="space-y-4" aria-labelledby="cache-efficiency-title">
+                    <div className="flex flex-wrap items-end justify-between gap-3">
+                        <div>
+                            <div className="flex items-center gap-2">
+                                <Database className="h-4 w-4 text-emerald-300" />
+                                <h2 id="cache-efficiency-title" className="text-lg font-bold text-white">Cache efficiency & optimization report</h2>
+                            </div>
+                            <p className="mt-1 text-xs text-slate-500">Connects cache locality and saved prefill work to measured LLM serving performance.</p>
+                        </div>
+                        <Badge tone="brand" size="sm">Bundled benchmark report</Badge>
+                    </div>
+
+                    <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+                        <ImpactCard icon={Zap} label="TTFT improvement" value={metricValue(cacheReport.ttftImprovement, '%')} detail="Mean TTFT reduction versus HBM-only baseline" tone="cyan" available={typeof cacheReport.ttftImprovement === 'number'} />
+                        <ImpactCard icon={Gauge} label="Throughput improvement" value={metricValue(cacheReport.throughputImprovement, '%')} detail="Output token throughput gain versus baseline" tone="violet" available={typeof cacheReport.throughputImprovement === 'number'} />
+                        <ImpactCard icon={Layers3} label="Cache capacity expansion" value={typeof cacheReport.capacityExpansion === 'number' ? `${cacheReport.capacityExpansion.toFixed(1)}×` : 'Not reported'} detail="Total tier capacity divided by accelerator cache" tone="amber" available={typeof cacheReport.capacityExpansion === 'number'} />
+                        <ImpactCard icon={Zap} label="Estimated prefill saved" value={formatCompact(cacheReport.prefillTokensSaved)} detail={typeof cacheReport.prefillSavedPercent === 'number' ? `${cacheReport.prefillSavedPercent.toFixed(1)}% theoretical maximum from workload reuse` : 'Requires workload shape'} tone="emerald" available={typeof cacheReport.prefillTokensSaved === 'number'} />
+                    </div>
+
+                    <div className="grid gap-4 xl:grid-cols-12">
+                        <Panel padding="sm" className="xl:col-span-7">
+                            <h3 className="text-sm font-semibold text-slate-200">Cache hierarchy & capacity</h3>
+                            <p className="mt-1 text-[10px] text-slate-500">Capacity is shown only when measured or declared in report metadata.</p>
+                            <div className="mt-4 space-y-2">
+                                {[
+                                    ['Tier 0 · GPU HBM', cacheReport.cache.gpuCapacityTokens, cacheReport.cache.gpuCapacityBytes, 'bg-sky-400'],
+                                    ['Tier 1 · Host RAM', cacheReport.cache.cpuCapacityTokens, cacheReport.cache.cpuCapacityBytes, 'bg-emerald-400'],
+                                    ['Tier 2 · Storage', cacheReport.cache.storageCapacityTokens, cacheReport.cache.storageCapacityBytes, 'bg-amber-400'],
+                                ].map(([label, tokens, bytes, color]) => <div key={label} className="rounded-lg border border-slate-800 bg-slate-950/50 p-3"><div className="flex items-center justify-between gap-3"><span className="flex items-center gap-2 text-[10px] font-semibold text-slate-400"><span className={cn('h-2 w-2 rounded-full', color)} />{label}</span><span className="font-mono text-xs font-bold text-slate-200">{typeof tokens === 'number' ? `${formatCompact(tokens)} tokens` : formatBytes(bytes)}</span></div></div>)}
+                            </div>
+                            <div className="mt-3 flex justify-between border-t border-slate-800 pt-3 text-[10px]"><span className="text-slate-500">Working set</span><span className="font-mono font-bold text-slate-300">{typeof cacheReport.cache.workingSetTokens === 'number' ? `${formatCompact(cacheReport.cache.workingSetTokens)} tokens` : 'Not reported'}</span></div>
+                        </Panel>
+
+                        <Panel padding="sm" className="xl:col-span-5">
+                            <div className="flex items-center gap-2"><ArrowDownUp className="h-4 w-4 text-amber-300" /><h3 className="text-sm font-semibold text-slate-200">Telemetry coverage</h3></div>
+                            <p className="mt-1 text-[10px] text-slate-500">Only fields present in the supplied benchmark are displayed as results.</p>
+                            <div className="mt-4 space-y-2 text-[10px]">
+                                <div className="flex items-center justify-between rounded-lg border border-emerald-500/20 bg-emerald-950/10 px-3 py-2"><span className="text-slate-400">Measured</span><span className="font-semibold text-emerald-300">TTFT · E2E · throughput</span></div>
+                                <div className="flex items-center justify-between rounded-lg border border-sky-500/20 bg-sky-950/10 px-3 py-2"><span className="text-slate-400">Configured</span><span className="font-semibold text-sky-300">GPU / CPU capacity · workload</span></div>
+                                <div className="rounded-lg border border-slate-800 bg-slate-950/50 px-3 py-2 leading-4 text-slate-500">Not included: prefix hit rate by tier, transfer latency, eviction, promotion, and demotion counters.</div>
+                            </div>
+                        </Panel>
+                    </div>
+
+                    <Panel padding="sm" className="border-emerald-500/20 bg-gradient-to-r from-emerald-950/20 to-slate-950">
+                        <div className="flex flex-col justify-between gap-3 md:flex-row md:items-center">
+                            <div><p className="text-[10px] font-bold uppercase tracking-widest text-emerald-400">Recommendation</p><p className="mt-2 text-sm text-slate-200">{typeof cacheReport.ttftImprovement === 'number' && cacheReport.ttftImprovement > 0 ? `Enable CPU offloading when the working set exceeds GPU KV capacity: measured TTFT improves ${cacheReport.ttftImprovement.toFixed(1)}% at 1.5 QPS and throughput improves ${metricValue(cacheReport.throughputImprovement, '%')} at 3 QPS.` : 'The supplied measurements do not establish an offloading benefit.'}</p></div>
+                            <div className="shrink-0 text-right text-[10px] text-slate-500"><div>TTFT {metricValue(cacheReport.ttftImprovement, '%')} · E2E {metricValue(cacheReport.e2eImprovement, '%')}</div><div className="mt-1">Higher positive improvement is better</div></div>
+                        </div>
+                    </Panel>
+                </section>
+
                 {/* Detailed Interactive Chart Container (Inference Scheduling Pattern) */}
                 <div id="detailed-chart" className="bg-slate-900/80 border border-slate-700/60 rounded-2xl shadow-2xl flex flex-col w-full min-h-[550px] overflow-visible backdrop-blur-sm relative">
                     <div className="flex flex-col w-full h-full">
@@ -781,8 +799,7 @@ export default function PrefixCacheOffloadingDashboard({ onNavigateBack, onToggl
                                     <div className="flex items-center gap-1.5">
                                         <span className="text-slate-500 font-semibold">Model:</span>
                                         <div className="font-mono text-slate-200">
-                                            <span className="font-bold">{selectedModel === 'llama_3_3_70b' ? 'Llama-3.3-70B' : 'Qwen3-32B'}</span>
-                                            <span className="text-slate-400">{selectedModel === 'llama_3_3_70b' ? ' (FP8)' : ' (BF16)'}</span>
+                                            <span className="font-bold">Qwen3-8B</span>
                                             <span className="mx-1">•</span>
                                             <span className="font-bold">{activeConfig.engineLabel} ({activeConfig.engineVersion ? activeConfig.engineVersion.split('/').pop() : ''})</span>
                                         </div>
@@ -790,7 +807,7 @@ export default function PrefixCacheOffloadingDashboard({ onNavigateBack, onToggl
                                     <div className="flex items-center gap-1.5">
                                         <span className="text-slate-500 font-semibold">Prompt:</span>
                                         <div className="font-mono font-bold text-cyan-400">
-                                            {workloadSize} Tokens
+                                            4,000-token shared prefix
                                         </div>
                                     </div>
                                 </div>
@@ -823,8 +840,6 @@ export default function PrefixCacheOffloadingDashboard({ onNavigateBack, onToggl
                                     <ToggleGroup
                                         options={[
                                             { value: 'output', label: 'Output' },
-                                            { value: 'input', label: 'Input' },
-                                            { value: 'total', label: 'Total' },
                                             { value: 'qps', label: 'QPS' },
                                         ]}
                                         value={yMetric}
@@ -879,10 +894,7 @@ export default function PrefixCacheOffloadingDashboard({ onNavigateBack, onToggl
                                             <span className="text-[10px] text-slate-400 font-extrabold uppercase tracking-widest shrink-0">Latency:</span>
                                             <ToggleGroup
                                                 options={[
-                                                    { value: 'ntpot', label: 'NTPOT' },
-                                                    { value: 'tpot', label: 'TPOT' },
                                                     { value: 'ttft', label: 'TTFT' },
-                                                    { value: 'itl', label: 'ITL' },
                                                     { value: 'e2e', label: 'E2E Latency' },
                                                 ]}
                                                 value={xMetric}
@@ -890,23 +902,7 @@ export default function PrefixCacheOffloadingDashboard({ onNavigateBack, onToggl
                                                 className="whitespace-nowrap overflow-x-auto no-scrollbar"
                                             />
                                         </div>
-                                        <div className="flex items-center gap-2 ml-auto">
-                                            <span className="text-[10px] text-slate-400 font-extrabold uppercase tracking-widest shrink-0">Percentiles:</span>
-                                            <div className="flex items-center gap-0.5 bg-slate-900/50 border border-slate-700/50 rounded-lg p-0.5 shrink-0">
-                                                {['P50', 'P90', 'P99'].map(p => (
-                                                    <button
-                                                        key={p}
-                                                        onClick={() => setVisiblePercentiles(prev => prev.includes(p) ? prev.filter(x => x !== p) : [...prev, p])}
-                                                        className={cn(
-                                                            'px-2.5 py-1 text-[10px] font-medium rounded-md transition-all cursor-pointer',
-                                                            visiblePercentiles.includes(p) ? 'bg-indigo-600 text-white shadow' : 'text-slate-400 hover:text-white'
-                                                        )}
-                                                    >
-                                                        {p}
-                                                    </button>
-                                                ))}
-                                            </div>
-                                        </div>
+                                        <div className="ml-auto text-[10px] font-semibold uppercase tracking-widest text-slate-500">Mean values</div>
                                     </div>
                                 )}
                                 <h4 className="text-[10px] font-bold text-slate-500 uppercase tracking-widest mb-2 px-2">
@@ -932,19 +928,9 @@ export default function PrefixCacheOffloadingDashboard({ onNavigateBack, onToggl
                                                 wrapperStyle={{ outline: 'none', zIndex: 100 }}
                                                 cursor={{ fill: 'rgba(148, 163, 184, 0.08)' }}
                                             />
-                                            <Bar dataKey="latency_p50" name="P50" radius={[6, 6, 0, 0]} maxBarSize={50} isAnimationActive={false} hide={!visiblePercentiles.includes('P50')}>
+                                            <Bar dataKey="latency_mean" name="Mean" radius={[6, 6, 0, 0]} maxBarSize={70} isAnimationActive={false}>
                                                 {barChartData.map((entry, index) => (
                                                     <Cell key={index} fill={entry.fill} fillOpacity={1} />
-                                                ))}
-                                            </Bar>
-                                            <Bar dataKey="latency_p90" name="P90" radius={[6, 6, 0, 0]} maxBarSize={50} isAnimationActive={false} hide={!visiblePercentiles.includes('P90')}>
-                                                {barChartData.map((entry, index) => (
-                                                    <Cell key={index} fill={entry.fill} fillOpacity={0.6} />
-                                                ))}
-                                            </Bar>
-                                            <Bar dataKey="latency_p99" name="P99" radius={[6, 6, 0, 0]} maxBarSize={50} isAnimationActive={false} hide={!visiblePercentiles.includes('P99')}>
-                                                {barChartData.map((entry, index) => (
-                                                    <Cell key={index} fill={entry.fill} fillOpacity={0.35} />
                                                 ))}
                                             </Bar>
                                         </BarChart>
@@ -967,21 +953,6 @@ export default function PrefixCacheOffloadingDashboard({ onNavigateBack, onToggl
                                         </div>
                                     ))}
                                 </div>
-                                {visiblePercentiles.length > 0 && (
-                                    <div className="flex items-center gap-4 mt-3 pt-2 border-t border-slate-800/40">
-                                        <span className="text-[10px] text-slate-500 font-semibold uppercase tracking-widest">Latency bars:</span>
-                                        {[
-                                            { p: 'P50', opacity: 1 },
-                                            { p: 'P90', opacity: 0.6 },
-                                            { p: 'P99', opacity: 0.35 }
-                                        ].filter(item => visiblePercentiles.includes(item.p)).map(item => (
-                                            <div key={item.p} className="flex items-center gap-1.5">
-                                                <div className="w-4 h-3 rounded-sm bg-slate-400" style={{ opacity: item.opacity }} />
-                                                <span className="text-[10px] font-semibold text-slate-400">{item.p}</span>
-                                            </div>
-                                        ))}
-                                    </div>
-                                )}
                             </div>
                         </div>
                     </div>
@@ -1006,10 +977,9 @@ export default function PrefixCacheOffloadingDashboard({ onNavigateBack, onToggl
                         <table className="w-full text-left border-collapse text-xs">
                             <thead>
                                 <tr className="bg-slate-950 text-slate-400 font-mono border-b border-slate-800 uppercase tracking-wider text-[10px]">
-                                    <th className="p-4">Context scale</th>
+                                    <th className="p-4">Workload</th>
                                     <th className="p-4">Baseline (HBM)</th>
                                     <th className="p-4">LLM-D-FS: CPU</th>
-                                    <th className="p-4">LLM-D-FS: CPU + Lustre</th>
                                     <th className="p-4 bg-slate-950/50">Recommended setup</th>
                                 </tr>
                             </thead>
@@ -1019,19 +989,17 @@ export default function PrefixCacheOffloadingDashboard({ onNavigateBack, onToggl
                                     return (
                                         <tr
                                             key={idx}
-                                            onClick={() => setWorkloadSize(row.context)}
                                             className={cn(
-                                                'hover:bg-slate-800/30 transition-colors cursor-pointer',
+                                                'hover:bg-slate-800/30 transition-colors',
                                                 isCurrent && 'bg-slate-800/70'
                                             )}
                                         >
                                             <td className="p-4 text-white font-sans flex items-center gap-2">
-                                                <span>{row.context} Tokens</span>
+                                                <span>{row.context === 'shared-prefix' ? 'Shared prefix' : `${row.context} Tokens`}</span>
                                                 {isCurrent && <Badge tone="info" size="xs">Active</Badge>}
                                             </td>
                                             <td className={cn('p-4 font-mono', row.baseline.color)}>{row.baseline.value}</td>
                                             <td className={cn('p-4 font-mono', row.fsCpu.color)}>{row.fsCpu.value}</td>
-                                            <td className={cn('p-4 font-mono', row.fsLustre.color)}>{row.fsLustre.value}</td>
                                             <td className="p-4 bg-slate-950/30 text-white font-sans flex items-center gap-1.5">
                                                 <Check className="w-4 h-4 text-emerald-400" /> {row.sweetSpot}
                                             </td>

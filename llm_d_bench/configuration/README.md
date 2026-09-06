@@ -20,6 +20,6 @@ The backend follows the same module boundary as Prism's Simulation workflow:
 
 `llm_d_bench.configuration.app:app` remains available as a compatibility import.
 
-Prism's Express server proxies `/api/configurations/{resolve,render,save}` to this service. Override the upstream with `CONFIGURATION_API_URL`; override the save directory with `CONFIGURATION_OUTPUT_DIR` (the default is `/tmp/prism-configurations`). The logical file path returned to Deploy is `/configs/<file>`.
+Prism's Express server proxies `/api/configurations/{resolve,render,save}` to this service. Override the upstream with `CONFIGURATION_API_URL`; override the save directory with `CONFIGURATION_OUTPUT_DIR` (the default is `~/.cache/llm-d-bench/configurations`). The logical file path returned to Deploy is `/configs/<file>`.
 
 The resolve operation calls the in-process AIConfigurator adapter in `llm_d_bench.aic` before normalization and validation. The adapter uses the pinned `aiconfigurator` nightly wheel and does not require a separate prediction service.

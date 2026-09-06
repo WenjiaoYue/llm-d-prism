@@ -1,8 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
-import { Activity, AlertTriangle, ArrowLeft, Boxes, BrainCircuit, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, Cpu, Database, Download, FileText, Gauge, Network, Pause, RefreshCw, RotateCcw, Send, Server, Share2, Sparkles, Square, Terminal, TrendingUp, Trash2 } from "lucide-react";
+import { Activity, AlertTriangle, ArrowLeft, Boxes, BrainCircuit, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, Cpu, Database, FileText, Gauge, Network, Pause, RefreshCw, RotateCcw, Send, Server, Sparkles, Square, Terminal, TrendingUp, Trash2 } from "lucide-react";
 import { Bar, BarChart, CartesianGrid, Legend, Line, LineChart, PolarAngleAxis, PolarGrid, Radar, RadarChart, ResponsiveContainer, Scatter, ScatterChart, Tooltip as RechartsTooltip, XAxis, YAxis } from "recharts";
 import { getParetoFrontier } from "../utils/dashboardHelpers";
-import { buildEvaluationMarkdown, evaluationReportFilename } from "../utils/evaluationReport";
 
 const terminalStatuses = new Set(["succeeded", "failed", "cancelled", "cleaned"]);
 const SHOW_LLM_PERFORMANCE_UNDER_LOAD = false;
@@ -71,15 +70,16 @@ function extractBenchmarks(details) {
     const items = [];
     if (details.cases) {
         for (const entry of details.cases) {
-            const metrics = entry.case?.metrics;
-            if (!metrics) continue;
+            const caseMetrics = entry.case?.metrics || entry.evaluation?.metrics || {};
+            const matrixResults = entry.case?.matrix_results || entry.evaluation?.matrix_results || [];
             const spec = entry.case.configuration || entry.case.spec || {};
+            const benchmark = entry.case.benchmark || spec.benchmark || {};
             const isBaseline = entry.case.kind === "baseline";
             const deploymentKind = isBaseline ? comparisonName(entry.case.baseline_type || "direct-vllm") : spec.guide;
             const deploymentLabel = spec.guide_variant ? `${deploymentKind} · ${spec.guide_variant}` : deploymentKind;
             const usedDeployment = (entry.deployment_cases || []).find((candidate) => candidate.id === entry.case.deployment_case_id)
                 || entry.deployment_cases?.[0];
-            items.push({
+            const common = {
                 id: entry.case.id,
                 name: `${spec.model || "model"} · ${deploymentLabel || "guide"}`.trim(),
                 model: spec.model,
@@ -89,12 +89,30 @@ function extractBenchmarks(details) {
                 tp: spec.decode_tensor_parallel_size || spec.tensor_parallel_size,
                 prefillReplicas: spec.prefill_replicas,
                 decodeReplicas: spec.decode_replicas,
-                parallelism: spec.benchmark?.parallelism,
-                workload: spec.benchmark?.workload,
+                parallelism: benchmark.parallelism,
+                workload: benchmark.workload,
                 endpointKind: entry.case.endpoint_kind || (isBaseline && entry.case.baseline_type === "direct-vllm" ? "direct" : "routed"),
                 resources: usedDeployment?.resource_snapshot,
-                metrics,
-            });
+            };
+            if (matrixResults.length) {
+                for (const [pointIndex, point] of matrixResults.entries()) {
+                    const stages = point.stage_metrics?.length ? point.stage_metrics : [{ metrics: point.metrics }];
+                    for (const [stageIndex, stage] of stages.entries()) {
+                        if (!stage.metrics) continue;
+                        const dimensions = [`ISL ${point.isl}`, `OSL ${point.osl}`];
+                        if (stage.concurrency != null) dimensions.push(`C ${stage.concurrency}`);
+                        items.push({
+                            ...common,
+                            id: `${entry.case.id}:matrix-${pointIndex}:stage-${stageIndex}`,
+                            name: `${common.name} · ${dimensions.join(" · ")}`,
+                            parallelism: stage.concurrency ?? common.parallelism,
+                            metrics: { ...caseMetrics, ...point.metrics, ...stage.metrics },
+                        });
+                    }
+                }
+            } else if (Object.keys(caseMetrics).length) {
+                items.push({ ...common, metrics: caseMetrics });
+            }
         }
     } else if (details.evaluation?.metrics) {
         const workflow = details.workflow || {};
@@ -115,10 +133,10 @@ const METRIC_FIELDS = [
     { key: "throughput_tps", label: "Output throughput", unit: "tok/s", betterHigher: true },
     { key: "input_throughput_tps", label: "Input throughput", unit: "tok/s", betterHigher: true },
     { key: "throughput_rps", label: "Request rate", unit: "req/s", betterHigher: true },
-    { key: "ttft_ms", label: "TTFT P50", unit: "ms", betterHigher: false },
+    { key: "ttft_ms", label: "Mean TTFT", unit: "ms", betterHigher: false },
     { key: "itl_ms", label: "Next token latency (ITL)", unit: "ms", betterHigher: false },
-    { key: "tpot_ms", label: "TPOT P50", unit: "ms", betterHigher: false },
-    { key: "request_latency_ms", label: "End-to-end P50", unit: "ms", betterHigher: false },
+    { key: "tpot_ms", label: "Mean TPOT", unit: "ms", betterHigher: false },
+    { key: "request_latency_ms", label: "Mean end-to-end", unit: "ms", betterHigher: false },
     { key: "success_rate", label: "Success rate", unit: "%", betterHigher: true },
     { key: "error_rate", label: "Error rate", unit: "%", betterHigher: false },
     { key: "benchmark_time_seconds", label: "Benchmark time", unit: "s", betterHigher: false },
@@ -314,6 +332,7 @@ function LatencyDistribution({ benchmarks }) {
 function BenchmarkObservability({ benchmarks }) {
     const available = benchmarks.filter((item) => item.metrics?.observability?.series?.length);
     const [selectedId, setSelectedId] = useState("");
+    const [hitRateView, setHitRateView] = useState("local");
     const item = available.find((entry) => entry.id === selectedId) || available[0];
     const unavailable = benchmarks.find((entry) => entry.metrics?.observability || entry.metrics);
     if (!item) {
@@ -327,16 +346,18 @@ function BenchmarkObservability({ benchmarks }) {
         ...point,
         elapsed: Number.isFinite(started) ? Math.max(0, (Date.parse(point.timestamp) - started) / 1000) : point.timestamp,
     }));
+    const selectedHitMetric = hitRateView === "external" ? "external_prefix_cache_hit_percent" : "prefix_cache_hit_percent";
+    const selectedHitLabel = hitRateView === "external" ? "External-tier hit" : "GPU-local prefix hit";
     const cards = [
         ["Output throughput", summary.output_token_rate_tps?.mean, "tok/s", "text-cyan-200"],
         ["Request rate", summary.request_rate_rps?.mean, "req/s", "text-sky-200"],
         ["KV cache", summary.kv_cache_usage_percent?.mean, "% avg", "text-violet-200"],
         ["Queue pressure", summary.queue_depth?.p99, "req · P99", "text-amber-200"],
-        ["Prefix cache hit", summary.prefix_cache_hit_percent?.mean, "% avg", "text-emerald-200"],
+        [selectedHitLabel, summary[selectedHitMetric]?.mean, "% avg", "text-emerald-200"],
         ["Failed requests", summary.failed_request_rate_rps?.max, "req/s peak", "text-red-200"],
     ];
     const chart = (title, description, lines, rightDomain) => <section className="rounded-xl border border-slate-800/80 bg-[#090e18] p-4 shadow-xl"><div><h3 className="text-sm font-semibold text-slate-200">{title}</h3><p className="mt-1 text-[10px] text-slate-500">{description}</p></div><div className="mt-3 h-56"><ResponsiveContainer width="100%" height="100%"><LineChart data={data} margin={{ top: 5, right: 12, left: -8, bottom: 8 }}><defs><linearGradient id={`system-${title.replace(/\W/g, "")}`} x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor={lines[0][2]} stopOpacity="0.35" /><stop offset="100%" stopColor={lines[0][2]} stopOpacity="0" /></linearGradient></defs><CartesianGrid stroke="#172033" strokeDasharray="3 3" vertical={false} /><XAxis type="number" dataKey="elapsed" stroke="#64748b" tick={{ fontSize: 9 }} unit="s" domain={["dataMin", "dataMax"]} /><YAxis yAxisId="left" stroke="#64748b" tick={{ fontSize: 9 }} width={54} /><YAxis yAxisId="right" orientation="right" stroke="#64748b" tick={{ fontSize: 9 }} width={46} domain={rightDomain} /><RechartsTooltip cursor={{ stroke: "#475569", strokeDasharray: "3 3" }} contentStyle={chartTooltipStyle} labelFormatter={(value) => `${formatMetric(value)} seconds`} /><Legend wrapperStyle={{ fontSize: 10 }} />{lines.map(([key, label, color, axis = "left"]) => <Line key={key} yAxisId={axis} type="monotone" dataKey={key} name={label} stroke={color} strokeWidth={2} dot={false} connectNulls activeDot={{ r: 4 }} />)}</LineChart></ResponsiveContainer></div></section>;
-    return <section className="space-y-4"><div className="flex flex-wrap items-end justify-between gap-3"><div><h2 className="flex items-center gap-2 text-sm font-semibold"><Activity className="h-4 w-4 text-emerald-300" />Benchmark runtime observability</h2><p className="mt-1 text-[11px] text-slate-500">Prometheus samples restricted to the benchmark traffic window · {observability.step_seconds || 5}s resolution · {data.length} samples</p></div>{available.length > 1 && <select value={item.id} onChange={(event) => setSelectedId(event.target.value)} className="h-9 rounded-lg border border-slate-700 bg-slate-950 px-3 text-xs text-slate-200">{available.map((entry) => <option key={entry.id} value={entry.id}>{entry.name}</option>)}</select>}</div><div className="grid gap-px overflow-hidden rounded-xl border border-slate-800 bg-slate-800 sm:grid-cols-2 xl:grid-cols-6">{cards.map(([label, value, unit, color]) => <div key={label} className="bg-gradient-to-br from-slate-950 to-[#0b1220] p-4"><p className="text-[9px] uppercase tracking-wide text-slate-500">{label}</p><p className={`mt-2 text-xl font-semibold ${color}`}>{formatMetric(value)} <span className="text-[9px] font-normal text-slate-500">{typeof value === "number" ? unit : ""}</span></p></div>)}</div><div className="grid gap-4 2xl:grid-cols-2">{chart("Traffic and saturation", "Throughput growth is useful only when queue depth remains controlled.", [["output_token_rate_tps", "Output tokens/s", "#22d3ee"], ["request_rate_rps", "Requests/s", "#38bdf8"], ["queue_depth", "Queue depth", "#f59e0b", "right"]])}{chart("Cache and concurrency", "KV occupancy and prefix-cache effectiveness explain routing and memory behavior.", [["kv_cache_usage_percent", "KV cache usage %", "#a78bfa"], ["prefix_cache_hit_percent", "Prefix cache hit %", "#34d399"], ["running_requests", "Running requests", "#f59e0b", "right"]], [0, "auto"])}</div></section>;
+    return <section className="space-y-4"><div className="flex flex-wrap items-end justify-between gap-3"><div><h2 className="flex items-center gap-2 text-sm font-semibold"><Activity className="h-4 w-4 text-emerald-300" />Benchmark runtime observability</h2><p className="mt-1 text-[11px] text-slate-500">Prometheus samples restricted to the benchmark traffic window · {observability.step_seconds || 5}s resolution · {data.length} samples</p></div><div className="flex flex-wrap items-center gap-2"><div className="flex rounded-lg border border-slate-700 bg-slate-950 p-0.5" aria-label="Cache hit rate view">{[["local", "GPU-local hit"], ["external", "External-tier hit"]].map(([value, label]) => <button key={value} type="button" onClick={() => setHitRateView(value)} className={`rounded-md px-2.5 py-1.5 text-[10px] font-semibold transition ${hitRateView === value ? "bg-emerald-600 text-white" : "text-slate-400 hover:text-slate-200"}`}>{label}</button>)}</div>{available.length > 1 && <select value={item.id} onChange={(event) => setSelectedId(event.target.value)} className="h-9 rounded-lg border border-slate-700 bg-slate-950 px-3 text-xs text-slate-200">{available.map((entry) => <option key={entry.id} value={entry.id}>{entry.name}</option>)}</select>}</div></div><div className="grid gap-px overflow-hidden rounded-xl border border-slate-800 bg-slate-800 sm:grid-cols-2 xl:grid-cols-6">{cards.map(([label, value, unit, color]) => <div key={label} className="bg-gradient-to-br from-slate-950 to-[#0b1220] p-4"><p className="text-[9px] uppercase tracking-wide text-slate-500">{label}</p><p className={`mt-2 text-xl font-semibold ${color}`}>{formatMetric(value)} <span className="text-[9px] font-normal text-slate-500">{typeof value === "number" ? unit : ""}</span></p></div>)}</div><div className="grid gap-4 2xl:grid-cols-2">{chart("Traffic and saturation", "Throughput growth is useful only when queue depth remains controlled.", [["output_token_rate_tps", "Output tokens/s", "#22d3ee"], ["request_rate_rps", "Requests/s", "#38bdf8"], ["queue_depth", "Queue depth", "#f59e0b", "right"]])}{chart("Cache and concurrency", "Select GPU-local prefix reuse or external lower-tier reuse above; these rates are not summed because their query populations may differ.", [["kv_cache_usage_percent", "KV cache usage %", "#a78bfa"], [selectedHitMetric, selectedHitLabel, "#34d399"], ["running_requests", "Running requests", "#f59e0b", "right"]], [0, "auto"])}</div></section>;
 }
 
 function SystemIntelligence({ benchmarks }) {
@@ -463,9 +484,17 @@ function MatrixStatisticsPanel({ statistics }) {
     </details>;
 }
 
-function RateStageStatisticsPanel({ statistics }) {
+function comparisonConfigurationLabel(facts, fallback) {
+    if (!facts || !Object.keys(facts).length) return fallback || "Unknown configuration";
+    const model = String(facts.model || "").split("/").pop();
+    const variant = facts.guide_variant === "base" ? "VRAM-only" : facts.guide_variant?.includes("cpu") ? "VRAM + CPU RAM" : null;
+    const topology = [facts.replicas ? `${facts.replicas} replica${facts.replicas === 1 ? "" : "s"}` : null, facts.tensor_parallel_size ? `TP ${facts.tensor_parallel_size}` : null].filter(Boolean).join(" · ");
+    return [variant || facts.guide || fallback, model, topology].filter(Boolean).join(" · ");
+}
+
+function RateStageStatisticsPanel({ statistics, guideLabel, baselineLabel }) {
     if (!statistics) return null;
-    const ratioLabels = { throughput_tps: "Output throughput", ttft_ms: "TTFT", tpot_ms: "TPOT", request_latency_ms: "End-to-end" };
+    const ratioLabels = { throughput_tps: "Output throughput", ttft_ms: "TTFT", request_latency_ms: "End-to-end" };
     const formatRatio = (value) => typeof value === "number" ? `${value >= 1 ? "+" : ""}${((value - 1) * 100).toFixed(1)}%` : "-";
     const ratioTone = (value, betterHigher) => {
         if (typeof value !== "number") return "text-slate-400";
@@ -473,7 +502,8 @@ function RateStageStatisticsPanel({ statistics }) {
         return improved ? "text-emerald-300" : value === 1 ? "text-slate-400" : "text-red-300";
     };
     return <details className="mt-2 rounded-lg border border-violet-500/20 bg-violet-500/5 p-3 text-[11px]">
-        <summary className="cursor-pointer text-violet-200">Shared-prefix rate ramp — {statistics.stage_count} matched stage{statistics.stage_count === 1 ? "" : "s"} (Guide ÷ baseline)</summary>
+        <summary className="cursor-pointer text-violet-200">Shared-prefix rate ramp — {statistics.stage_count} matched stage{statistics.stage_count === 1 ? "" : "s"}: {guideLabel} compared with {baselineLabel}</summary>
+        <p className="mt-2 text-[10px] leading-4 text-slate-500">Each target rate contains two rows. Parenthesized values on the optimized row are the change versus the baseline at the same rate.</p>
         <div className="mt-3 grid grid-cols-2 gap-3 lg:grid-cols-5">
             {Object.entries(ratioLabels).map(([key, label]) => <div key={key}>
                 <p className="text-[9px] uppercase text-slate-500">{label} geo-mean</p>
@@ -487,16 +517,32 @@ function RateStageStatisticsPanel({ statistics }) {
             </div>
         </div>
         <div className="mt-3 overflow-auto">
-            <table className="w-full min-w-[480px] border-collapse text-[10px]">
+            <table className="w-full min-w-[880px] border-collapse text-[10px]">
                 <thead><tr className="border-b border-slate-800 text-left uppercase text-slate-500">
-                    <th className="p-1.5 font-medium">Rate (req/s)</th><th className="p-1.5 font-medium">Duration (s)</th>
-                    {Object.values(ratioLabels).map((label) => <th key={label} className="p-1.5 font-medium">{label}</th>)}
+                    <th className="p-1.5 font-medium">Target rate</th><th className="p-1.5 font-medium">Configuration</th>
+                    <th className="p-1.5 font-medium">Mean TTFT</th><th className="p-1.5 font-medium">P90 TTFT</th>
+                    <th className="p-1.5 font-medium">Mean E2E</th><th className="p-1.5 font-medium">P90 E2E</th>
+                    <th className="p-1.5 font-medium">Throughput</th>
                 </tr></thead>
                 <tbody>
-                    {(statistics.rows || []).map((row, index) => <tr key={index} className="border-b border-slate-900/60 last:border-0">
-                        <td className="p-1.5 text-slate-300">{row.rate}</td><td className="p-1.5 text-slate-300">{row.duration}</td>
-                        {Object.keys(ratioLabels).map((key) => <td key={key} className={ratioTone(row.ratio?.[key], key === "throughput_tps")}><span className="block">mean {formatRatio(row.ratio?.[key])}</span><span className="block text-[9px] opacity-70">p90 {formatRatio(row.ratio_p90?.[key])}</span></td>)}
-                    </tr>)}
+                    {(statistics.rows || []).flatMap((row, index) => {
+                        const metricCell = (value, unit, ratio, betterHigher) => <td className="p-1.5"><span className="text-slate-200">{formatMetric(value)} {typeof value === "number" ? unit : ""}</span>{typeof ratio === "number" && <span className={`ml-1 ${ratioTone(ratio, betterHigher)}`}>({formatRatio(ratio)})</span>}</td>;
+                        return [
+                            <tr key={`${index}-baseline`} className="border-b border-slate-900/40 bg-slate-950/30">
+                                <td rowSpan={2} className="p-1.5 align-middle font-mono font-semibold text-cyan-200">{formatMetric(row.rate)} QPS</td>
+                                <td className="p-1.5 font-semibold text-slate-300">{baselineLabel}</td>
+                                {metricCell(row.baseline?.ttft_ms, "ms")}{metricCell(row.baseline_p90?.ttft_ms, "ms")}
+                                {metricCell(row.baseline?.request_latency_ms, "ms")}{metricCell(row.baseline_p90?.request_latency_ms, "ms")}
+                                {metricCell(row.baseline?.throughput_tps, "tok/s")}
+                            </tr>,
+                            <tr key={`${index}-guide`} className="border-b border-slate-800/80">
+                                <td className="p-1.5 font-semibold text-emerald-300">{guideLabel}</td>
+                                {metricCell(row.guide?.ttft_ms, "ms", row.ratio?.ttft_ms, false)}{metricCell(row.guide_p90?.ttft_ms, "ms", row.ratio_p90?.ttft_ms, false)}
+                                {metricCell(row.guide?.request_latency_ms, "ms", row.ratio?.request_latency_ms, false)}{metricCell(row.guide_p90?.request_latency_ms, "ms", row.ratio_p90?.request_latency_ms, false)}
+                                {metricCell(row.guide?.throughput_tps, "tok/s", row.ratio?.throughput_tps, true)}
+                            </tr>,
+                        ];
+                    })}
                 </tbody>
             </table>
         </div>
@@ -519,8 +565,8 @@ function ComparisonTable({ report }) {
                 <tbody>
                     {comparisons.map((row) => <tr key={row.guide_case_id} className="border-b border-slate-900 last:border-0">
                         <td className="p-3 align-top">
-                            <p className="text-slate-200">{row.guide}</p>
-                            {row.baseline_type && <p className="mt-0.5 text-[10px] text-emerald-300">vs {comparisonName(row.baseline_type)}</p>}
+                            <p className="text-slate-200">{comparisonConfigurationLabel(row.guide_configuration, row.guide)}</p>
+                            {row.baseline_type && <p className="mt-0.5 text-[10px] text-emerald-300">vs {comparisonConfigurationLabel(row.baseline_configuration, comparisonName(row.baseline_type))}</p>}
                             {row.scenario_name && <p className="mt-1 text-[10px] font-semibold text-cyan-300">{row.scenario_name}</p>}
                             {row.sla?.met != null && <p className={`mt-1 text-[10px] font-semibold ${row.sla.met ? "text-emerald-300" : "text-red-300"}`}>SLA {row.sla.met ? "passed" : "not met"}</p>}
                             <p className="mt-0.5 font-mono text-[10px] text-slate-500">{row.workload_id}</p>
@@ -543,7 +589,7 @@ function ComparisonTable({ report }) {
                     </tr>)}
                     {comparisons.filter((row) => row.rate_stage_statistics).map((row) => <tr key={`${row.guide_case_id}-rate-stage`} className="border-b border-slate-900 last:border-0">
                         <td colSpan={METRIC_FIELDS.filter((field) => field.key !== "benchmark_time_seconds").length + 1} className="p-3 pt-0">
-                            <RateStageStatisticsPanel statistics={row.rate_stage_statistics} />
+                            <RateStageStatisticsPanel statistics={row.rate_stage_statistics} guideLabel={comparisonConfigurationLabel(row.guide_configuration, row.guide)} baselineLabel={comparisonConfigurationLabel(row.baseline_configuration, comparisonName(row.baseline_type))} />
                         </td>
                     </tr>)}
                 </tbody>
@@ -613,7 +659,7 @@ function RequestPathSummary({ benchmarks }) {
 function DeploymentTopology({ cases, benchmarks }) {
     const active = cases.filter((item) => item.endpoint || item.namespace || item.resource_snapshot?.pods?.length);
     const display = active.length ? active : benchmarks.map((item) => ({ id: item.id, guide: item.guide, status: "benchmark result", resource_snapshot: item.resources }));
-    return <section className="rounded-2xl border border-slate-800/80 bg-[#090e18] p-5 shadow-xl"><div><h2 className="flex items-center gap-2 text-sm font-semibold"><Boxes className="h-4 w-4 text-cyan-300" />Deployment topology</h2><p className="mt-1 text-[10px] text-slate-500">Logical request path reconstructed from deployment cases and persisted Kubernetes pod snapshots.</p></div><div className="mt-5 flex flex-col items-center"><div className="rounded-xl border border-cyan-500/40 bg-cyan-500/10 px-6 py-3 text-center"><Network className="mx-auto h-5 w-5 text-cyan-300" /><p className="mt-1 text-xs font-semibold">Router / service endpoint</p></div><div className="h-8 w-px bg-slate-700" /><div className="w-full border-t border-slate-700" /><div className="grid w-full gap-3 pt-4 md:grid-cols-2 xl:grid-cols-3">{display.length ? display.map((item) => { const snapshot = item.resource_snapshot; const pods = snapshot?.pods || []; return <article key={`${item.deploymentRunId || "result"}:${item.id}`} className="rounded-xl border border-slate-800 bg-slate-950/70 p-4"><div className="flex items-center justify-between gap-2"><b className="truncate text-xs">{item.guide || item.id}</b><span className={`rounded-full border px-2 py-0.5 text-[9px] ${tone(item.status)}`}>{item.status}</span></div><p className="mt-2 break-all font-mono text-[9px] text-slate-500">{item.endpoint || snapshot?.namespace || item.namespace || "No live endpoint"}</p><div className="mt-3 grid grid-cols-2 gap-2 text-[10px]"><span className="rounded border border-slate-800 p-2 text-slate-400">Replicas / pods <b className="float-right text-slate-200">{pods.filter((pod) => pod.containers?.some((container) => container.name === "modelserver")).length || pods.length || "-"}</b></span><span className="rounded border border-slate-800 p-2 text-slate-400">GPUs <b className="float-right text-slate-200">{snapshot?.requested_gpus ?? "-"}</b></span></div>{pods.map((pod) => <div key={pod.name} className="mt-2 flex items-center justify-between gap-2 rounded border border-slate-800 px-2 py-1.5 text-[9px]"><span className="truncate text-slate-400">{pod.name}</span><span className={pod.phase === "Running" ? "text-emerald-300" : "text-amber-300"}>{pod.phase}</span></div>)}</article>; }) : <p className="col-span-full py-8 text-center text-xs text-slate-500">No deployment topology was persisted.</p>}</div></div></section>;
+    return <section className="rounded-2xl border border-slate-800/80 bg-[#090e18] p-5 shadow-xl"><div><h2 className="flex items-center gap-2 text-sm font-semibold"><Boxes className="h-4 w-4 text-cyan-300" />Deployment topology</h2><p className="mt-1 text-[10px] text-slate-500">Logical request path reconstructed from deployment cases and persisted Kubernetes pod snapshots.</p></div><div className="mt-5 flex flex-col items-center"><div className="rounded-xl border border-cyan-500/40 bg-cyan-500/10 px-6 py-3 text-center"><Network className="mx-auto h-5 w-5 text-cyan-300" /><p className="mt-1 text-xs font-semibold">Router / service endpoint</p></div><div className="h-8 w-px bg-slate-700" /><div className="w-full border-t border-slate-700" /><div className="grid w-full gap-3 pt-4 md:grid-cols-2 xl:grid-cols-3">{display.length ? display.map((item) => { const snapshot = item.resource_snapshot; const pods = snapshot?.pods || []; return <article key={`${item.deploymentRunId || "result"}:${item.id}`} className="rounded-xl border border-slate-800 bg-slate-950/70 p-4"><div className="flex items-center justify-between gap-2"><b className="truncate text-xs">{item.guide || item.id}</b><span className={`rounded-full border px-2 py-0.5 text-[9px] ${evaluationStatusTone(item.status)}`}>{item.status}</span></div><p className="mt-2 break-all font-mono text-[9px] text-slate-500">{item.endpoint || snapshot?.namespace || item.namespace || "No live endpoint"}</p><div className="mt-3 grid grid-cols-2 gap-2 text-[10px]"><span className="rounded border border-slate-800 p-2 text-slate-400">Replicas / pods <b className="float-right text-slate-200">{pods.filter((pod) => pod.containers?.some((container) => container.name === "modelserver")).length || pods.length || "-"}</b></span><span className="rounded border border-slate-800 p-2 text-slate-400">GPUs <b className="float-right text-slate-200">{snapshot?.requested_gpus ?? "-"}</b></span></div>{pods.map((pod) => <div key={pod.name} className="mt-2 flex items-center justify-between gap-2 rounded border border-slate-800 px-2 py-1.5 text-[9px]"><span className="truncate text-slate-400">{pod.name}</span><span className={pod.phase === "Running" ? "text-emerald-300" : "text-amber-300"}>{pod.phase}</span></div>)}</article>; }) : <p className="col-span-full py-8 text-center text-xs text-slate-500">No deployment topology was persisted.</p>}</div></div></section>;
 }
 
 function ResourceDiagnosis({ benchmarks }) {
@@ -681,7 +727,6 @@ export default function OptimizationEvaluationDetails({ onNavigate }) {
     const [caseStatusFilter, setCaseStatusFilter] = useState("all");
     const [showCaseHistory, setShowCaseHistory] = useState(false);
     const [casePage, setCasePage] = useState(1);
-    const [shareStatus, setShareStatus] = useState("");
 
     const refreshDeployments = async (currentDetails) => {
         const refreshes = deploymentCases(currentDetails)
@@ -719,7 +764,9 @@ export default function OptimizationEvaluationDetails({ onNavigate }) {
 
     useEffect(() => {
         if (!details || terminalStatuses.has(details.workflow.status)) return undefined;
-        const timer = window.setInterval(() => { loadDetails({ refreshDeployments: true }); }, 5000);
+        // Poll persisted workflow progress only. Refreshing deployment readiness is an
+        // explicit action because some providers perform expensive live calibration.
+        const timer = window.setInterval(() => { loadDetails(); }, 5000);
         return () => window.clearInterval(timer);
     }, [details?.workflow.status, evaluationId]);
 
@@ -767,41 +814,6 @@ export default function OptimizationEvaluationDetails({ onNavigate }) {
         sessionStorage.setItem("prism_simulate_benchmarks", JSON.stringify(benchmarks));
         onNavigate("optimization-simulate");
     };
-    const shareReport = async () => {
-        const shareData = { title: details?.workflow?.name || "llm-d Prism benchmark report", url: window.location.href };
-        try {
-            if (navigator.share) await navigator.share(shareData);
-            else if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(shareData.url);
-            else {
-                const input = document.createElement("textarea");
-                input.value = shareData.url;
-                input.style.position = "fixed";
-                input.style.opacity = "0";
-                document.body.appendChild(input);
-                input.select();
-                if (!document.execCommand("copy")) throw new Error("Clipboard access is unavailable");
-                input.remove();
-            }
-            setShareStatus(navigator.share ? "Shared" : "Link copied");
-            window.setTimeout(() => setShareStatus(""), 2500);
-        } catch (nextError) {
-            if (nextError?.name !== "AbortError") setError(`Unable to share report: ${nextError.message}`);
-        }
-    };
-    const downloadReport = () => {
-        if (!details) return;
-        const markdown = buildEvaluationMarkdown(details, window.location.href);
-        const url = URL.createObjectURL(new Blob([markdown], { type: "text/markdown;charset=utf-8" }));
-        const anchor = document.createElement("a");
-        anchor.href = url;
-        anchor.download = evaluationReportFilename(details);
-        document.body.appendChild(anchor);
-        anchor.click();
-        window.setTimeout(() => {
-            anchor.remove();
-            URL.revokeObjectURL(url);
-        }, 0);
-    };
     const toggleLogs = (item) => {
         const key = `${item.deploymentRunId}:${item.id}`;
         setExpandedLogs((current) => ({ ...current, [key]: !current[key] }));
@@ -846,7 +858,7 @@ export default function OptimizationEvaluationDetails({ onNavigate }) {
             <div className="flex items-center gap-2">
                 <button title="Download a portable Markdown benchmark report" disabled={!details} onClick={downloadReport} className="inline-flex h-9 items-center gap-2 rounded-lg border border-cyan-500/40 bg-cyan-500/5 px-3 text-xs text-cyan-200 hover:border-cyan-400 disabled:opacity-40"><Download className="h-4 w-4" /> Download report</button>
                 <button title="Share this interactive benchmark report" disabled={!details} onClick={shareReport} className="inline-flex h-9 items-center gap-2 rounded-lg border border-violet-500/40 bg-violet-500/5 px-3 text-xs text-violet-200 hover:border-violet-400 disabled:opacity-40"><Share2 className="h-4 w-4" /> {shareStatus || "Share"}</button>
-                <button title="Send benchmark results to Simulation" disabled={!benchmarks.length} onClick={sendToSimulate} className="inline-flex h-9 items-center gap-2 rounded-lg border border-emerald-500/40 bg-emerald-500/5 px-3 text-xs text-emerald-200 hover:border-emerald-400 disabled:opacity-40"><Send className="h-4 w-4" /> Send to Simulation</button>
+                <button title="Send benchmark results to Simulate & TCO" disabled={!benchmarks.length} onClick={sendToSimulate} className="inline-flex h-9 items-center gap-2 rounded-lg border border-emerald-500/40 bg-emerald-500/5 px-3 text-xs text-emerald-200 hover:border-emerald-400 disabled:opacity-40"><Send className="h-4 w-4" /> Send to Simulate &amp; TCO</button>
                 <button title="Refresh deployment status and details" onClick={() => loadDetails({ refreshDeployments: true })} className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-slate-700 bg-slate-900 text-slate-300 hover:border-cyan-500 hover:text-cyan-200"><RefreshCw className={`h-4 w-4 ${loading ? "animate-spin" : ""}`} /></button>
             </div>
         </header>
@@ -857,7 +869,7 @@ export default function OptimizationEvaluationDetails({ onNavigate }) {
         {loading && !details ? <p className="text-sm text-slate-500">Loading evaluation details...</p> : details && <>
             <section className="relative grid gap-px overflow-hidden rounded-2xl border border-slate-800 bg-slate-800 md:grid-cols-4">
                 <div className="bg-slate-950/95 p-4"><p className="text-[10px] uppercase tracking-wide text-slate-500">Evaluation</p><p className="mt-2 truncate text-sm">{details.workflow.name || details.workflow.model || details.workflow.id}</p></div>
-                <div className="bg-slate-950/95 p-4"><p className="text-[10px] uppercase tracking-wide text-slate-500">Status</p><span className={`mt-2 inline-block rounded-full border px-2.5 py-1 text-xs ${tone(details.workflow.status)}`}>{details.workflow.status}</span></div>
+                <div className="bg-slate-950/95 p-4"><p className="text-[10px] uppercase tracking-wide text-slate-500">Status</p><span className={`mt-2 inline-block rounded-full border px-2.5 py-1 text-xs ${evaluationStatusTone(details.workflow.status)}`}>{details.workflow.status}</span></div>
                 <div className="bg-slate-950/95 p-4"><p className="text-[10px] uppercase tracking-wide text-slate-500">Created</p><p className="mt-2 text-sm text-slate-300">{details.workflow.created_at || "-"}</p></div>
                 <div className="bg-slate-950/95 p-4"><p className="text-[10px] uppercase tracking-wide text-slate-500">Cases</p><p className="mt-2 text-2xl font-semibold text-slate-100">{cases.length}</p></div>
             </section>
@@ -886,7 +898,7 @@ export default function OptimizationEvaluationDetails({ onNavigate }) {
                     const isFailed = ["failed", "cancelled"].includes(item.status);
                     return <article key={key} className={`relative overflow-hidden rounded-xl border p-4 shadow-lg ${isFailed ? "border-red-500/45 bg-gradient-to-r from-red-950/35 via-[#0b0d15] to-[#0b0d15] shadow-red-950/20" : "border-slate-800 bg-[#090e18]"}`}>
                         {isFailed && <span className="absolute inset-y-0 left-0 w-1 bg-red-500" />}
-                        <div className="flex flex-wrap items-center gap-2">{isFailed && <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-red-500/15 text-red-300"><AlertTriangle className="h-4 w-4" /></span>}<b className="min-w-0 flex-1 truncate text-sm">{item.guide || item.id}</b>{Number.isInteger(item.attempt) && <span className="rounded border border-slate-600 bg-slate-900 px-2 py-0.5 text-[10px] text-slate-300">Attempt {item.attempt}</span>}{item.usedByEvaluation && <span className="rounded border border-cyan-500/40 bg-cyan-500/10 px-2 py-0.5 text-[10px] text-cyan-200">Used by this evaluation</span>}<span className={`rounded border px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide ${tone(item.status)}`}>{item.status}</span>{item.deploymentStatus && item.deploymentStatus !== item.status && <span className="rounded border border-slate-700 px-2 py-0.5 text-[10px] text-slate-400">Lifecycle {item.deploymentStatus}</span>}</div>
+                        <div className="flex flex-wrap items-center gap-2">{isFailed && <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-red-500/15 text-red-300"><AlertTriangle className="h-4 w-4" /></span>}<b className="min-w-0 flex-1 truncate text-sm">{item.guide || item.id}</b>{Number.isInteger(item.attempt) && <span className="rounded border border-slate-600 bg-slate-900 px-2 py-0.5 text-[10px] text-slate-300">Attempt {item.attempt}</span>}{item.usedByEvaluation && <span className="rounded border border-cyan-500/40 bg-cyan-500/10 px-2 py-0.5 text-[10px] text-cyan-200">Used by this evaluation</span>}<span className={`rounded border px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide ${evaluationStatusTone(item.status)}`}>{item.status}</span>{item.deploymentStatus && item.deploymentStatus !== item.status && <span className="rounded border border-slate-700 px-2 py-0.5 text-[10px] text-slate-400">Lifecycle {item.deploymentStatus}</span>}</div>
                         <div className="mt-3 grid gap-3 text-xs text-slate-400 md:grid-cols-3"><div><span className="text-slate-600">Namespace</span><p className="mt-1 break-all font-mono text-slate-300">{item.namespace || "-"}</p></div><div><span className="text-slate-600">Endpoint</span><p className="mt-1 break-all font-mono text-slate-300">{item.endpoint || "-"}</p></div><div><span className="text-slate-600">Execution</span><p className="mt-1 font-mono text-slate-300">{item.execution_status || "-"}</p></div></div>
                         {item.failure?.detail && <div className="mt-3 rounded-lg border border-red-500/25 bg-red-500/10 p-3"><p className="text-[9px] font-bold uppercase tracking-wider text-red-400">Failure reason</p><p className="mt-1 break-all text-xs leading-5 text-red-200">{item.failure.detail}</p></div>}
                         {item.status === "failed" && item.failure?.code === "model_access_failed" && <div className="mt-3 rounded-lg border border-amber-500/30 bg-amber-500/10 p-3"><label className="text-[9px] font-bold uppercase tracking-wider text-amber-300" htmlFor={`model-token-${key}`}>Hugging Face token for this retry</label><input id={`model-token-${key}`} type="password" autoComplete="off" value={retryTokens[key] || ""} onChange={(event) => setRetryTokens((current) => ({ ...current, [key]: event.target.value }))} placeholder="hf_…" className="mt-2 h-9 w-full border border-amber-500/30 bg-slate-950 px-3 text-xs text-slate-100 outline-none focus:border-amber-400" /><p className="mt-2 text-[10px] leading-4 text-amber-100/70">Optional. Use only for a private or gated model. The token is sent to this deployment namespace for the next attempt and is not saved in the configuration artifact or retry history.</p></div>}

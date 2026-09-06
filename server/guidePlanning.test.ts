@@ -207,7 +207,6 @@ test('planning adds startup budget and requested limits to shell-style vLLM comm
         {
             guide: 'tiered-prefix-cache', decodeReplicas: 1, decodeTensorParallelSize: 1,
             maxModelLen: 16384, maxNumSeqs: 64, gpuMemoryUtilization: 0.9,
-            modelSource: 'auto-cache', modelPath: '/mnt/data/huggingface-cache',
         },
     );
 
@@ -219,8 +218,6 @@ test('planning adds startup budget and requested limits to shell-style vLLM comm
     assert.match(command, /--max-num-seqs=64/);
     assert.match(command, /--gpu-memory-utilization=0.9/);
     assert.doesNotMatch(command, /\n\+/);
-    assert.ok(planned.spec.template.spec.containers[0].env.some((item: { name: string; value: string }) => item.name === 'HF_HOME' && item.value === '/model-cache'));
-    assert.ok(planned.spec.template.spec.containers[0].env.some((item: { name: string; value: string }) => item.name === 'HF_HUB_DISABLE_XET' && item.value === '1'));
 });
 
 function claimWithNamedRequests(name: string, requests: Array<{ name: string; count: number }>) {

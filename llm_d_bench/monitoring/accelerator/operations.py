@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import os
 import re
-import tempfile
 import uuid
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
@@ -33,8 +32,8 @@ PostInstall = Callable[[], Awaitable[None]]
 
 class AcceleratorOperationStore:
     def __init__(self, root: Path | None = None) -> None:
-        default = Path(tempfile.gettempdir()) / "prism-monitoring-operations"
-        self.root = (root or Path(os.getenv("MONITORING_OPERATION_ROOT", default))).resolve()
+        default = Path.home() / ".llm-d-bench" / "monitoring" / "operations"
+        self.root = (root or Path(os.getenv("MONITORING_OPERATION_ROOT", default))).expanduser().resolve()
 
     def save(self, operation: AcceleratorOperationResponse) -> None:
         self.root.mkdir(parents=True, exist_ok=True)

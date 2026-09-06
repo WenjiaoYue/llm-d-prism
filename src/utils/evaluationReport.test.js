@@ -11,10 +11,12 @@ const details = {
         generated_at: "2026-09-02T01:00:00Z",
         comparisons: [{
             guide: "precise-prefix-cache-routing", baseline_type: "kubernetes-service",
+            guide_configuration: { guide: "tiered-prefix-cache", guide_variant: "native/cpu/base", model: "Qwen/Qwen3-32B" },
+            baseline_configuration: { guide: "tiered-prefix-cache", guide_variant: "base", model: "Qwen/Qwen3-32B" },
             guide_metrics: { throughput_tps: 14892, ttft_ms: 190 },
             baseline_metrics: { throughput_tps: 6986, ttft_ms: 54600 },
             delta_percent: { throughput_tps: 113.2, ttft_ms: -99.7 },
-            rate_stage_statistics: { rows: [{ rate: 60, duration: 60, ratio: { throughput_tps: 2.132, ttft_ms: 0.0035 } }] },
+            rate_stage_statistics: { rows: [{ rate: 60, duration: 60, guide: { throughput_tps: 14892, ttft_ms: 190 }, baseline: { throughput_tps: 6986, ttft_ms: 54600 }, guide_p90: { ttft_ms: 300 }, baseline_p90: { ttft_ms: 60000 }, ratio: { throughput_tps: 2.132, ttft_ms: 0.0035 }, ratio_p90: { ttft_ms: 0.005 } }] },
         }],
     },
 };
@@ -24,6 +26,9 @@ assert.match(markdown, /^# Qwen \/ Routing/m);
 assert.match(markdown, /## Comparison summary/);
 assert.match(markdown, /14,892 vs 6,986 \(\+113\.2%\)/);
 assert.match(markdown, /## Shared-prefix rate ladder/);
+assert.match(markdown, /VRAM \+ CPU RAM · Qwen3-32B.*VRAM-only · Qwen3-32B/);
+assert.match(markdown, /190 \(-99\.7%\)/);
+assert.match(markdown, /300 \(-99\.5%\)/);
 assert.match(markdown, /Interactive report.*https:\/\/prism\.example/);
 assert.strictEqual(evaluationReportFilename(details), "qwen-routing-benchmark-report.md");
 

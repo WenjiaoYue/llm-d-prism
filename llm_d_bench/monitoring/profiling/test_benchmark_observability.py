@@ -37,7 +37,12 @@ async def test_collect_benchmark_observability_builds_aligned_series(monkeypatch
         return 19090
 
     async def fake_query_range(_client, promql, _start, _end, _step):
-        value = "75" if "kv_cache_usage" in promql else "4"
+        if "external_prefix_cache_hits_total" in promql:
+            value = "25"
+        elif "prefix_cache_hits_total" in promql:
+            value = "80"
+        else:
+            value = "75" if "kv_cache_usage" in promql else "4"
         return [{"metric": {}, "values": [[1000, value], [1005, value]]}]
 
     monkeypatch.setattr(service, "_prometheus_local_port", fake_port)
@@ -53,6 +58,9 @@ async def test_collect_benchmark_observability_builds_aligned_series(monkeypatch
     assert result["namespace"] == "benchmark-ns"
     assert len(result["series"]) == 2
     assert result["series"][0]["kv_cache_usage_percent"] == 75.0
+    assert result["series"][0]["prefix_cache_hit_percent"] == 80.0
+    assert result["series"][0]["external_prefix_cache_hit_percent"] == 25.0
+    assert result["summary"]["external_prefix_cache_hit_percent"]["mean"] == 25.0
     assert result["summary"]["queue_depth"]["p99"] == 4.0
     assert datetime.fromisoformat(
         result["series"][0]["timestamp"].replace("Z", "+00:00")

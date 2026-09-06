@@ -6,7 +6,6 @@ import asyncio
 import json
 import os
 import re
-import tempfile
 import uuid
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
@@ -33,8 +32,8 @@ Verifier = Callable[[str], Awaitable[ClusterStackStatusResponse]]
 
 class OperationStore:
     def __init__(self, root: Path | None = None) -> None:
-        default = Path(tempfile.gettempdir()) / "prism-monitoring-operations"
-        self.root = (root or Path(os.getenv("MONITORING_OPERATION_ROOT", default))).resolve()
+        default = Path.home() / ".llm-d-bench" / "monitoring" / "operations"
+        self.root = (root or Path(os.getenv("MONITORING_OPERATION_ROOT", default))).expanduser().resolve()
 
     def save(self, operation: ClusterStackOperationResponse) -> None:
         self.root.mkdir(parents=True, exist_ok=True)

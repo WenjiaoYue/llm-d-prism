@@ -144,10 +144,6 @@ def _write_router_values(path: Path, model_name: str = "Qwen/Qwen3-0.6B") -> Non
         "router": {
             "epp": {
                 "replicas": 1,
-                "env": [{
-                    "name": "HF_TOKEN",
-                    "valueFrom": {"secretKeyRef": {"name": "llm-d-hf-token", "key": "HF_TOKEN"}},
-                }],
                 "pluginsConfigFile": "precise-prefix-cache-routing-plugins.yaml",
                 "pluginsCustomConfig": {
                     "precise-prefix-cache-routing-plugins.yaml": yaml.safe_dump(plugins_config, sort_keys=False),
@@ -172,7 +168,6 @@ def test_patched_router_values_updates_model_name_and_peak_prefill_throughput(tm
     affinity_filter = next(item for item in plugins_config["plugins"] if item["type"] == "prefix-cache-affinity-filter")
     assert token_producer["parameters"]["modelName"] == "Qwen/Qwen3-30B-A3B"
     assert affinity_filter["parameters"]["peakPrefillThroughput"] == 12345
-    assert base["router"]["epp"]["env"][0]["valueFrom"]["secretKeyRef"]["optional"] is True
     # Unrelated plugin config (block size, render URL) survives the round-trip untouched.
     producer = next(item for item in plugins_config["plugins"] if item["type"] == "precise-prefix-cache-producer")
     assert producer["parameters"]["tokenProcessorConfig"]["blockSizeTokens"] == 64
@@ -247,19 +242,6 @@ def test_extract_calibration_chunk_size_leaves_one_token_below_max_model_len():
     ) == 5999
 
 
-@pytest.mark.parametrize(
-    ("output", "expected"),
-    [
-        ("PEAK_PREFILL_THROUGHPUT=9733\n", 9733),
-        ("  Measured peakPrefillThroughput = 9733 tokens/sec\n", 9733),
-        ("PEAK_PREFILL_THROUGHPUT=0\n", None),
-        ("Calibration complete.\n", None),
-    ],
-)
-def test_extract_peak_prefill_throughput_accepts_upstream_recipe_output(output: str, expected: int | None):
-    assert PrecisePrefixCacheRoutingAdapter._extract_peak_prefill_throughput(output) == expected
-
-
 def test_resolve_router_values_prefers_override_then_patched_then_derived_then_static(tmp_path: Path):
     adapter = PrecisePrefixCacheRoutingAdapter.__new__(PrecisePrefixCacheRoutingAdapter)
     static_router_values = tmp_path / "static-router-values.yaml"
@@ -328,6 +310,35 @@ async def test_readiness_exposes_routed_and_baseline_endpoints():
         "kubectl", "rollout", "status", "deployment/precise-prefix-cache-routing-epp",
         "--namespace", "llmd-precise-prefix-cache-routing-run", "--timeout=30s",
     ]
+
+
+@pytest.mark.asyncio
+async def test_readiness_reuses_successful_calibration():
+    runner = _ReadinessRunner()
+    adapter = PrecisePrefixCacheRoutingAdapter.__new__(PrecisePrefixCacheRoutingAdapter)
+    adapter._runner = runner
+    adapter._timeout = 30
+
+    async def calibrate(_namespace, _model, _chunk_size):
+        raise AssertionError("readiness must not repeat a successful calibration")
+
+    async def apply_calibrated(_execution, _measured):
+        raise AssertionError("readiness must not reapply calibrated router values")
+
+    adapter._calibrate_peak_prefill_throughput = calibrate
+    adapter._apply_calibrated_router_values = apply_calibrated
+    execution = {
+        "namespace": "llmd-precise-prefix-cache-routing-run",
+        "model": "Qwen/Qwen3-30B-A3B",
+        "calibration_chunk_size": 8192,
+        "calibrated_peak_prefill_throughput": 12345,
+    }
+
+    result = await adapter.readiness(execution)
+
+    assert result.accepted
+    assert execution["calibrated_peak_prefill_throughput"] == 12345
+    assert len(runner.commands) == 2
 
 
 @pytest.mark.asyncio

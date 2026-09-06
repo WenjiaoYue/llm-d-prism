@@ -1,10 +1,10 @@
 const METRICS = [
     ["throughput_tps", "Peak output tokens/s"],
     ["throughput_rps", "Requests/sec"],
-    ["ttft_ms", "TTFT p50 (ms)"],
-    ["itl_ms", "ITL p50 (ms)"],
-    ["tpot_ms", "TPOT p50 (ms)"],
-    ["request_latency_ms", "End-to-end p50 (ms)"],
+    ["ttft_ms", "Mean TTFT (ms)"],
+    ["itl_ms", "Mean ITL (ms)"],
+    ["tpot_ms", "Mean TPOT (ms)"],
+    ["request_latency_ms", "Mean end-to-end (ms)"],
     ["success_rate", "Success rate (%)"],
     ["error_rate", "Error rate (%)"],
 ];
@@ -31,6 +31,12 @@ function caseName(item) {
 
 function ratioPercent(ratio) {
     return typeof ratio === "number" ? delta((ratio - 1) * 100) : "—";
+}
+
+function comparisonConfigurationName(facts, fallback) {
+    const model = String(facts?.model || "").split("/").pop();
+    const variant = facts?.guide_variant === "base" ? "VRAM-only" : facts?.guide_variant?.includes("cpu") ? "VRAM + CPU RAM" : null;
+    return [variant || facts?.guide || fallback, model].filter(Boolean).join(" · ") || "—";
 }
 
 export function evaluationReportFilename(details) {
@@ -86,11 +92,17 @@ export function buildEvaluationMarkdown(details, reportUrl = "") {
     comparisons.forEach((comparison, index) => {
         const stages = comparison.rate_stage_statistics?.rows || [];
         if (stages.length) {
+            const guideName = comparisonConfigurationName(comparison.guide_configuration, comparison.guide || "Guide");
+            const baselineName = comparisonConfigurationName(comparison.baseline_configuration, comparison.baseline_type || "Baseline");
             lines.push(
                 "", `## Shared-prefix rate ladder${comparisons.length > 1 ? ` — ${comparison.guide || `comparison ${index + 1}`}` : ""}`, "",
-                "| Rate (req/s) | Duration (s) | Throughput | TTFT | ITL | End-to-end |",
-                "|---:|---:|---:|---:|---:|---:|",
-                ...stages.map((row) => `| ${value(row.rate)} | ${value(row.duration)} | ${ratioPercent(row.ratio?.throughput_tps)} | ${ratioPercent(row.ratio?.ttft_ms)} | ${ratioPercent(row.ratio?.itl_ms)} | ${ratioPercent(row.ratio?.request_latency_ms)} |`),
+                `Comparison: **${escapeCell(guideName)}** versus **${escapeCell(baselineName)}**.`, "",
+                "| Target rate | Configuration | Mean TTFT (ms) | P90 TTFT (ms) | Mean E2E (ms) | P90 E2E (ms) | Throughput (tok/s) |",
+                "|---:|---|---:|---:|---:|---:|---:|",
+                ...stages.flatMap((row) => [
+                    `| ${value(row.rate)} | ${escapeCell(baselineName)} | ${value(row.baseline?.ttft_ms)} | ${value(row.baseline_p90?.ttft_ms)} | ${value(row.baseline?.request_latency_ms)} | ${value(row.baseline_p90?.request_latency_ms)} | ${value(row.baseline?.throughput_tps)} |`,
+                    `| ${value(row.rate)} | ${escapeCell(guideName)} | ${value(row.guide?.ttft_ms)} (${ratioPercent(row.ratio?.ttft_ms)}) | ${value(row.guide_p90?.ttft_ms)} (${ratioPercent(row.ratio_p90?.ttft_ms)}) | ${value(row.guide?.request_latency_ms)} (${ratioPercent(row.ratio?.request_latency_ms)}) | ${value(row.guide_p90?.request_latency_ms)} (${ratioPercent(row.ratio_p90?.request_latency_ms)}) | ${value(row.guide?.throughput_tps)} (${ratioPercent(row.ratio?.throughput_tps)}) |`,
+                ]),
             );
         }
         const matrix = comparison.matrix_statistics?.rows || [];
