@@ -6,7 +6,6 @@ import json
 import asyncio
 import os
 import shutil
-import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -16,6 +15,7 @@ import yaml
 from llm_d_bench.common.hashing import stable_hash
 from llm_d_bench.deploy.providers.guide_adapter import GuideDefinition, GuideDeploymentArtifact, ValidationResult
 from llm_d_bench.deploy.providers.gpu_selection import gpu_device_selectors
+from llm_d_bench.utils.paths import prism_temp_root
 
 
 class PdDisaggregationAdapter:
@@ -27,7 +27,7 @@ class PdDisaggregationAdapter:
             "vllm": guide_root / "guides/pd-disaggregation/modelserver/xpu/vllm",
             "vllm-rdma": guide_root / "guides/pd-disaggregation/modelserver/xpu/vllm-rdma",
         }
-        self._root = Path(tempfile.gettempdir()) / "prism-pd-overlays"
+        self._root = prism_temp_root("prism-pd-overlays")
         self._namespace_prefix = namespace_prefix
         self._timeout = timeout
         self._helm_path = helm_path

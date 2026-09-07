@@ -67,7 +67,7 @@ PRISM_GPU_PCI_ALLOWLIST="${PRISM_GPU_PCI_ALLOWLIST:-}"
 # Deploy/Model Cache render Guide manifests from an llm-d checkout containing
 # guides/. Default to a well-known location under $HOME so this works without
 # manual setup; clone it there (or set LLM_D_ROOT) if it's missing.
-LLM_D_ROOT="${LLM_D_ROOT:-$HOME/.llm-d-prism/llm-d}"
+LLM_D_ROOT="${LLM_D_ROOT:-$HOME/.cache/llm-d-bench/llm-d}"
 export LLM_D_ROOT
 
 PID_DIR="$ROOT_DIR/.dev-pids"

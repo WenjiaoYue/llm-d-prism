@@ -22,7 +22,6 @@ import asyncio
 import os
 import re
 import shutil
-import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +30,7 @@ import yaml
 from llm_d_bench.common.hashing import stable_hash
 from llm_d_bench.deploy.providers.guide_adapter import GuideDefinition, GuideDeploymentArtifact, ValidationResult
 from llm_d_bench.deploy.providers.storage_mount import resolve_mount
+from llm_d_bench.utils.paths import prism_temp_root
 
 # Upstream sample calibration is used only during the short bootstrap interval
 # before the model is ready. Readiness always replaces it with a live measurement
@@ -66,7 +66,7 @@ class PrecisePrefixCacheRoutingAdapter:
         self._router_base_values = guide_root / "guides/recipes/router/base.values.yaml"
         self._router_values = guide_root / "guides/precise-prefix-cache-routing/router/precise-prefix-cache-routing.values.yaml"
         self._calibration_script = guide_root / "guides/recipes/router/calibration/calibrate.sh"
-        self._root = Path(tempfile.gettempdir()) / "prism-precise-prefix-cache-routing"
+        self._root = prism_temp_root("prism-precise-prefix-cache-routing")
         self._namespace_prefix = namespace_prefix
         self._timeout = timeout
         self._helm_path = helm_path
