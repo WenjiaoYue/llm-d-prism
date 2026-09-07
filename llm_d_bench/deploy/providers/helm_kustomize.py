@@ -6,7 +6,6 @@ import asyncio
 import os
 import re
 import shutil
-import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -17,6 +16,7 @@ import yaml
 from llm_d_bench.common.hashing import stable_hash
 from llm_d_bench.deploy.providers.guide_adapter import GuideDefinition, GuideDeploymentArtifact, ValidationResult
 from llm_d_bench.utils.shell import spawn
+from llm_d_bench.utils.paths import prism_temp_root
 
 
 @dataclass(frozen=True)
@@ -58,7 +58,7 @@ class HelmKustomizeGuideAdapter:
         self._namespace_prefix = namespace_prefix
         self._timeout = timeout_seconds
         self._environment = {**os.environ, "KUBECONFIG": kubeconfig} if kubeconfig else None
-        self._render_root = Path(tempfile.gettempdir()) / "prism-helm-kustomize" / descriptor.guide_id
+        self._render_root = prism_temp_root("prism-helm-kustomize", descriptor.guide_id)
         self._definition = GuideDefinition(
             guide_id=descriptor.guide_id,
             source_ref=f"local-{descriptor.guide_id}",

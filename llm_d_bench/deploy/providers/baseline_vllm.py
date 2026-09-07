@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import shutil
-import tempfile
 import asyncio
 import re
 from datetime import datetime, timezone
@@ -16,6 +15,7 @@ from llm_d_bench.common.hashing import stable_hash
 from llm_d_bench.deploy.providers.guide_adapter import GuideDefinition, GuideDeploymentArtifact, ValidationResult
 from llm_d_bench.deploy.providers.gpu_selection import gpu_device_selectors
 from llm_d_bench.deploy.providers.storage_mount import resolve_mount
+from llm_d_bench.utils.paths import prism_temp_root
 
 
 class BaselineVllmAdapter:
@@ -24,7 +24,7 @@ class BaselineVllmAdapter:
         self._namespace_prefix = namespace_prefix
         self._timeout = readiness_timeout_seconds
         self._docker_path = docker_path
-        self._root = Path(tempfile.gettempdir()) / "prism-baseline-vllm"
+        self._root = prism_temp_root("prism-baseline-vllm")
         self._definition = GuideDefinition(
             guide_id="baseline-vllm",
             source_ref="generated-kubernetes-baseline",
