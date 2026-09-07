@@ -39,6 +39,33 @@ function comparisonConfigurationName(facts, fallback) {
     return [variant || facts?.guide || fallback, model].filter(Boolean).join(" · ") || "—";
 }
 
+const GUIDE_REPORT_SECTIONS = {
+    "optimized-baseline": {
+        title: "Optimized Baseline routing evidence",
+        architecture: "Approximate prefix history → saturation-aware affinity filter → token-load scorer → model-server endpoint",
+        evidence: ["Prefix cache hit/locality", "Per-endpoint token load and queue pressure", "TTFT tail across offered load", "Stable output capacity", "Low-reuse negative control"],
+        tradeoffs: "Affinity must be interpreted with load balance. A high cache-hit rate is not a win if sticky endpoints develop pathological queues.",
+    },
+    "precise-prefix-cache-routing": {
+        title: "Precise Prefix Cache routing evidence",
+        architecture: "KV events → precise per-pod block index → affinity filter → token-load scorer → cache-warm endpoint",
+        evidence: ["Publisher/subscriber and index health", "Matched blocks and cached prompt tokens", "Recomputed prompt tokens", "Prefix-group routing locality", "Precise versus approximate routing"],
+        tradeoffs: "Precise routing adds event, index, render/tokenization, and scheduling overhead. These must be smaller than the avoided prefill and queue time.",
+    },
+    "pd-disaggregation": {
+        title: "P/D disaggregation evidence",
+        architecture: "P/D decision → Prefill pool → KV handoff → Decode pool → streamed response",
+        evidence: ["Role-correct P/D decisions", "KV transfer health", "Prefill and Decode pressure", "TTFT versus ITL/TPOT", "Resource-parity SLO goodput"],
+        tradeoffs: "P/D can stabilize Decode ITL while increasing TTFT when Prefill receives less capacity. Report both latency dimensions and transfer evidence.",
+    },
+    "tiered-prefix-cache": {
+        title: "Tiered Prefix Cache evidence",
+        architecture: "HBM eviction → CPU/filesystem retention → restored KV → reduced repeated prefill",
+        evidence: ["Working set versus HBM", "Offload/restore activity", "Effective cache hit", "TTFT and queue pressure", "Stable capacity"],
+        tradeoffs: "Tier capacity benefit must be weighed against restore latency, transfer traffic, and host-memory consumption.",
+    },
+};
+
 export function evaluationReportFilename(details) {
     const source = details?.workflow?.name || details?.workflow?.id || "evaluation";
     const slug = String(source).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 64);
@@ -54,6 +81,7 @@ export function buildEvaluationMarkdown(details, reportUrl = "") {
     const failed = cases.filter((item) => ["failed", "cancelled"].includes(item.status));
     const firstBenchmark = cases.find((item) => item.benchmark || item.spec?.benchmark);
     const benchmark = firstBenchmark?.benchmark || firstBenchmark?.spec?.benchmark || {};
+    const guideIds = [...new Set(cases.map((item) => (item.configuration || item.spec || {}).guide).filter(Boolean))];
     const lines = [
         `# ${workflow.name || "llm-d Benchmark Report"}`,
         "",
@@ -116,6 +144,27 @@ export function buildEvaluationMarkdown(details, reportUrl = "") {
         }
     });
 
-    lines.push("", "## Reproducibility", "", "This report is generated from the immutable evaluation record. Detailed deployment configuration, runtime telemetry, logs, and raw metrics remain available in the interactive Prism report.", "");
+    guideIds.forEach((guideId) => {
+        const section = GUIDE_REPORT_SECTIONS[guideId];
+        if (!section) return;
+        const guideCases = cases.filter((item) => (item.configuration || item.spec || {}).guide === guideId);
+        const scenarios = [...new Set(guideCases.map((item) => item.scenario_name).filter(Boolean))];
+        const configuration = guideCases[0]?.configuration || guideCases[0]?.spec || {};
+        lines.push(
+            "", `## ${section.title}`, "",
+            `**Causal path:** ${section.architecture}`, "",
+            `- **Model:** ${configuration.model || "—"}`,
+            `- **Serving topology:** ${configuration.prefill_replicas != null ? `${configuration.prefill_replicas}P×TP${configuration.prefill_tensor_parallel_size} / ${configuration.decode_replicas}D×TP${configuration.decode_tensor_parallel_size}` : `${configuration.decode_replicas || configuration.replicas || "—"} replicas × TP${configuration.decode_tensor_parallel_size || configuration.tensor_parallel_size || "—"}`}`,
+            `- **Benchmark phases:** ${scenarios.length ? scenarios.join(", ") : benchmark.shared_prefix ? "shared-prefix rate sweep" : benchmark.matrix?.length ? "ISL/OSL/load matrix" : benchmark.workload || "—"}`,
+            "", "### Required mechanism evidence", "",
+            ...section.evidence.map((item) => `- ${item}`),
+            "", "### Trade-offs and limitations", "",
+            section.tradeoffs,
+            "",
+            "Unavailable mechanism metrics must be reported as unavailable; performance deltas alone do not prove the causal mechanism.",
+        );
+    });
+
+    lines.push("", "## Reproducibility", "", "This report is generated from the immutable evaluation record. Detailed deployment configuration, runtime telemetry, logs, raw metrics, workload phases, configuration hashes, and baseline links remain available in the interactive Prism report.", "");
     return lines.join("\n");
 }

@@ -15,6 +15,55 @@
 
 @import "tailwindcss";
 
+/* Evaluation Setup owns this shared context; hide duplicate standalone fields
+   when Configuration is embedded in the task wizard. */
+[data-evaluation-configuration-editor] #configuration-cluster,
+[data-evaluation-configuration-editor] #configuration-model {
+  display: none !important;
+}
+
+/* Compatibility with the legacy editor markup: its first two direct sections
+   are Target cluster and shared Model/runtime inputs. */
+[data-evaluation-configuration-editor] > section > section:nth-of-type(1),
+[data-evaluation-configuration-editor] > section > section:nth-of-type(2) {
+  display: none !important;
+}
+
+/* Current standalone editor renders shared model/runtime inputs as the first
+   direct grid after the header/alert, without a section id. */
+[data-evaluation-configuration-editor] > section > div.grid.sm\:grid-cols-2 {
+  display: none !important;
+}
+
+/* Legacy editor compatibility: shared Model/Runtime form is the first direct
+   grid and "Open Evaluate" is the final direct action button. */
+[data-evaluation-configuration-editor] > div > section > div.grid.sm\:grid-cols-2,
+[data-evaluation-configuration-editor] > div > section > button:last-child,
+[data-evaluation-configuration-editor] > section > button:last-child {
+  display: none !important;
+}
+
+[data-evaluation-configuration-editor] > section > div.flex.justify-end.border {
+  display: none !important;
+}
+
+[data-evaluation-configuration-editor] > div > section,
+[data-evaluation-configuration-editor] > section {
+  position: relative;
+}
+
+[data-evaluation-configuration-editor] button[aria-label="Close configuration"] {
+  position: absolute;
+  right: 0;
+  top: 0;
+  z-index: 10;
+}
+
+[data-evaluation-configuration-editor] nav button:nth-child(1),
+[data-evaluation-configuration-editor] nav button:nth-child(2) {
+  display: none !important;
+}
+
 @source "./**/*.{js,jsx}";
 
 @theme {

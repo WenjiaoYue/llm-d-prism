@@ -9,7 +9,12 @@ import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
+import { promisify } from 'node:util';
+import { readGuideSource } from './guideSourceFetch.ts';
+import { inspectPlanningCluster } from './planningDiscovery.ts';
+import { performance } from 'node:perf_hooks';
+import { createGuideManifestCache } from './guideManifestCache.ts';
 import { clusterSessionKubeconfig } from './clusterSession.ts';
 import { executeRemoteInspection } from './remoteDeploy.ts';
 
@@ -41,7 +46,26 @@ type JsonRecord = Record<string, any>;
 type CatalogEntry = { id: string; label: string; accelerators: Array<{ id: string; modelServers: Array<{ id: string; variants: string[] }> }> };
 type ManifestSet = { modelServer?: string; variant: string; files: Array<{ path: string; content: string }>; rendered: string; source: JsonRecord };
 
+const execFileAsync = promisify(execFile);
+const GUIDE_CACHE_ROOT = path.resolve(process.env.PRISM_GUIDE_CACHE_DIR || path.join(os.tmpdir(), `prism-guide-planning-${process.getuid?.() ?? 'default'}`));
+const loadCachedManifest = createGuideManifestCache<ManifestSet>(24, {
+    directory: path.join(GUIDE_CACHE_ROOT, 'manifests'),
+    validate: (value: unknown): value is ManifestSet => {
+        const item = value as ManifestSet | null;
+        return Boolean(item && typeof item.rendered === 'string' && item.rendered.trim() && Array.isArray(item.files) && /^[0-9a-f]{40}$/.test(String(item.source?.commit || '')));
+    },
+});
+const catalogFile = path.join(GUIDE_CACHE_ROOT, `catalog-${crypto.createHash('sha256').update(JSON.stringify([GITHUB_REPOSITORY, GITHUB_REF])).digest('hex')}.json`);
+let catalogPending: Promise<NonNullable<typeof catalogCache>> | null = null;
 let catalogCache: { expiresAt: number; paths: string[]; catalog: CatalogEntry[]; commit: string; localRoot?: string } | null = null;
+// Bootstrap only remote catalogs. A configured working tree must always be read.
+if (!process.env.LLM_D_ROOT) {
+    try {
+        const cached = JSON.parse(fs.readFileSync(catalogFile, 'utf8'));
+        if (!cached.localRoot && Array.isArray(cached.paths) && Array.isArray(cached.catalog)
+            && /^[0-9a-f]{40}$/.test(cached.commit) && cached.expiresAt > Date.now() - 24 * 60 * 60_000) catalogCache = cached;
+    } catch { /* First boot, expired or corrupt metadata: load the catalog normally. */ }
+}
 
 function githubHeaders(): Record<string, string> {
     const headers: Record<string, string> = { Accept: 'application/vnd.github+json', 'User-Agent': 'llm-d-prism' };
@@ -49,21 +73,8 @@ function githubHeaders(): Record<string, string> {
     return headers;
 }
 
-function curlText(url: string, accept = 'application/vnd.github+json'): string {
-    const args = ['-fsSL', '--max-time', '30', '-H', `Accept: ${accept}`, '-H', 'User-Agent: llm-d-prism'];
-    if (process.env.GITHUB_TOKEN) args.push('-H', `Authorization: Bearer ${process.env.GITHUB_TOKEN}`);
-    args.push(url);
-    return execFileSync('curl', args, { encoding: 'utf8', timeout: 35_000, stdio: ['ignore', 'pipe', 'ignore'] });
-}
-
 async function fetchText(url: string, accept = 'application/vnd.github+json'): Promise<string> {
-    try {
-        const response = await fetch(url, { headers: { ...githubHeaders(), Accept: accept } });
-        if (!response.ok) throw Object.assign(new Error(`Official llm-d guide request failed (${response.status})`), { status: response.status });
-        return response.text();
-    } catch (error) {
-        try { return curlText(url, accept); } catch { throw error; }
-    }
+    return readGuideSource(url, { ...githubHeaders(), Accept: accept });
 }
 
 function githubContentUrl(repository: string, manifestPath: string, ref: string): string {
@@ -83,14 +94,7 @@ async function loadGuidePaths(): Promise<{ paths: string[]; commit: string; loca
     }
     try {
         const url = `${GITHUB_API}/repos/${GITHUB_REPOSITORY}/git/trees/${encodeURIComponent(GITHUB_REF)}?recursive=1`;
-        let payload: JsonRecord;
-        try {
-            const response = await fetch(url, { headers: githubHeaders() });
-            if (!response.ok) throw new Error(`GitHub tree returned ${response.status}`);
-            payload = await response.json() as JsonRecord;
-        } catch {
-            payload = JSON.parse(curlText(url)) as JsonRecord;
-        }
+        const payload = JSON.parse(await fetchText(url)) as JsonRecord;
         const paths = Array.isArray(payload.tree) ? payload.tree
             .filter((item: JsonRecord) => item.type === 'blob' && /^guides\/[^/]+\/modelserver\/.+\.ya?ml$/i.test(String(item.path)))
             .map((item: JsonRecord) => String(item.path)) : [];
@@ -139,9 +143,27 @@ function catalogFromPaths(paths: string[]): CatalogEntry[] {
 
 async function getCatalog() {
     if (catalogCache && catalogCache.expiresAt > Date.now()) return catalogCache;
-    const { paths, commit, localRoot } = await loadGuidePaths();
-    catalogCache = { expiresAt: Date.now() + CATALOG_TTL_MS, paths, catalog: catalogFromPaths(paths), commit, localRoot };
-    return catalogCache;
+    if (!catalogPending) {
+        catalogPending = loadGuidePaths().then(({ paths, commit, localRoot }) => {
+            catalogCache = { expiresAt: Date.now() + CATALOG_TTL_MS, paths, catalog: catalogFromPaths(paths), commit, localRoot };
+            if (!localRoot) {
+                try {
+                    fs.mkdirSync(GUIDE_CACHE_ROOT, { recursive: true, mode: 0o700 });
+                    const temporary = `${catalogFile}.${process.pid}.tmp`;
+                    fs.writeFileSync(temporary, JSON.stringify(catalogCache), { mode: 0o600 });
+                    fs.renameSync(temporary, catalogFile);
+                } catch { /* Disk caching is optional. */ }
+            }
+            return catalogCache;
+        }).finally(() => { catalogPending = null; });
+    }
+    if (catalogCache) {
+        // Serve the last successful catalog while refreshing its pinned commit.
+        // A failure keeps the existing usable source instead of blocking editing.
+        void catalogPending.catch(() => {});
+        return catalogCache;
+    }
+    return catalogPending;
 }
 
 function commandOutput(command: string, args: string[], timeout = 4000): string {
@@ -168,20 +190,14 @@ function parseAccelerators(): JsonRecord {
     return { vendor: 'none', model: null, count: 0, memoryGiB: null, devices: [] };
 }
 
-function machineProfile(): JsonRecord {
+function machineProfile(inspectAccelerators = true): JsonRecord {
     return {
         hostname: os.hostname(),
         platform: `${os.type()} ${os.release()} ${os.arch()}`,
         cpu: { model: os.cpus()[0]?.model || 'unknown', logicalCores: os.cpus().length },
         memoryGiB: Number((os.totalmem() / 1024 ** 3).toFixed(1)),
-        accelerator: parseAccelerators(),
+        accelerator: inspectAccelerators ? parseAccelerators() : { vendor: 'none', count: 0, devices: [] },
     };
-}
-
-function kubectlJson(kubeconfig: string | null, args: string[]): JsonRecord | null {
-    const output = commandOutput('kubectl', [...(kubeconfig ? ['--kubeconfig', kubeconfig] : []), ...args], 12_000);
-    if (!output) return null;
-    try { return JSON.parse(output); } catch { return null; }
 }
 
 function quantityNumber(value: unknown): number {
@@ -256,16 +272,9 @@ function clusterProfile(version: JsonRecord, nodes: JsonRecord, deviceClasses: J
     };
 }
 
-function discoverLocalCluster(kubeconfig: string | null = null): JsonRecord | null {
-    const version = kubectlJson(kubeconfig, ['version', '-o', 'json']);
-    const nodes = kubectlJson(kubeconfig, ['get', 'nodes', '-o', 'json']);
-    if (!version || !nodes) return null;
-    return clusterProfile(
-        version,
-        nodes,
-        kubectlJson(kubeconfig, ['get', 'deviceclasses.resource.k8s.io', '-o', 'json']),
-        kubectlJson(kubeconfig, ['get', 'resourceslices.resource.k8s.io', '-o', 'json']),
-    );
+async function discoverLocalCluster(kubeconfig: string | null = null): Promise<JsonRecord | null> {
+    const inspected = await inspectPlanningCluster(kubeconfig);
+    return inspected ? clusterProfile(inspected.version, inspected.nodes, inspected.deviceClasses, inspected.resourceSlices) : null;
 }
 
 function inspectionSections(output: string): Record<string, string> {
@@ -933,32 +942,34 @@ export async function loadManifests(guide: string, accelerator: string, modelSer
     const selection = selectManifestPaths(cache.paths, guide, accelerator, modelServer, requestedVariant);
     modelServer = selection.modelServer;
     const { variant, selected, guidePath } = selection;
-    const files = cache.localRoot
-        ? selected.map((manifestPath) => ({
-            path: manifestPath,
-            content: fs.readFileSync(path.join(cache.localRoot!, manifestPath), 'utf8'),
-        }))
-        : await Promise.all(selected.map(async (manifestPath) => ({
-            path: manifestPath,
-            content: await fetchText(
-                githubContentUrl(GITHUB_REPOSITORY, manifestPath, cache.commit),
-                'application/vnd.github.raw+json',
-            ),
-        })));
-    const kustomizeSource = cache.localRoot
-        ? path.join(cache.localRoot, guidePath)
-        : `https://github.com/${GITHUB_REPOSITORY}//${guidePath}?ref=${encodeURIComponent(GITHUB_REF)}`;
-    const rendered = commandOutput('kubectl', ['kustomize', kustomizeSource], 60_000);
-    if (!rendered) {
-        throw Object.assign(new Error('Could not render the selected official guide with kubectl kustomize'), { status: 502 });
-    }
-    return {
-        modelServer,
-        variant,
-        files,
-        rendered,
-        source: { repository: GITHUB_REPOSITORY, requestedRef: GITHUB_REF, commit: cache.commit },
-    };
+    const cacheKey = cache.localRoot ? null : JSON.stringify([GITHUB_REPOSITORY, cache.commit, guidePath, variant, modelServer]);
+    return loadCachedManifest(cacheKey, async () => {
+        const kustomizeSource = cache.localRoot
+            ? path.join(cache.localRoot, guidePath)
+            : `https://github.com/${GITHUB_REPOSITORY}//${guidePath}?ref=${encodeURIComponent(cache.commit)}`;
+        const [files, { stdout: rendered }] = await Promise.all([
+            cache.localRoot
+                ? Promise.resolve(selected.map((manifestPath) => ({
+                    path: manifestPath,
+                    content: fs.readFileSync(path.join(cache.localRoot!, manifestPath), 'utf8'),
+                })))
+                : Promise.all(selected.map(async (manifestPath) => ({
+                    path: manifestPath,
+                    content: await fetchText(githubContentUrl(GITHUB_REPOSITORY, manifestPath, cache.commit), 'application/vnd.github.raw+json'),
+                }))),
+            execFileAsync('kubectl', ['kustomize', kustomizeSource], { encoding: 'utf8', timeout: 60_000, maxBuffer: 16 * 1024 * 1024 }),
+        ]);
+        if (!rendered) {
+            throw Object.assign(new Error('Could not render the selected official guide with kubectl kustomize'), { status: 502 });
+        }
+        return {
+            modelServer,
+            variant,
+            files,
+            rendered,
+            source: { repository: GITHUB_REPOSITORY, requestedRef: GITHUB_REF, commit: cache.commit },
+        };
+    });
 }
 
 function normalizedRepository(value: string): string {
@@ -1058,7 +1069,32 @@ guidePlanningRouter.get('/api/guide-planning/catalog', async (_req, res) => {
     }
 });
 
+guidePlanningRouter.post('/api/guide-planning/prepare', async (req, res) => {
+    try {
+        const { guide, accelerator, modelServer, guideVariant = '' } = req.body || {};
+        if (![guide, accelerator, modelServer].every((value) => typeof value === 'string' && value.trim())) {
+            return res.status(400).json({ error: 'Guide, accelerator and model server are required' });
+        }
+        const source = await loadManifests(guide, accelerator, modelServer, String(guideVariant));
+        return res.json({ ready: true, commit: source.source.commit });
+    } catch {
+        // A prefetch failure is non-fatal; an explicit plan will retry it.
+        return res.status(502).json({ error: 'Guide preparation failed; retry when generating configuration' });
+    }
+});
+
 guidePlanningRouter.post('/api/guide-planning/plan', async (req, res) => {
+    const started = performance.now();
+    const timings: Record<string, number> = {};
+    const measure = async <T,>(name: string, work: () => Promise<T>): Promise<T> => {
+        const began = performance.now();
+        try { return await work(); }
+        finally { timings[name] = Math.round(performance.now() - began); }
+    };
+    const timingHeader = () => {
+        timings.total = Math.round(performance.now() - started);
+        res.setHeader('Server-Timing', Object.entries(timings).map(([name, duration]) => `${name};dur=${duration}`).join(', '));
+    };
     try {
         const guide = String(req.body?.guide || '').trim();
         const accelerator = String(req.body?.accelerator || '').trim();
@@ -1081,9 +1117,11 @@ guidePlanningRouter.post('/api/guide-planning/plan', async (req, res) => {
         }
         const guideSource = req.body?.source && typeof req.body.source === 'object' ? req.body.source : { mode: 'official' };
         const guideVariant = String(req.body?.guideVariant || '').trim();
-        const [manifestSet, localMachine] = await Promise.all([loadSelectedManifests(guide, accelerator, modelServer, guideSource, guideVariant), Promise.resolve(remote ? null : machineProfile())]);
-        const detectedMachine = remote?.machine || localMachine!;
-        const detectedCluster = kubernetesMode === 'disabled' ? null : remote ? remote.cluster : discoverLocalCluster(sessionKubeconfig);
+        const [manifestSet, detectedCluster] = await Promise.all([
+            measure('guide_source', () => loadSelectedManifests(guide, accelerator, modelServer, guideSource, guideVariant)),
+            measure('cluster_checks', () => kubernetesMode === 'disabled' ? Promise.resolve(null) : remote ? Promise.resolve(remote.cluster) : discoverLocalCluster(sessionKubeconfig)),
+        ]);
+        const detectedMachine = remote?.machine || machineProfile(!detectedCluster);
         if (kubernetesMode === 'required' && !detectedCluster?.preflightPassed) {
             throw Object.assign(new Error('No accessible Kubernetes cluster was found in the selected machine\'s current kubectl context'), { status: 400 });
         }
@@ -1091,6 +1129,7 @@ guidePlanningRouter.post('/api/guide-planning/plan', async (req, res) => {
         const machine = cluster?.accelerator
             ? { ...detectedMachine, accelerator: cluster.accelerator }
             : detectedMachine;
+        const renderingStarted = performance.now();
         const documents: any[] = [];
         yaml.loadAll(manifestSet.rendered, (document) => { if (document) documents.push(document); });
         const planned = planDocuments(documents, model, machine, cluster, req.body || {});
@@ -1108,8 +1147,11 @@ guidePlanningRouter.post('/api/guide-planning/plan', async (req, res) => {
         const deployment = deploymentContract(planned.documents, guide);
         const plannedYaml = planned.documents.map((document) => yaml.dump(document, { noRefs: true, lineWidth: 120 })).join('---\n');
         const status = cluster?.preflightPassed && !planned.validation.errors.length ? 'VERIFIED' : 'PLANNED';
+        timings.render = Math.round(performance.now() - renderingStarted);
+        timingHeader();
         return res.json({
             status,
+            timings,
             source: { ...manifestSet.source, guide, accelerator, modelServer: manifestSet.modelServer || modelServer, variant: manifestSet.variant, files: manifestSet.files.map((file) => file.path) },
             environment: { machineMode: environment.mode === 'remote' ? 'remote' : 'current', kubernetesMode, kubernetesDetected: Boolean(detectedCluster?.preflightPassed), clusterSessionId: clusterSessionId || null },
             baseManifest: manifestSet.files.map((file) => ({ path: file.path, content: file.content })),
@@ -1127,6 +1169,7 @@ guidePlanningRouter.post('/api/guide-planning/plan', async (req, res) => {
         const status = typeof error === 'object' && error && 'status' in error ? Number((error as JsonRecord).status) : 500;
         const message = error instanceof Error ? error.message : 'Guide planning failed';
         console.error('[Guide Planning]', message);
+        timingHeader();
         return res.status(status >= 400 && status < 600 ? status : 500).json({ error: message });
     }
 });

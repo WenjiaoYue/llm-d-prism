@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronDown, Database, HardDrive, Network, Search } from 'lucide-react';
+import { ChevronDown, Database, HardDrive, Network, Search, X } from 'lucide-react';
 import { cn } from '../../utils/cn';
 import { kindLabel, statusDotClass, statusLabel } from '../StorageManagement/storagePresentation';
 
@@ -41,6 +41,7 @@ export function StorageVolumeSelect({
     className = '',
     buttonClassName = '',
     optionDetail,
+    clearable = false,
 }) {
     const [open, setOpen] = useState(false);
     const [search, setSearch] = useState('');
@@ -111,7 +112,10 @@ export function StorageVolumeSelect({
                     {selected && <StorageKindIcon kind={selected.kind} />}
                     <span className={cn('truncate', !selected && 'text-slate-500')}>{volumes.length ? label : emptyLabel}</span>
                 </span>
-                <ChevronDown size={15} className={cn('shrink-0 text-slate-500 transition', open && 'rotate-180')} aria-hidden="true" />
+                <span className="flex shrink-0 items-center gap-1">
+                    {clearable && selected && <span role="button" tabIndex={0} aria-label="Clear storage selection" onClick={(event) => { event.stopPropagation(); choose(''); }} onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); event.stopPropagation(); choose(''); } }} className="rounded p-0.5 text-slate-500 hover:bg-slate-800 hover:text-slate-200"><X size={14} /></span>}
+                    <ChevronDown size={15} className={cn('text-slate-500 transition', open && 'rotate-180')} aria-hidden="true" />
+                </span>
             </button>
             {open && (
                 <div className="absolute z-30 mt-1 w-full overflow-hidden rounded-lg border border-slate-700 bg-slate-950 shadow-xl">

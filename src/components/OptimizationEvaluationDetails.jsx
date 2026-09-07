@@ -13,7 +13,7 @@ async function api(path, options = {}) {
     return payload;
 }
 
-function tone(status) {
+function evaluationStatusTone(status) {
     if (["succeeded", "ready"].includes(status)) return "border-emerald-500/30 bg-emerald-500/10 text-emerald-200";
     if (["failed", "cancelled"].includes(status)) return "border-red-500/30 bg-red-500/10 text-red-200";
     if (["running", "benchmarking", "deploying"].includes(status)) return "border-cyan-500/30 bg-cyan-500/10 text-cyan-200";
@@ -856,8 +856,6 @@ export default function OptimizationEvaluationDetails({ onNavigate }) {
                 <div><p className="text-[9px] font-bold uppercase tracking-[0.2em] text-cyan-400">Optimization / Evaluation</p><h1 className="mt-1 text-2xl font-bold tracking-tight">Benchmark intelligence</h1><p className="mt-1 font-mono text-[10px] text-slate-600">{evaluationId || "No evaluation selected"}</p></div>
             </div>
             <div className="flex items-center gap-2">
-                <button title="Download a portable Markdown benchmark report" disabled={!details} onClick={downloadReport} className="inline-flex h-9 items-center gap-2 rounded-lg border border-cyan-500/40 bg-cyan-500/5 px-3 text-xs text-cyan-200 hover:border-cyan-400 disabled:opacity-40"><Download className="h-4 w-4" /> Download report</button>
-                <button title="Share this interactive benchmark report" disabled={!details} onClick={shareReport} className="inline-flex h-9 items-center gap-2 rounded-lg border border-violet-500/40 bg-violet-500/5 px-3 text-xs text-violet-200 hover:border-violet-400 disabled:opacity-40"><Share2 className="h-4 w-4" /> {shareStatus || "Share"}</button>
                 <button title="Send benchmark results to Simulate & TCO" disabled={!benchmarks.length} onClick={sendToSimulate} className="inline-flex h-9 items-center gap-2 rounded-lg border border-emerald-500/40 bg-emerald-500/5 px-3 text-xs text-emerald-200 hover:border-emerald-400 disabled:opacity-40"><Send className="h-4 w-4" /> Send to Simulate &amp; TCO</button>
                 <button title="Refresh deployment status and details" onClick={() => loadDetails({ refreshDeployments: true })} className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-slate-700 bg-slate-900 text-slate-300 hover:border-cyan-500 hover:text-cyan-200"><RefreshCw className={`h-4 w-4 ${loading ? "animate-spin" : ""}`} /></button>
             </div>

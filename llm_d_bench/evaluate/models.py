@@ -152,6 +152,7 @@ class BenchmarkScenario(BaseModel):
 class BenchmarkPlan(BaseModel):
     id: str = Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
     configuration_artifact_id: str = Field(min_length=36, max_length=36)
+    deployment_name: str | None = Field(default=None, min_length=1, max_length=120)
     benchmark: BenchmarkSpec = Field(default_factory=BenchmarkSpec)
     include_baseline: bool = True
     baseline_type: Literal[

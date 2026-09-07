@@ -33,9 +33,10 @@ import StorageManagementPage from './components/StorageManagement/StorageManagem
 import ModelCachePage from './components/ModelCache/ModelCachePage';
 import SubmitValidationPage from './components/DataConnections/SubmitValidationPage';
 import OptimizationEvaluateWorkspace from './components/OptimizationEvaluateWorkspaceV2';
-import EvaluationDashboard from './components/EvaluationDashboard';
+import EvaluationDashboardEntry from './components/EvaluationDashboardEntry';
+import EvaluationTaskWizard from './components/EvaluationTaskWizard';
 import OptimizationEvaluationDetails from './components/OptimizationEvaluationDetails';
-import OptimizationConfiguration from './components/OptimizationConfiguration';
+import OptimizationConfigurationEntry from './components/OptimizationConfigurationEntry';
 import SimulationDashboard from './components/SimulationDashboard';
 import OptimizationStage, { OptimizationOverview } from './components/OptimizationWorkspace/OptimizationWorkspace';
 import { WorkflowProvider } from './components/OptimizationWorkspace/WorkflowContext';
@@ -314,9 +315,10 @@ function App() {
             {currentView === 'model-cache' && <ModelCachePage onNavigate={handleNavigate} />}
             {currentView === 'optimization-deployments' && <DeploymentManagementPage onNavigate={handleNavigate} />}
             {currentView === 'model-market' && <ModelMarketPage onNavigate={handleNavigate} />}
-            {currentView === 'optimization-evaluate' && <EvaluationDashboard onNavigate={handleNavigate} />}
+            {currentView === 'optimization-evaluate' && <EvaluationDashboardEntry onNavigate={handleNavigate} />}
+            {currentView === 'optimization-evaluate-new' && <EvaluationTaskWizard onNavigate={handleNavigate} />}
             {currentView === 'optimization-evaluation-details' && <OptimizationEvaluationDetails onNavigate={handleNavigate} />}
-            {currentView === 'optimization-explore' && <OptimizationConfiguration onNavigate={handleNavigate} />}
+            {currentView === 'optimization-explore' && <OptimizationConfigurationEntry onNavigate={handleNavigate} />}
             {currentView === 'optimization-deploy' && <OptimizationEvaluateWorkspace onNavigate={handleNavigate} />}
             {currentView === 'optimization-workspace' && <OptimizationOverview onNavigateBack={() => handleNavigate('home')} onNavigate={handleNavigate} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} />}
             {currentView === 'optimization-simulate' && <SimulationDashboard onNavigateBack={() => handleNavigate('home')} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} />}

@@ -30,6 +30,9 @@ assert.match(markdown, /VRAM \+ CPU RAM · Qwen3-32B.*VRAM-only · Qwen3-32B/);
 assert.match(markdown, /190 \(-99\.7%\)/);
 assert.match(markdown, /300 \(-99\.5%\)/);
 assert.match(markdown, /Interactive report.*https:\/\/prism\.example/);
+assert.match(markdown, /## Precise Prefix Cache routing evidence/);
+assert.match(markdown, /KV events.*precise per-pod block index/);
+assert.match(markdown, /Precise versus approximate routing/);
 assert.strictEqual(evaluationReportFilename(details), "qwen-routing-benchmark-report.md");
 
 console.log("evaluationReport tests passed");
