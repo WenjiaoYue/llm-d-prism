@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from typing import Annotated
 
@@ -223,6 +224,146 @@ async def get_execution(execution_id: str):
     if context is None:
         raise HTTPException(status_code=404, detail="deployment execution not found")
     return context.api_payload()
+
+
+def _resolve_execution_cluster_id(context) -> str | None:
+    if context.cluster_id:
+        return context.cluster_id
+    if context.cluster_session_id:
+        from llm_d_bench.cluster import sessions
+        session = sessions.get_session(context.cluster_session_id)
+        if session:
+            return session.server_id
+    return None
+
+
+@router.get("/executions/{execution_id}/pods")
+async def get_execution_pods(execution_id: str):
+    """Return status and metadata for all pods running in the deployment's namespace."""
+    context = find_execution_context(execution_id)
+    if context is None:
+        return {"execution_id": execution_id, "namespace": None, "pods": [], "error": "Deployment initializing..."}
+    if not context.namespace:
+        return {"execution_id": execution_id, "namespace": None, "pods": []}
+
+    cluster_id = _resolve_execution_cluster_id(context)
+    from llm_d_bench.utils.kubernetes import run_kubectl
+
+    try:
+        result = await run_kubectl(
+            ["get", "pods", "--namespace", context.namespace, "-o", "json"],
+            cluster_id=cluster_id,
+            timeout=15,
+        )
+    except (FileNotFoundError, TimeoutError) as error:
+        return {"execution_id": execution_id, "namespace": context.namespace, "pods": [], "error": str(error)}
+
+    if result.returncode != 0:
+        return {
+            "execution_id": execution_id,
+            "namespace": context.namespace,
+            "pods": [],
+            "error": (result.stderr or result.stdout or "kubectl get pods failed").strip(),
+        }
+
+    try:
+        payload = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        return {"execution_id": execution_id, "namespace": context.namespace, "pods": [], "error": "invalid JSON"}
+
+    items = payload.get("items") or []
+    pods = []
+    for item in items:
+        metadata = item.get("metadata") or {}
+        status = item.get("status") or {}
+        spec = item.get("spec") or {}
+        conditions = status.get("conditions") or []
+        container_statuses = status.get("containerStatuses") or status.get("container_statuses") or []
+        init_statuses = status.get("initContainerStatuses") or []
+
+        ready = any(c.get("type") == "Ready" and c.get("status") == "True" for c in conditions)
+
+        restarts = sum(cs.get("restartCount", 0) for cs in container_statuses) + sum(
+            cs.get("restartCount", 0) for cs in init_statuses
+        )
+
+        status_reason = status.get("phase", "Unknown")
+        for cs in container_statuses + init_statuses:
+            state = cs.get("state") or {}
+            if "waiting" in state:
+                status_reason = state["waiting"].get("reason") or status_reason
+            elif "terminated" in state and state["terminated"].get("reason"):
+                status_reason = state["terminated"].get("reason")
+
+        containers = []
+        for cs in container_statuses:
+            c_state = "running" if "running" in cs.get("state", {}) else "waiting" if "waiting" in cs.get("state", {}) else "terminated" if "terminated" in cs.get("state", {}) else "unknown"
+            containers.append({
+                "name": cs.get("name"),
+                "image": cs.get("image"),
+                "ready": bool(cs.get("ready")),
+                "restart_count": cs.get("restartCount", 0),
+                "state": c_state,
+            })
+
+        pods.append({
+            "name": metadata.get("name"),
+            "namespace": metadata.get("namespace"),
+            "phase": status.get("phase", "Unknown"),
+            "ready": ready,
+            "pod_ip": status.get("podIP"),
+            "node_name": spec.get("nodeName"),
+            "restarts": restarts,
+            "status_reason": status_reason,
+            "containers": containers,
+            "creation_timestamp": metadata.get("creationTimestamp"),
+        })
+
+    return {
+        "execution_id": execution_id,
+        "namespace": context.namespace,
+        "pods": pods,
+    }
+
+
+@router.get("/executions/{execution_id}/pods/{pod_name}/logs")
+async def get_execution_pod_logs(
+    execution_id: str,
+    pod_name: str,
+    container: str | None = None,
+    tail: int = Query(default=200, ge=1, le=2000),
+    previous: bool = False,
+):
+    """Return logs for a specific pod or container within the deployment's namespace."""
+    context = find_execution_context(execution_id)
+    if context is None:
+        raise HTTPException(status_code=404, detail="deployment execution not found")
+    if not context.namespace:
+        raise HTTPException(status_code=422, detail="deployment has no namespace")
+
+    cluster_id = _resolve_execution_cluster_id(context)
+    from llm_d_bench.utils.kubernetes import run_kubectl
+
+    cmd = ["logs", pod_name, "--namespace", context.namespace, f"--tail={tail}"]
+    if container:
+        cmd.append(f"--container={container}")
+    if previous:
+        cmd.append("--previous")
+
+    try:
+        result = await run_kubectl(cmd, cluster_id=cluster_id, timeout=20)
+    except (FileNotFoundError, TimeoutError) as error:
+        raise HTTPException(status_code=502, detail=str(error)) from error
+
+    logs = (result.stdout if result.returncode == 0 else result.stderr or result.stdout or "").strip()
+    return {
+        "execution_id": execution_id,
+        "namespace": context.namespace,
+        "pod_name": pod_name,
+        "container": container,
+        "logs": logs,
+        "success": result.returncode == 0,
+    }
 
 
 @router.patch("/executions/{execution_id}")

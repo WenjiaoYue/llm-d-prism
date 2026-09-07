@@ -66,7 +66,7 @@ import {
 } from './ui';
 import { MultiSelectDropdown } from './common';
 import { downloadFile } from '../utils/download';
-import { connectDeploymentExecution, getDeploymentExecutions } from './OptimizationWorkspace/remoteDeployBackend';
+import { getDeploymentExecutions } from './OptimizationWorkspace/remoteDeployBackend';
 import SimulationIcon from './SimulationIcon';
 
 const FALLBACK_SCENARIOS = [
@@ -262,11 +262,25 @@ function formatDurationSeconds(value) {
 }
 
 function formatDuration(task, summary, nowMs = Date.now()) {
-    if (RUNNING_STATUSES.has(String(task?.status || '').toLowerCase())) {
+    const running = RUNNING_STATUSES.has(String(task?.status || '').toLowerCase());
+    if (running) {
         const elapsed = String(task?.progress_message || '').match(
             /Simulation running\s*·\s*([\d.]+)s elapsed/
         );
         if (elapsed) return formatDurationSeconds(Number(elapsed[1]));
+        // The dashboard clock is anchored to when the backend tool
+        // (aiperf/trace-replayer) actually became ready and started running,
+        // not to when the task was picked up — pod launch, data staging, and
+        // on-demand tool installation shouldn't make the timer appear to be
+        // running before there's really anything to measure.
+        if (task?.execution_started_at) {
+            const start = new Date(task.execution_started_at);
+            const elapsedSeconds = (new Date(nowMs).getTime() - start.getTime()) / 1000;
+            if (Number.isFinite(elapsedSeconds) && elapsedSeconds >= 0) {
+                return formatDurationSeconds(elapsedSeconds);
+            }
+        }
+        return 'Preparing…';
     }
     if (task?.started_at) {
         const start = new Date(task.started_at);
@@ -707,6 +721,7 @@ export default function SimulationDashboard({ onToggleMobileNav, embedded = fals
     }, []);
 
     useEffect(() => {
+        if (form.endpointMode === 'deployment') return undefined;
         const endpointUrl = form.endpointUrl.trim();
         if (!endpointUrl) {
             resetModelDiscovery();
@@ -722,7 +737,7 @@ export default function SimulationDashboard({ onToggleMobileNav, embedded = fals
             void discoverEndpointModels(endpointUrl);
         }, 500);
         return () => window.clearTimeout(timeout);
-    }, [discoverEndpointModels, form.endpointUrl, resetModelDiscovery]);
+    }, [discoverEndpointModels, form.endpointMode, form.endpointUrl, resetModelDiscovery]);
 
     const updateExternalEndpoint = (value) => {
         resetModelDiscovery();
@@ -771,16 +786,25 @@ export default function SimulationDashboard({ onToggleMobileNav, embedded = fals
         resetModelDiscovery();
         setConnectingDeployment(true);
         try {
-            const payload = await connectDeploymentExecution(deployment.execution_id);
-            if (!payload?.success || !payload?.endpoint) {
-                throw new Error(payload?.error || 'A port-forward to the deployment could not be established.');
+            // The deployment's in-cluster Service URL is already known from the
+            // deployment list (see getDeploymentExecutions below) — simulation no
+            // longer opens a host-side kubectl port-forward for this, since a
+            // port-forward to a Service pins its whole tunnel to one backing pod
+            // and defeats load-balanced traffic generation. The backend re-resolves
+            // and pins this to the deployment's namespace when the task runs.
+            if (!deployment.endpoint) {
+                throw new Error('This deployment does not expose an in-cluster endpoint yet.');
             }
+            const modelName = deployment.model || deployment.model_name || '';
             setForm((current) => ({
                 ...current,
                 endpointDeployment: deploymentKey,
-                endpointUrl: payload.endpoint,
-                modelName: '',
+                endpointUrl: deployment.endpoint,
+                modelName,
             }));
+            if (modelName) {
+                setEndpointModels([modelName]);
+            }
         } catch (error) {
             resetModelDiscovery();
             setForm((current) => ({
@@ -1059,6 +1083,17 @@ export default function SimulationDashboard({ onToggleMobileNav, embedded = fals
         () => backends.find((item) => (item.name || item.id || item.value) === form.backend),
         [backends, form.backend]
     );
+    const selectedEndpointDeployment = useMemo(
+        () => endpointDeployments.find((deployment) => deployment.execution_id === form.endpointDeployment),
+        [endpointDeployments, form.endpointDeployment]
+    );
+    const incompatibleDeploymentGuideError = (
+        form.endpointMode === 'deployment'
+        && selectedEndpointDeployment?.guide
+        && (selectedBackend?.capabilities?.incompatible_deployment_guides || []).includes(selectedEndpointDeployment.guide)
+    )
+        ? `${selectedBackend?.display_name || displayName(form.backend)} does not support the "${selectedEndpointDeployment.guide}" deployment guide. Choose a different backend or target a different deployment.`
+        : '';
     const traceFormatCapabilities = (
         selectedBackend?.capabilities?.trace_format_capabilities?.[form.traceFormat] || {}
     );
@@ -1355,6 +1390,7 @@ export default function SimulationDashboard({ onToggleMobileNav, embedded = fals
                 }
             }
             if (!form.modelName.trim()) next.push('Model name is required.');
+            if (incompatibleDeploymentGuideError) next.push(incompatibleDeploymentGuideError);
             if (form.backend === 'aiperf') {
                 aiperfAdvancedOptions.forEach((option) => {
                     const value = form[AIPERF_OPTION_FORM_KEYS[option.name]];
@@ -2759,7 +2795,7 @@ export default function SimulationDashboard({ onToggleMobileNav, embedded = fals
                                         </div>
                                         {connectingDeployment && (
                                             <p className="mt-3 flex items-center gap-2 text-xs text-amber-300">
-                                                <Spinner /> Establishing port-forward…
+                                                <Spinner /> Resolving deployment endpoint…
                                             </p>
                                         )}
                                         {endpointDeploymentError && (

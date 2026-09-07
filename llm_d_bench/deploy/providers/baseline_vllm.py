@@ -158,7 +158,7 @@ class BaselineVllmAdapter:
 
     async def cleanup(self, execution, artifact, *, force: bool = False):
         status, stdout, stderr = await self._runner([
-            "kubectl", "delete", "namespace", execution["namespace"], "--wait=false", "--ignore-not-found=true",
+            "kubectl", "delete", "namespace", execution["namespace"], "--ignore-not-found=true",
         ])
         if artifact.manifest_ref:
             shutil.rmtree(Path(artifact.manifest_ref).parent, ignore_errors=True)
@@ -264,7 +264,10 @@ class BaselineVllmAdapter:
             "enableServiceLinks": False,
             "containers": [{
                 "name": "modelserver", "image": parameters["image"], "command": ["vllm", "serve"], "args": args,
-                "env": environment, "ports": [{"containerPort": 8000}],
+                # Named "modelserver" to match the PodMonitor's named-port
+                # selector (see monitoring/deployment/service.py); an unnamed
+                # port cannot be scraped by that PodMonitor at all.
+                "env": environment, "ports": [{"name": "modelserver", "containerPort": 8000}],
                 "resources": {"claims": [{"name": claim_name}]},
                 "readinessProbe": {"httpGet": {"path": "/health", "port": 8000}, "periodSeconds": 5, "failureThreshold": 360},
             }],

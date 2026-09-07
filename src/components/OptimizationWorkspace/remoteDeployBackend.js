@@ -132,6 +132,25 @@ export async function getDeploymentExecution(executionId) {
     return payload;
 }
 
+export async function getDeploymentExecutionPods(executionId) {
+    const response = await fetch(`/api/v1/deployments/executions/${encodeURIComponent(executionId)}/pods`);
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(extractError(payload, response));
+    return payload;
+}
+
+export async function getDeploymentExecutionPodLogs(executionId, podName, { container, tail = 200, previous = false } = {}) {
+    const params = new URLSearchParams();
+    if (container) params.set('container', container);
+    if (tail) params.set('tail', String(tail));
+    if (previous) params.set('previous', 'true');
+    const suffix = params.size ? `?${params.toString()}` : '';
+    const response = await fetch(`/api/v1/deployments/executions/${encodeURIComponent(executionId)}/pods/${encodeURIComponent(podName)}/logs${suffix}`);
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(extractError(payload, response));
+    return payload;
+}
+
 export async function connectDeploymentExecution(executionId) {
     return post(`/api/v1/deployments/executions/${encodeURIComponent(executionId)}/endpoint`, {});
 }
@@ -179,6 +198,12 @@ export function pendingDeploymentExecutions(runs, executionIds = new Set()) {
             const configuration = run.source_configurations?.[deploymentCase.source_configuration_ordinal] || {};
             const content = configuration.content || {};
             const decode = content.decode || content.serving || {};
+            const runtime = content.runtime || {};
+            const customParameters = content.customParameters || [];
+            const paramsMap = {};
+            for (const p of customParameters) {
+                if (p?.name) paramsMap[p.name] = p.value;
+            }
             const provenance = deploymentCase.create_request?.provenance || run.provenance || {};
             return {
                 execution_id: `pending:${run.id}:${deploymentCase.id}`,
@@ -194,7 +219,18 @@ export function pendingDeploymentExecutions(runs, executionIds = new Set()) {
                 guide: deploymentCase.provider_ref || configuration.provider_ref || null,
                 replicas: decode.replicaCount ?? null,
                 tensor_parallel_size: decode.tensorParallelSize ?? null,
-                image: content.runtime?.image || null,
+                max_model_len: decode.maxModelLen ?? null,
+                gpu_memory_utilization: paramsMap['gpu-memory-utilization'] ?? null,
+                enable_prefix_caching: paramsMap['enable-prefix-caching'] ?? null,
+                max_num_seqs: paramsMap['max-num-seqs'] ?? null,
+                max_num_batched_tokens: paramsMap['max-num-batched-tokens'] ?? null,
+                storage_type: runtime.storageType || (runtime.storageVolumeId ? 'model-cache' : runtime.pvcName ? 'pvc' : runtime.mountPath ? 'local-cache' : null),
+                storage_volume_id: runtime.storageVolumeId || null,
+                mount_path: runtime.mountPath || null,
+                pvc_name: runtime.pvcName || null,
+                image: runtime.image || null,
+                custom_parameters: customParameters,
+                failure: deploymentCase.failure || null,
                 preserve_deployment: false,
                 created_at: run.created_at,
                 updated_at: run.started_at || run.created_at,

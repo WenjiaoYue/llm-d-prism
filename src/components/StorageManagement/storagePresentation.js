@@ -173,11 +173,18 @@ export function deletionBlockedReason(item) {
     return '';
 }
 
-export function summarizeStatuses(items) {
-    const summary = { total: items.length, ready: 0, pending: 0, failed: 0, deleting: 0 };
+export function summarizeStatuses(items, resourceStatuses = {}) {
+    const summary = { total: items.length, ready: 0, pending: 0, failed: 0, deleting: 0, attention: 0 };
     for (const item of items) {
-        const status = item?.status;
-        if (status && Object.prototype.hasOwnProperty.call(summary, status)) summary[status] += 1;
+        const claims = (resourceStatuses[item?.id] || {}).persistentVolumeClaims || [];
+        const pvc = claims.length ? claims[0] : null;
+        const pv = pvc ? pvc.persistentVolume : null;
+        const status = effectiveStorageStatus(item, pvc, pv);
+        if (status && Object.prototype.hasOwnProperty.call(summary, status)) {
+            summary[status] += 1;
+        } else if (status) {
+            summary.failed += 1;
+        }
     }
     return summary;
 }

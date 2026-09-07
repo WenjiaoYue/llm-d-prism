@@ -6,9 +6,14 @@ import { listStorageVolumes } from '../StorageManagement/storageManagementBacken
 import { loadModelSecrets } from '../OptimizationWorkspace/clusterBackend';
 import { errorMessage } from './modelCachePresentation';
 import { HuggingFaceModelPickerModal } from './HuggingFaceModelPickerModal';
+import { ModelMarketPickerModal } from './ModelMarketPickerModal';
+import { MODELS } from '../../data/modelCatalog';
 
 const REPO_ID_PATTERN = /^[\w.-]+\/[\w.-]+$/;
-const MODEL_SOURCES = [{ value: 'huggingface', label: 'Hugging Face' }];
+const MODEL_SOURCES = [
+    { value: 'huggingface', label: 'Hugging Face' },
+    { value: 'model-market', label: 'Model Market' },
+];
 
 export function DownloadModelModal({ clusters = [], defaultClusterId = '', defaultStorageVolumeId = '', onCancel, onCreate }) {
     const [clusterId, setClusterId] = useState(defaultClusterId);
@@ -17,7 +22,9 @@ export function DownloadModelModal({ clusters = [], defaultClusterId = '', defau
     const [repoId, setRepoId] = useState('');
     const [revision, setRevision] = useState('main');
     const [modelSource, setModelSource] = useState('huggingface');
+    const [selectedMarketModelId, setSelectedMarketModelId] = useState('');
     const [pickerOpen, setPickerOpen] = useState(false);
+    const [marketPickerOpen, setMarketPickerOpen] = useState(false);
     const [selectedModelTags, setSelectedModelTags] = useState(null);
     const [tokenMode, setTokenMode] = useState('none');
     const [secretChoice, setSecretChoice] = useState('');
@@ -68,6 +75,35 @@ export function DownloadModelModal({ clusters = [], defaultClusterId = '', defau
     const invalid = !clusterId || !storageVolumeId || !repoIdValid || !secretValid;
 
     const selectedVolume = useMemo(() => volumes.find((item) => item.id === storageVolumeId), [volumes, storageVolumeId]);
+    const selectedMarketModel = useMemo(
+        () => MODELS.find((item) => item.id === selectedMarketModelId) || null,
+        [selectedMarketModelId],
+    );
+
+    const handleSourceChange = (newSource) => {
+        setModelSource(newSource);
+        setSelectedModelTags(null);
+        setRevision('main');
+        if (newSource === 'model-market') {
+            setSelectedMarketModelId('');
+            setRepoId('');
+            setMarketPickerOpen(true);
+        } else {
+            setSelectedMarketModelId('');
+            setRepoId('');
+        }
+    };
+
+    const handleMarketModelSelect = (marketId) => {
+        setSelectedMarketModelId(marketId);
+        const model = MODELS.find((item) => item.id === marketId);
+        if (model) {
+            setRepoId(model.repository);
+            setRevision('main');
+        } else {
+            setRepoId('');
+        }
+    };
 
     const submit = async (event) => {
         event.preventDefault();
@@ -151,7 +187,7 @@ export function DownloadModelModal({ clusters = [], defaultClusterId = '', defau
                         <Select
                             id="model-cache-source"
                             value={modelSource}
-                            onChange={(event) => setModelSource(event.target.value)}
+                            onChange={(event) => handleSourceChange(event.target.value)}
                             disabled={creating}
                             className="max-w-[220px]"
                         >
@@ -164,40 +200,86 @@ export function DownloadModelModal({ clusters = [], defaultClusterId = '', defau
                                 Browse Hugging Face Hub
                             </Button>
                         )}
-                    </div>
-                </div>
-
-                <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                    <div>
-                        <Label htmlFor="model-cache-repo">HuggingFace repo id</Label>
-                        <Input
-                            id="model-cache-repo"
-                            value={repoId}
-                            placeholder="meta-llama/Llama-3-8B"
-                            error={Boolean(repoId) && !repoIdValid}
-                            onChange={(event) => { setRepoId(event.target.value); setSelectedModelTags(null); }}
-                            disabled={creating}
-                        />
-                    </div>
-                    <div>
-                        <Label htmlFor="model-cache-revision">Revision</Label>
-                        <Input id="model-cache-revision" value={revision} placeholder="main" onChange={(event) => setRevision(event.target.value)} disabled={creating} />
-                    </div>
-                </div>
-
-                {selectedModelTags && (
-                    <div className="flex flex-wrap items-center gap-1.5">
-                        {selectedModelTags.pipelineTag && (
-                            <span className="rounded-full border border-sky-400/30 bg-sky-400/10 px-2 py-0.5 text-[11px] text-sky-200">
-                                {selectedModelTags.pipelineTag}
-                            </span>
+                        {modelSource === 'model-market' && (
+                            <Button type="button" variant="secondary" onClick={() => setMarketPickerOpen(true)} disabled={creating}>
+                                Browse Model Market
+                            </Button>
                         )}
-                        {selectedModelTags.tags.slice(0, 6).map((tag) => (
-                            <span key={tag} className="rounded-full border border-slate-700 px-2 py-0.5 text-[11px] text-slate-300">
-                                {tag}
-                            </span>
-                        ))}
                     </div>
+                </div>
+
+                {modelSource === 'model-market' ? (
+                    <div className="flex flex-col gap-3">
+                        {selectedMarketModel ? (
+                            <div className="rounded-lg border border-slate-700/80 bg-slate-900/60 p-3 text-xs">
+                                <div className="flex items-center justify-between gap-2">
+                                    <div className="flex items-center gap-2">
+                                        <span className="font-semibold text-white">{selectedMarketModel.name}</span>
+                                        <span className="rounded-full border border-cyan-400/30 bg-cyan-400/10 px-2 py-0.5 text-[10px] text-cyan-200">
+                                            {selectedMarketModel.category}
+                                        </span>
+                                    </div>
+                                    <Button
+                                        type="button"
+                                        variant="secondary"
+                                        onClick={() => setMarketPickerOpen(true)}
+                                        disabled={creating}
+                                        className="h-7 px-2.5 text-[11px]"
+                                    >
+                                        Change model
+                                    </Button>
+                                </div>
+                                <div className="mt-2 grid grid-cols-2 gap-2 text-[11px] text-slate-400">
+                                    <div><span className="text-slate-500">Repository:</span> <code className="font-mono text-slate-300">{selectedMarketModel.repository}</code></div>
+                                    <div><span className="text-slate-500">Family:</span> {selectedMarketModel.family}</div>
+                                    <div><span className="text-slate-500">Parameters:</span> {selectedMarketModel.parameters} ({selectedMarketModel.sizeGiB} GiB)</div>
+                                    <div><span className="text-slate-500">Context:</span> {selectedMarketModel.context}</div>
+                                </div>
+                            </div>
+                        ) : (
+                            <div className="flex flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-slate-700/80 bg-slate-900/40 p-4 text-center">
+                                <p className="text-xs text-slate-400">No model selected from Model Market.</p>
+                                <Button type="button" variant="secondary" onClick={() => setMarketPickerOpen(true)} disabled={creating} className="text-xs">
+                                    Browse Model Market
+                                </Button>
+                            </div>
+                        )}
+                    </div>
+                ) : (
+                    <>
+                        <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                            <div>
+                                <Label htmlFor="model-cache-repo">HuggingFace repo id</Label>
+                                <Input
+                                    id="model-cache-repo"
+                                    value={repoId}
+                                    placeholder="meta-llama/Llama-3-8B"
+                                    error={Boolean(repoId) && !repoIdValid}
+                                    onChange={(event) => { setRepoId(event.target.value); setSelectedModelTags(null); }}
+                                    disabled={creating}
+                                />
+                            </div>
+                            <div>
+                                <Label htmlFor="model-cache-revision">Revision</Label>
+                                <Input id="model-cache-revision" value={revision} placeholder="main" onChange={(event) => setRevision(event.target.value)} disabled={creating} />
+                            </div>
+                        </div>
+
+                        {selectedModelTags && (
+                            <div className="flex flex-wrap items-center gap-1.5">
+                                {selectedModelTags.pipelineTag && (
+                                    <span className="rounded-full border border-sky-400/30 bg-sky-400/10 px-2 py-0.5 text-[11px] text-sky-200">
+                                        {selectedModelTags.pipelineTag}
+                                    </span>
+                                )}
+                                {selectedModelTags.tags.slice(0, 6).map((tag) => (
+                                    <span key={tag} className="rounded-full border border-slate-700 px-2 py-0.5 text-[11px] text-slate-300">
+                                        {tag}
+                                    </span>
+                                ))}
+                            </div>
+                        )}
+                    </>
                 )}
 
                 {selectedVolume && (
@@ -255,6 +337,16 @@ export function DownloadModelModal({ clusters = [], defaultClusterId = '', defau
                         setRevision(pickedRevision || 'main');
                         setSelectedModelTags({ pipelineTag, tags: tags || [] });
                         setPickerOpen(false);
+                    }}
+                />
+            )}
+
+            {marketPickerOpen && (
+                <ModelMarketPickerModal
+                    onCancel={() => setMarketPickerOpen(false)}
+                    onSelect={(model) => {
+                        handleMarketModelSelect(model.id);
+                        setMarketPickerOpen(false);
                     }}
                 />
             )}

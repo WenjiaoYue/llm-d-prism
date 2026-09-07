@@ -310,7 +310,7 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
         if self._policy.retain_namespace_on_failure and not force:
             return {"cleaned_up": False, "retained": True, "output": "", "error": None}
         status, stdout, stderr = await self._command_runner(
-            ["kubectl", "delete", "namespace", namespace, "--wait=false", "--ignore-not-found=true"]
+            ["kubectl", "delete", "namespace", namespace, "--ignore-not-found=true"]
         )
         return {"cleaned_up": status == 0, "output": stdout, "error": stderr or None}
 

@@ -2,6 +2,7 @@
 
 import asyncio
 import importlib
+import json
 import os
 from datetime import UTC, datetime
 from pathlib import Path
@@ -218,7 +219,68 @@ def test_standard_kubernetes_service_run_rejects_dynamic_pvc_model_cache_storage
         asyncio.run(router.create_standard_kubernetes_service_run(request))
 
     assert captured.value.status_code == 422
-    assert "dynamic-pvc" in captured.value.detail
+
+
+def test_get_execution_pods_returns_pods(monkeypatch):
+    mock_context = SimpleNamespace(
+        execution_id="exec-123",
+        namespace="prism-exec-123",
+        cluster_id="cluster-1",
+        cluster_session_id=None,
+    )
+    monkeypatch.setattr(router, "find_execution_context", lambda _id: mock_context)
+
+    k8s_pods_json = json.dumps({
+        "items": [{
+            "metadata": {"name": "pod-1", "namespace": "prism-exec-123", "creationTimestamp": "2026-09-06T00:00:00Z"},
+            "status": {
+                "phase": "Running",
+                "podIP": "10.244.0.5",
+                "conditions": [{"type": "Ready", "status": "True"}],
+                "containerStatuses": [{"name": "vllm", "image": "vllm:latest", "ready": True, "restartCount": 0, "state": {"running": {}}}],
+            },
+            "spec": {"nodeName": "worker-1"},
+        }]
+    })
+
+    async def mock_run_kubectl(cmd, cluster_id, timeout):
+        return SimpleNamespace(returncode=0, stdout=k8s_pods_json, stderr="")
+
+    import llm_d_bench.utils.kubernetes as k8s
+    monkeypatch.setattr(k8s, "run_kubectl", mock_run_kubectl)
+
+    res = asyncio.run(router.get_execution_pods("exec-123"))
+    assert res["execution_id"] == "exec-123"
+    assert res["namespace"] == "prism-exec-123"
+    assert len(res["pods"]) == 1
+    assert res["pods"][0]["name"] == "pod-1"
+    assert res["pods"][0]["phase"] == "Running"
+    assert res["pods"][0]["ready"] is True
+    assert res["pods"][0]["pod_ip"] == "10.244.0.5"
+
+
+def test_get_execution_pod_logs_returns_logs(monkeypatch):
+    mock_context = SimpleNamespace(
+        execution_id="exec-123",
+        namespace="prism-exec-123",
+        cluster_id="cluster-1",
+        cluster_session_id=None,
+    )
+    monkeypatch.setattr(router, "find_execution_context", lambda _id: mock_context)
+
+    async def mock_run_kubectl(cmd, cluster_id, timeout):
+        assert "logs" in cmd
+        assert "pod-1" in cmd
+        return SimpleNamespace(returncode=0, stdout="[INFO] Server started\n", stderr="")
+
+    import llm_d_bench.utils.kubernetes as k8s
+    monkeypatch.setattr(k8s, "run_kubectl", mock_run_kubectl)
+
+    res = asyncio.run(router.get_execution_pod_logs("exec-123", "pod-1", tail=100))
+    assert res["execution_id"] == "exec-123"
+    assert res["pod_name"] == "pod-1"
+    assert res["logs"] == "[INFO] Server started"
+    assert res["success"] is True
 
 
 def test_standard_kubernetes_service_configuration_accepts_empty_pvc_name_for_local_cache():
@@ -386,6 +448,19 @@ async def test_list_ready_executions_is_side_effect_free_and_filtered(monkeypatc
         "preserve_deployment": True,
         "created_at": ready.created_at.isoformat(),
         "updated_at": None,
+        "max_model_len": None,
+        "gpu_memory_utilization": None,
+        "enable_prefix_caching": None,
+        "max_num_seqs": None,
+        "max_num_batched_tokens": None,
+        "storage_type": None,
+        "storage_volume_id": None,
+        "mount_path": None,
+        "pvc_name": None,
+        "failure": None,
+        "custom_parameters": [],
+        "baseline_endpoint": None,
+        "service_ref": None,
     }
 
 

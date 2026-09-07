@@ -59,19 +59,23 @@ def kubeconfig_environment(cluster_id: str | None = None) -> dict[str, str]:
 
     With ``cluster_id`` set, resolves that cluster's kubeconfig and injects
     ``KUBECONFIG``. Otherwise no ``KUBECONFIG`` is injected, so ``kubectl`` uses
-    its ambient context. Raises :class:`FileNotFoundError` when ``cluster_id``
-    references an unknown cluster.
+    its ambient context.
     """
     environment = dict(os.environ)
     if cluster_id:
-        from llm_d_bench.cluster import registry
+        from llm_d_bench.cluster import registry, sessions
 
         cluster = registry.get_cluster(cluster_id)
-        if cluster is None:
-            raise FileNotFoundError(f"cluster {cluster_id!r} not found")
-        path = registry.kubeconfig_path(cluster.id)
-        if path.is_file():
-            environment["KUBECONFIG"] = str(path)
+        if cluster and registry.kubeconfig_path(cluster.id).is_file():
+            environment["KUBECONFIG"] = str(registry.kubeconfig_path(cluster.id))
+        elif sessions.session_kubeconfig_path(cluster_id).is_file():
+            environment["KUBECONFIG"] = str(sessions.session_kubeconfig_path(cluster_id))
+        else:
+            session = sessions.get_session_for_server(cluster_id)
+            if session and session.kubeconfig_path.is_file():
+                environment["KUBECONFIG"] = str(session.kubeconfig_path)
+            elif cluster is None:
+                raise FileNotFoundError(f"cluster {cluster_id!r} not found")
     return environment
 
 

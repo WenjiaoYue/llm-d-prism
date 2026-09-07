@@ -79,6 +79,11 @@ class HelmKustomizeGuideAdapter:
     def discover(self) -> GuideDefinition:
         return self._definition
 
+    def register_restored_namespace(self, namespace: str) -> None:
+        register = getattr(self._runner, "register_restored_namespace", None)
+        if callable(register):
+            register(namespace)
+
     def validate_inputs(self, definition, cluster_snapshot: dict[str, Any], overrides: dict[str, Any]) -> ValidationResult:
         try:
             parameters = self._parameters(overrides)
@@ -200,7 +205,7 @@ class HelmKustomizeGuideAdapter:
         )
         await helm.communicate()
         status, stdout, stderr = await self._runner([
-            "kubectl", "delete", "namespace", execution["namespace"], "--wait=false", "--ignore-not-found=true",
+            "kubectl", "delete", "namespace", execution["namespace"], "--ignore-not-found=true",
         ])
         if artifact.manifest_ref:
             shutil.rmtree(Path(artifact.manifest_ref).parent, ignore_errors=True)

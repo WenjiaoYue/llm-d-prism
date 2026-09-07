@@ -132,7 +132,11 @@ class DeploymentService(Protocol):
     """Public deploy command and observation boundary."""
 
     async def create(
-        self, request: DeploymentCreateRequest, *, model_token: str | None = None
+        self,
+        request: DeploymentCreateRequest,
+        *,
+        model_token: str | None = None,
+        on_initial_execution: Any | None = None,
     ) -> DeploymentExecution: ...
 
     async def kill(
@@ -178,7 +182,11 @@ class GuideAdapterDeploymentService:
         self._provider_executions: dict[str, tuple[GuideAdapter, GuideDeploymentArtifact, dict[str, Any]]] = {}
 
     async def create(
-        self, request: DeploymentCreateRequest, *, model_token: str | None = None
+        self,
+        request: DeploymentCreateRequest,
+        *,
+        model_token: str | None = None,
+        on_initial_execution: Any | None = None,
     ) -> DeploymentExecution:
         execution_id = str(uuid4())
         metadata = _initial_metadata(request)
@@ -231,6 +239,22 @@ class GuideAdapterDeploymentService:
             overrides["_cluster_id"] = request.provenance.get("cluster_server_id")
             provider_artifact = await adapter.render(definition, overrides)
             artifact = self._deployment_artifact(request, artifact_input, provider_artifact)
+            initial_execution = DeploymentExecution(
+                execution_id=execution_id,
+                request_id=request.request_id,
+                status=DeploymentStatus.DEPLOYING,
+                artifact=artifact,
+                namespace=namespace,
+                configuration_artifacts=request.configuration_artifacts,
+                provenance=request.provenance,
+                metadata=metadata,
+            )
+            self._store(initial_execution)
+            if callable(on_initial_execution):
+                try:
+                    on_initial_execution(initial_execution)
+                except Exception:
+                    pass
             provider_execution = await adapter.deploy(provider_artifact, {
                 "namespace": namespace,
                 "deployment_policy": request.deployment_policy.value,

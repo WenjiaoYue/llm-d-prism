@@ -463,6 +463,7 @@ class ResolvedTaskEndpoint:
     cluster_id: str | None = None
     cluster_name: str | None = None
     deployment_name: str | None = None
+    namespace: str | None = None
 
 
 def _task_execution_id(task: SimulationTask) -> str | None:
@@ -481,38 +482,60 @@ async def _resolve_task_endpoint_url(
     endpoint_mode: str,
     endpoint_url: str,
     endpoint_deployment_execution_id: str | None,
+    backend_name: str | None = None,
+    backend_capabilities: dict | None = None,
 ) -> ResolvedTaskEndpoint:
     """Resolve the reachable endpoint URL for a task.
 
-    For deployment-bound tasks this re-establishes (or reuses) the port-forward so a
-    fresh ``127.0.0.1`` URL is used even if the previous tunnel died (for example
-    after a backend restart changed the local port). External/in-cluster tasks keep
-    their provided URL unchanged.
+    Deployment-bound tasks resolve to the deployment's in-cluster Service URL
+    (``http://<service>.<namespace>.svc:<port>``) rather than a host-side
+    ``kubectl port-forward`` tunnel: a port-forward to a Service pins its whole
+    tunnel to a single backing pod for its lifetime, so any traffic generated
+    through it never actually load-balances across replicas the way real
+    clients see it. The backend instead runs the benchmark from inside a Pod
+    in the deployment's namespace (see ``llm_d_bench.simulation.incluster``),
+    which reaches this in-cluster URL like any other cluster-local client.
+    External/in-cluster-endpoint tasks keep their provided URL unchanged.
     """
     url = endpoint_url.rstrip("/")
     if endpoint_mode != "deployment" or not endpoint_deployment_execution_id:
         return ResolvedTaskEndpoint(url=url)
 
-    from llm_d_bench.deploy.endpoint import DeploymentEndpointResolutionError
-    from llm_d_bench.deploy.executions import (
-        DeploymentExecutionNotFoundError,
-        ensure_execution_endpoint,
-    )
-    from llm_d_bench.utils.kubernetes import PortForwardError
+    from llm_d_bench.cluster.registry import get_cluster
+    from llm_d_bench.deploy.executions import DeploymentExecutionNotFoundError, get_execution_context
 
     try:
-        resolved = await ensure_execution_endpoint(endpoint_deployment_execution_id)
-    except (DeploymentEndpointResolutionError, DeploymentExecutionNotFoundError) as error:
+        context = get_execution_context(endpoint_deployment_execution_id)
+    except DeploymentExecutionNotFoundError as error:
         raise SimulationConfigurationError(str(error)) from error
-    except FileNotFoundError as error:
-        raise SimulationConfigurationError(f"kubectl is unavailable: {error}") from error
-    except PortForwardError as error:
-        raise SimulationConfigurationError(str(error)) from error
+    incompatible_guides = (backend_capabilities or {}).get("incompatible_deployment_guides") or []
+    context_guide = getattr(context, "guide", None)
+    if context_guide and context_guide in incompatible_guides:
+        raise SimulationConfigurationError(
+            f"Backend '{backend_name}' does not support the '{context_guide}' deployment guide: "
+            "its prefill/decode routing forces max_tokens=1 on the prefill sub-request, which is "
+            "incompatible with requests that also set min_tokens (as this backend always does). "
+            "Pick a different backend or target a non-PD-disaggregation deployment."
+        )
+    if not context.endpoint:
+        raise SimulationConfigurationError(
+            "Deployment does not expose an in-cluster endpoint yet; wait for it to become ready"
+        )
+    if not context.namespace:
+        raise SimulationConfigurationError("Deployment is missing its namespace; it may still be provisioning")
+    cluster_name = None
+    if context.cluster_id:
+        try:
+            cluster = get_cluster(context.cluster_id)
+        except Exception:
+            cluster = None
+        cluster_name = cluster.name if cluster else None
     return ResolvedTaskEndpoint(
-        url=resolved.endpoint,
-        cluster_id=resolved.cluster_id,
-        cluster_name=resolved.cluster_name,
-        deployment_name=resolved.deployment_name,
+        url=context.endpoint,
+        cluster_id=context.cluster_id,
+        cluster_name=cluster_name,
+        deployment_name=context.display_name,
+        namespace=context.namespace,
     )
 
 
@@ -595,6 +618,8 @@ async def create_task(request: SimulationTaskCreateRequest) -> SimulationTask:
             endpoint_mode=request.endpoint_mode,
             endpoint_url=request.endpoint_url,
             endpoint_deployment_execution_id=request.endpoint_deployment_execution_id,
+            backend_name=request.backend,
+            backend_capabilities=descriptor.capabilities,
         )
         endpoint_url = resolved_endpoint.url
         while True:
@@ -608,7 +633,7 @@ async def create_task(request: SimulationTaskCreateRequest) -> SimulationTask:
             scenario=request.scenario,
             status="queued",
             endpoint_mode=request.endpoint_mode,
-            endpoint_namespace=request.endpoint_namespace,
+            endpoint_namespace=request.endpoint_namespace or resolved_endpoint.namespace,
             endpoint_service=request.endpoint_service,
             endpoint_deployment_execution_id=request.endpoint_deployment_execution_id,
             endpoint_cluster_id=request.endpoint_cluster_id or resolved_endpoint.cluster_id,
@@ -650,6 +675,7 @@ async def create_task(request: SimulationTaskCreateRequest) -> SimulationTask:
             error_message=None,
             created_at=_now(),
             started_at=None,
+            execution_started_at=None,
             completed_at=None,
             owner_pid=None,
             owner_instance_id=None,
@@ -694,15 +720,22 @@ async def rerun_task(
     async with _get_create_lock():
         pending_creates += 1
     try:
+        try:
+            backend_capabilities = get_backend(source.simulation.backend).descriptor().capabilities
+        except Exception:
+            backend_capabilities = None
         resolved_endpoint = await _resolve_task_endpoint_url(
             endpoint_mode=source.endpoint_mode,
             endpoint_url=base_url,
             endpoint_deployment_execution_id=execution_id,
+            backend_name=source.simulation.backend,
+            backend_capabilities=backend_capabilities,
         )
         endpoint_url = resolved_endpoint.url
         cluster_id = cluster_id or resolved_endpoint.cluster_id
         cluster_name = cluster_name or resolved_endpoint.cluster_name
         deployment_name = deployment_name or resolved_endpoint.deployment_name
+        namespace = resolved_endpoint.namespace or source.endpoint_namespace
         while True:
             rerun_id = uuid.uuid4().hex[:8]
             if rerun_id not in tasks and not (task_root() / rerun_id).exists():
@@ -711,6 +744,7 @@ async def rerun_task(
             update={
                 "id": rerun_id,
                 "endpoint_url": endpoint_url,
+                "endpoint_namespace": namespace,
                 "endpoint_deployment_execution_id": execution_id,
                 "endpoint_deployment_run_id": None,
                 "endpoint_deployment_case_id": None,
@@ -727,6 +761,7 @@ async def rerun_task(
                 "error_message": None,
                 "created_at": _now(),
                 "started_at": None,
+                "execution_started_at": None,
                 "completed_at": None,
                 "owner_pid": None,
                 "owner_instance_id": None,
@@ -766,7 +801,18 @@ async def _run_task(task: SimulationTask) -> None:
         task.progress_message = message
         _queue_save(task)
 
-    context = RunContext(cancel_event=cancel_event, log=log, progress=progress)
+    def mark_execution_started() -> None:
+        # Fired once the backend tool (aiperf/trace-replayer) is actually
+        # staged/installed and the real benchmark command begins, as opposed
+        # to ``task.started_at`` which is set as soon as the task is picked
+        # up (including pod launch/data staging/on-demand tool install). The
+        # dashboard's elapsed-time clock is keyed off this instead so it
+        # doesn't start ticking before the tool is actually ready.
+        if task.execution_started_at is None:
+            task.execution_started_at = _now()
+            _queue_save(task)
+
+    context = RunContext(cancel_event=cancel_event, log=log, progress=progress, on_ready=mark_execution_started)
     task.status = "running"
     task.owner_pid = os.getpid()
     task.owner_instance_id = service_instance_id

@@ -333,6 +333,9 @@ class RestrictedKubectlRunner:
         is_async_namespace_delete = namespace_operation == ("kubectl", "delete", "namespace") and command[4:] in (
             ["--wait=false"],
             ["--wait=false", "--ignore-not-found=true"],
+            ["--ignore-not-found=true"],
+            ["--wait=true", "--ignore-not-found=true"],
+            ["--wait=true"],
         )
         is_namespace_command = is_namespace_command or is_async_namespace_delete
         namespace = command[3] if is_namespace_command else _argument_after(command, "--namespace")
@@ -438,9 +441,7 @@ class RegisteredGuideCommandRunner:
         self._evidence: list[CommandEvidence] = []
 
     def register_restored_namespace(self, namespace: str) -> None:
-        legacy_prefix = f"llm-d-bench-{self._guide.guide_id}-"
-        if namespace.startswith(legacy_prefix):
-            self._kubectl.register_restored_namespace(namespace)
+        self._kubectl.register_restored_namespace(namespace)
 
     async def __call__(self, command: list[str]) -> tuple[int, str, str]:
         if command and command[0] == "kubectl":
@@ -588,10 +589,16 @@ class RegisteredGuideCommandRunner:
         allowed = {
             rollout,
             ("kubectl", "create", "namespace", namespace),
+            ("kubectl", "delete", "namespace", namespace),
+            ("kubectl", "delete", "namespace", namespace, "--ignore-not-found=true"),
             ("kubectl", "delete", "namespace", namespace, "--wait=false"),
             (
                 "kubectl", "delete", "namespace", namespace,
                 "--wait=false", "--ignore-not-found=true",
+            ),
+            (
+                "kubectl", "delete", "namespace", namespace,
+                "--wait=true", "--ignore-not-found=true",
             ),
             ("kubectl", "scale", f"deployment/{self._guide.readiness_deployment_name}", "--namespace", namespace, "--replicas=0"),
             ("kubectl", "get", "pods", "--namespace", namespace, "-o", "wide"),

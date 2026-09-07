@@ -190,3 +190,55 @@ async def test_exact_manifest_ensures_storage_volume_pvc_in_deployment_namespace
     assert runner.commands[-1] == [
         "kubectl", "apply", "--namespace", "llm-d-bench-run", "--filename", str(manifest)
     ]
+
+
+@pytest.mark.asyncio
+async def test_pd_manifest_ensures_storage_volume_pvc_before_delegate_lifecycle(monkeypatch, tmp_path: Path):
+    """Regression test: pd-disaggregation (and any other
+    ``published_manifest_lifecycle`` guide) must still get its Configuration-
+    baked PVC claim prepared in the deployment namespace even though its own
+    ``deploy()`` is fully delegated for Router/EPP installation. Before this
+    fix, the storage-mount step ran after the delegate-lifecycle early
+    return, so Pods referencing the storage volume's PVC failed to schedule
+    with "persistentvolumeclaim ... not found".
+    """
+    manifest = tmp_path / "manifest.yaml"
+    manifest.write_text("kind: Deployment\n", encoding="utf-8")
+    artifact = GuideDeploymentArtifact(
+        guide_id="pd-disaggregation",
+        artifact_hash="hash",
+        manifest_ref=str(manifest),
+        deployment_contract={
+            "readinessDeployments": ["decode", "prefill"],
+            "endpoint": {"protocol": "http", "serviceName": "model", "port": 8200},
+        },
+    )
+    runner = _Runner()
+    delegate = AsyncMock()
+    delegate.deploy.return_value = {"namespace": "llm-d-bench-run"}
+    adapter = ConfigurationManifestAdapter(delegate, runner, "llm-d-bench-", 30, tmp_path)
+    volume = object()
+
+    async def fake_get_ready_volume(volume_id, *, cluster_id=None):
+        assert volume_id == "storage-fcb73102"
+        return volume
+
+    ensure_calls = []
+
+    async def fake_ensure_mount_in_namespace(resolved_volume, *, namespace, cluster_id):
+        ensure_calls.append((resolved_volume, namespace, cluster_id))
+        return "prism-storage-storage-fcb73102"
+
+    monkeypatch.setattr(configuration_manifest, "get_ready_volume", fake_get_ready_volume)
+    monkeypatch.setattr(configuration_manifest, "ensure_mount_in_namespace", fake_ensure_mount_in_namespace)
+
+    context = {
+        "namespace": "llm-d-bench-run",
+        "provenance": {"cluster_server_id": "d459a19d"},
+        "runtime": {"storageVolumeId": "storage-fcb73102"},
+    }
+    result = await adapter.deploy(artifact, context)
+
+    assert ensure_calls == [(volume, "llm-d-bench-run", "d459a19d")]
+    delegate.deploy.assert_awaited_once_with(artifact, context)
+    assert result == {"namespace": "llm-d-bench-run"}

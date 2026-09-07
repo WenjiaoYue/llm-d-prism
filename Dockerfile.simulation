@@ -1,5 +1,14 @@
 FROM python:3.14-slim
 
+# This image serves two roles:
+#   1. The standalone Simulation API service (see CMD below).
+#   2. The in-cluster "test pod" image Simulation launches to run backend
+#      benchmarks (aiperf, trace-replayer) from inside a deployment's
+#      namespace instead of through a host-side kubectl port-forward. Build
+#      and push this image, then point the backend at it via
+#      SIMULATION_INCLUSTER_IMAGE (see llm_d_bench/simulation/incluster.py).
+#      Kubernetes overrides this image's CMD with an idle "sleep" command when
+#      launching it in that role, so no separate entrypoint is required.
 WORKDIR /app
 
 RUN apt-get update \

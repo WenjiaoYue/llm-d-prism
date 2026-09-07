@@ -40,6 +40,46 @@ class DeploymentRunWorker:
         for task in self._active_tasks.get(run_id, set()):
             task.cancel()
 
+    async def _cancel_and_wait(self, run_id: str, *, timeout: float = 5.0) -> None:
+        """Cancel an in-progress run and block until it reaches a terminal state.
+
+        Reuses ``request_cancel`` (which cancels any in-flight case tasks;
+        each one runs its own cluster cleanup via ``kill`` when cancelled)
+        and waits for ``_execute_run``'s loop to observe the cancellation and
+        settle every case, so callers can safely proceed with deletion right
+        after this returns instead of rejecting the delete outright.
+        """
+        self.request_cancel(run_id)
+        tasks = self._active_tasks.get(run_id)
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        active_statuses = {
+            DeploymentRunStatus.QUEUED,
+            DeploymentRunStatus.RUNNING,
+            DeploymentRunStatus.CANCELLING,
+        }
+        run = self._store.get_run(run_id)
+        if run is None or run.status not in active_statuses:
+            return
+        if not tasks:
+            # Nothing was actually executing (e.g. a QUEUED run cancelled
+            # before its task started iterating, or no execute_run loop is
+            # running at all) -- there is nothing left to wait for.
+            self._cancel_pending(run)
+            return
+        loop = asyncio.get_event_loop()
+        deadline = loop.time() + timeout
+        while True:
+            run = self._store.get_run(run_id)
+            if run is None or run.status not in active_statuses:
+                return
+            if loop.time() >= deadline:
+                # The execute_run loop never got a chance to observe the
+                # cancellation -- force a terminal state ourselves.
+                self._cancel_pending(run)
+                return
+            await asyncio.sleep(0.05)
+
     async def get_case_logs(self, run_id: str, case_id: str, limit: int = 200):
         _run, case, execution = self._case_execution(run_id, case_id)
         if case.status not in {
@@ -260,6 +300,10 @@ class DeploymentRunWorker:
         so it is removed after the resources it points at are gone, never
         before. When false, the namespace and its workloads are left running
         and only Prism's own records are dropped.
+
+        A deployment that's still being created (or already being cancelled)
+        is cancelled first rather than rejected, so the user isn't forced to
+        separately cancel and wait before they can delete it.
         """
         run = self._store.get_run(run_id)
         case = self._store.get_case(run_id, case_id)
@@ -270,12 +314,17 @@ class DeploymentRunWorker:
             DeploymentRunStatus.RUNNING,
             DeploymentRunStatus.CANCELLING,
         }:
-            raise ValueError(
-                "deployment is still being created; cancel or wait for the deployment before deleting it"
-            )
+            await self._cancel_and_wait(run_id)
+            run = self._store.get_run(run_id)
+            case = self._store.get_case(run_id, case_id) if run is not None else None
+            if run is None or case is None:
+                raise ValueError("deployment case not found")
         cleaned_statuses = {DeploymentCaseStatus.CLEANED, DeploymentCaseStatus.CLEANED_UP}
         if delete_namespace and case.execution_id is not None and case.status not in cleaned_statuses:
             await self.clean_case(run_id, case_id)
+            updated_case = self._store.get_case(run_id, case_id)
+            if updated_case and updated_case.status not in cleaned_statuses:
+                raise ValueError("failed to delete Kubernetes namespace; deployment record retained")
         run = self._store.get_run(run_id)
         if run is None:
             raise ValueError("deployment run not found")
@@ -347,7 +396,17 @@ class DeploymentRunWorker:
 
     async def _execute_case(self, run, case, *, model_token: str | None = None) -> None:
         try:
-            execution = await self._service.create(case.create_request, model_token=model_token)
+            def _on_initial_execution(initial_exec):
+                self._store.save_execution(initial_exec)
+                case.execution_id = initial_exec.execution_id
+                case.status = DeploymentCaseStatus.DEPLOYING
+                self._store.save_run(run)
+
+            execution = await self._service.create(
+                case.create_request,
+                model_token=model_token,
+                on_initial_execution=_on_initial_execution,
+            )
             self._store.save_execution(execution)
             case.execution_id = execution.execution_id
             if execution.status == DeploymentStatus.READY:

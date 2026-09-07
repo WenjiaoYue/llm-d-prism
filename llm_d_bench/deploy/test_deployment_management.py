@@ -391,9 +391,13 @@ async def test_delete_is_refused_when_usage_cannot_be_verified(deployment_store,
 
 
 @pytest.mark.asyncio
-async def test_delete_is_refused_while_the_deployment_is_still_being_created(
+async def test_delete_cancels_and_cleans_up_a_deployment_still_being_created(
     deployment_store, worker_factory
 ):
+    """Deleting a still-deploying execution cancels the run and proceeds with
+    normal cleanup instead of being rejected, so users don't have to
+    separately cancel and wait before they can delete it.
+    """
     service = FakeDeploymentService()
     worker_factory(service)
     run = deployment_store.get_run("run-1")
@@ -402,9 +406,33 @@ async def test_delete_is_refused_while_the_deployment_is_still_being_created(
 
     response = await router.delete_execution("execution-ready")
 
-    assert response.status_code == 409
-    assert service.cleaned == []
-    assert deployment_store.get_execution("execution-ready") is not None
+    assert response.status_code == 204
+    assert service.cleaned == ["execution-ready"]
+    assert deployment_store.get_execution("execution-ready") is None
+    remaining_run = deployment_store.get_run("run-1")
+    assert remaining_run.status not in {
+        DeploymentRunStatus.RUNNING,
+        DeploymentRunStatus.QUEUED,
+        DeploymentRunStatus.CANCELLING,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "status",
+    [DeploymentRunStatus.QUEUED, DeploymentRunStatus.RUNNING, DeploymentRunStatus.CANCELLING],
+)
+async def test_delete_cancels_every_in_progress_run_status(deployment_store, worker_factory, status):
+    service = FakeDeploymentService()
+    worker_factory(service)
+    run = deployment_store.get_run("run-1")
+    run.status = status
+    deployment_store.save_run(run)
+
+    response = await router.delete_execution("execution-ready")
+
+    assert response.status_code == 204
+    assert service.cleaned == ["execution-ready"]
 
 
 @pytest.mark.asyncio

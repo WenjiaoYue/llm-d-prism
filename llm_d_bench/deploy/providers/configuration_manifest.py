@@ -148,18 +148,27 @@ class ConfigurationManifestAdapter:
                 await create_secret(namespace, token_file)
         install_router = getattr(self._delegate, "install_published_router", None) \
             if callable(getattr(type(self._delegate), "install_published_router", None)) else None
+        runtime = execution_context.get("runtime") or {}
+        storage_volume_id = str(runtime.get("storageVolumeId") or "")
+        cluster_id = str((execution_context.get("provenance") or {}).get("cluster_server_id") or "")
+        if storage_volume_id:
+            # Must run before any delegate-lifecycle early return below: the
+            # rendered manifest (from Configuration) already embeds a
+            # `persistentVolumeClaim` volume referencing the storage volume's
+            # PVC name, but that PVC only exists in Storage's home namespace
+            # (see storage.service.ensure_mount_in_namespace). Guides such as
+            # pd-disaggregation delegate their whole `deploy()` to install
+            # Guide-specific Router/EPP components before applying the
+            # manifest, which would otherwise skip this and leave the Pod
+            # referencing a PVC that doesn't exist in its own namespace.
+            volume = await get_ready_volume(storage_volume_id, cluster_id=cluster_id or None)
+            await ensure_mount_in_namespace(volume, namespace=namespace, cluster_id=cluster_id)
         if callable(install_router):
             await install_router(artifact, execution_context)
         elif self._uses_delegate_lifecycle(artifact):
             # Published manifests contain model-server resources, while these
             # providers also own Router or other Guide-specific components.
             return await self._delegate.deploy(artifact, execution_context)
-        runtime = execution_context.get("runtime") or {}
-        storage_volume_id = str(runtime.get("storageVolumeId") or "")
-        cluster_id = str((execution_context.get("provenance") or {}).get("cluster_server_id") or "")
-        if storage_volume_id:
-            volume = await get_ready_volume(storage_volume_id, cluster_id=cluster_id or None)
-            await ensure_mount_in_namespace(volume, namespace=namespace, cluster_id=cluster_id)
         status, stdout, stderr = await self._runner([
             "kubectl", "apply", "--namespace", namespace, "--filename", artifact.manifest_ref or ""
         ])
@@ -227,7 +236,7 @@ class ConfigurationManifestAdapter:
             return await self._delegate.cleanup(execution, artifact, force=force)
         namespace = self._namespace(execution)
         status, stdout, stderr = await self._runner([
-            "kubectl", "delete", "namespace", namespace, "--wait=false", "--ignore-not-found=true"
+            "kubectl", "delete", "namespace", namespace, "--ignore-not-found=true"
         ])
         return {"cleaned_up": status == 0, "output": stdout, "error": stderr or None}
 

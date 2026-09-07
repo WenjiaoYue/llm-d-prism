@@ -333,6 +333,15 @@ class TraceReplayerBackend(CommandBackend):
             },
             "default_tokenizer_configured": True,
             "managed_tokenizer": True,
+            # Trace-Replayer always sends min_tokens == max_tokens on every request
+            # (see src/apis/openai_api.rs upstream, no CLI flag to disable it). The
+            # PD-disaggregation guide's router forces max_tokens=1 on the prefill
+            # sub-request without clearing min_tokens, so every request is rejected
+            # with "min_tokens must be less than or equal to max_tokens=1". Verified
+            # against a live pd-disaggregation deployment: identical requests without
+            # min_tokens succeed, and the same min_tokens request succeeds against a
+            # non-PD (standard) deployment. Block this backend/guide combination.
+            "incompatible_deployment_guides": ["pd-disaggregation"],
         }
 
     @classmethod

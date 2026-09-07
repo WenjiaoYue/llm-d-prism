@@ -31,6 +31,7 @@ from llm_d_bench.simulation.errors import (
     SimulationCancelledError,
     SimulationConfigurationError,
 )
+from llm_d_bench.simulation.incluster import resolve_incluster_target
 from llm_d_bench.simulation.models import (
     ArtifactRecord,
     BackendCommand,
@@ -1678,3 +1679,203 @@ def test_status_code_breakdown_supports_arbitrary_codes(simulation_root):
         "offset": 0,
         "limit": 100,
     }
+
+
+def test_resolve_task_endpoint_url_uses_incluster_endpoint_for_deployment_mode(monkeypatch):
+    import types
+
+    context = types.SimpleNamespace(
+        endpoint="http://vllm.my-namespace.svc:8000",
+        namespace="my-namespace",
+        cluster_id="cluster-123",
+        display_name="qwen3-0.6b",
+    )
+    monkeypatch.setattr("llm_d_bench.deploy.executions.get_execution_context", lambda execution_id: context)
+
+    resolved = asyncio.run(
+        simulation_service._resolve_task_endpoint_url(
+            endpoint_mode="deployment",
+            endpoint_url="http://127.0.0.1:18042",
+            endpoint_deployment_execution_id="exec-1",
+        )
+    )
+
+    assert resolved.url == "http://vllm.my-namespace.svc:8000"
+    assert resolved.namespace == "my-namespace"
+    assert resolved.cluster_id == "cluster-123"
+    assert resolved.deployment_name == "qwen3-0.6b"
+
+
+def test_resolve_task_endpoint_url_rejects_deployment_without_endpoint(monkeypatch):
+    import types
+
+    context = types.SimpleNamespace(endpoint=None, namespace="my-namespace", cluster_id=None, display_name=None)
+    monkeypatch.setattr("llm_d_bench.deploy.executions.get_execution_context", lambda execution_id: context)
+
+    with pytest.raises(SimulationConfigurationError):
+        asyncio.run(
+            simulation_service._resolve_task_endpoint_url(
+                endpoint_mode="deployment",
+                endpoint_url="http://127.0.0.1:18042",
+                endpoint_deployment_execution_id="exec-1",
+            )
+        )
+
+
+def test_resolve_task_endpoint_url_rejects_incompatible_deployment_guide(monkeypatch):
+    import types
+
+    context = types.SimpleNamespace(
+        endpoint="http://pd-disaggregation-epp.my-namespace.svc:80",
+        namespace="my-namespace",
+        cluster_id="cluster-123",
+        display_name="test1",
+        guide="pd-disaggregation",
+    )
+    monkeypatch.setattr("llm_d_bench.deploy.executions.get_execution_context", lambda execution_id: context)
+
+    with pytest.raises(SimulationConfigurationError, match="pd-disaggregation"):
+        asyncio.run(
+            simulation_service._resolve_task_endpoint_url(
+                endpoint_mode="deployment",
+                endpoint_url="http://127.0.0.1:18042",
+                endpoint_deployment_execution_id="exec-1",
+                backend_name="trace-replayer",
+                backend_capabilities={"incompatible_deployment_guides": ["pd-disaggregation"]},
+            )
+        )
+
+    # A guide not on the backend's incompatibility list is unaffected.
+    resolved = asyncio.run(
+        simulation_service._resolve_task_endpoint_url(
+            endpoint_mode="deployment",
+            endpoint_url="http://127.0.0.1:18042",
+            endpoint_deployment_execution_id="exec-1",
+            backend_name="aiperf",
+            backend_capabilities={"incompatible_deployment_guides": []},
+        )
+    )
+    assert resolved.url == "http://pd-disaggregation-epp.my-namespace.svc:80"
+
+
+def test_resolve_incluster_target_only_applies_to_deployment_mode_with_namespace():
+    task = task_record(Path("/tmp"), "1234abcd")
+    assert resolve_incluster_target(task) is None
+
+    task.endpoint_mode = "deployment"
+    assert resolve_incluster_target(task) is None  # no namespace resolved yet
+
+    task.endpoint_namespace = "my-namespace"
+    task.endpoint_cluster_id = "cluster-123"
+    assert resolve_incluster_target(task) == ("my-namespace", "cluster-123")
+
+
+@pytest.mark.asyncio
+async def test_command_backend_runs_in_pod_for_deployment_endpoint(simulation_root, monkeypatch):
+    task = task_record(simulation_root, "1234abcd")
+    task.endpoint_mode = "deployment"
+    task.endpoint_namespace = "my-namespace"
+    task.endpoint_cluster_id = "cluster-123"
+    backend = get_backend("aiperf")
+
+    async def validate(_task):
+        return None
+
+    async def prepare(_context):
+        return sys.executable
+
+    async def command(_task):
+        return BackendCommand(args=("--version",), timeout_seconds=10)
+
+    async def parse(_task, _result, _version):
+        return SimulationResult(
+            run_id=_task.id,
+            backend="aiperf",
+            backend_version=_version,
+            summary={},
+            artifacts=[],
+            per_request=[],
+            backend_metrics={},
+            warnings=[],
+        )
+
+    calls = {}
+
+    async def fake_execute_command_in_pod(**kwargs):
+        calls.update(kwargs)
+        root = Path(task.task_dir)
+        root.mkdir(parents=True, exist_ok=True)
+        now = datetime.now(UTC)
+        return CommandResult(0, now, now, root / "stdout.log", root / "stderr.log")
+
+    async def fail_execute_command(*_args, **_kwargs):
+        raise AssertionError("Local execute_command should not run for deployment-mode tasks")
+
+    monkeypatch.setattr(backend, "validate", validate)
+    monkeypatch.setattr(backend, "prepare_executable", prepare)
+    monkeypatch.setattr(backend, "command", command)
+    monkeypatch.setattr(backend, "parse", parse)
+    monkeypatch.setattr(backend, "expected_request_count", lambda _task: 1)
+    monkeypatch.setattr("llm_d_bench.simulation.backends.base.execute_command_in_pod", fake_execute_command_in_pod)
+    monkeypatch.setattr("llm_d_bench.simulation.backends.base.execute_command", fail_execute_command)
+
+    context = RunContext(asyncio.Event(), lambda *_args: None, lambda *_args: None)
+    await backend.run(task, context)
+
+    assert calls["namespace"] == "my-namespace"
+    assert calls["cluster_id"] == "cluster-123"
+    assert calls["task_dir"] == Path(task.task_dir)
+
+
+@pytest.mark.asyncio
+async def test_trace_replayer_runs_in_pod_for_deployment_endpoint(simulation_root, monkeypatch):
+    task = task_record(simulation_root, "1234abcd")
+    task.endpoint_mode = "deployment"
+    task.endpoint_namespace = "serving-ns"
+    task.endpoint_cluster_id = "cluster-456"
+    update_simulation(task, backend="trace-replayer")
+    backend = get_backend("trace-replayer")
+
+    async def validate(_task):
+        return None
+
+    async def prepare(_context):
+        return sys.executable
+
+    async def command(_task):
+        return BackendCommand(args=("--version",), timeout_seconds=10)
+
+    async def parse(_task, _result, _version):
+        return SimulationResult(
+            run_id=_task.id,
+            backend="trace-replayer",
+            backend_version=_version,
+            summary={},
+            artifacts=[],
+            per_request=[],
+            backend_metrics={},
+            warnings=[],
+        )
+
+    calls = {}
+
+    async def fake_execute_command_in_pod(**kwargs):
+        calls.update(kwargs)
+        root = Path(task.task_dir)
+        root.mkdir(parents=True, exist_ok=True)
+        now = datetime.now(UTC)
+        return CommandResult(0, now, now, root / "stdout.log", root / "stderr.log")
+
+    monkeypatch.setattr(backend, "validate", validate)
+    monkeypatch.setattr(backend, "prepare_executable", prepare)
+    monkeypatch.setattr(backend, "command", command)
+    monkeypatch.setattr(backend, "parse", parse)
+    monkeypatch.setattr(backend, "expected_request_count", lambda _task: 1)
+    monkeypatch.setattr("llm_d_bench.simulation.backends.base.execute_command_in_pod", fake_execute_command_in_pod)
+
+    context = RunContext(asyncio.Event(), lambda *_args: None, lambda *_args: None)
+    await backend.run(task, context)
+
+    assert calls["namespace"] == "serving-ns"
+    assert calls["cluster_id"] == "cluster-456"
+    assert calls["task_dir"] == Path(task.task_dir)

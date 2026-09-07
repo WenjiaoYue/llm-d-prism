@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'react';
+import { Fragment, useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Activity, AlertCircle, BarChart3, Boxes, Check, ChevronDown, Copy, Cpu, GitBranch, Gpu, Loader2, MemoryStick, MoreVertical, Network, PanelLeftClose, PanelLeftOpen, Pause, Play, Plus, RefreshCw, Rocket, Server, Trash2, Upload, Webcam } from 'lucide-react';
+import { Activity, AlertCircle, BarChart3, Boxes, Check, ChevronDown, ChevronUp, Copy, Cpu, GitBranch, Gpu, Loader2, MemoryStick, MoreVertical, Network, PanelLeftClose, PanelLeftOpen, Pause, Play, Plus, RefreshCw, Rocket, Server, Trash2, Upload, Webcam } from 'lucide-react';
 import { Button, EmptyState, Input, Label, Modal, SectionLabel, Select, Textarea, ModuleHeader, ModulePage } from './ui';
 import { getClusterDeploymentMonitoring, manageDeploymentMonitoring } from './ClusterMonitoringStack/clusterMonitoringStackBackend';
 import { getClusterStackLinks } from './ClusterMonitoringStack/clusterMonitoringStackBackend';
@@ -41,12 +41,6 @@ function formatBytes(bytes) {
     return `${value % 1 === 0 ? value : value.toFixed(1)} ${units[unit]}`;
 }
 
-function splitMetricValue(value) {
-    const text = String(value ?? '');
-    const match = text.match(/^([\d.]+)\s+(.+)$/);
-    return match ? { value: match[1], unit: match[2] } : { value: text, unit: '' };
-}
-
 function formatUsagePercent(value) {
     return typeof value === 'number' && Number.isFinite(value) ? `${value.toFixed(value % 1 === 0 ? 0 : 1)}%` : '—';
 }
@@ -74,6 +68,52 @@ function formatCores(value) {
     if (value == null || Number.isNaN(Number(value))) return '0';
     const num = Number(value);
     return Number.isInteger(num) ? String(num) : String(Math.round(num * 100) / 100);
+}
+
+function formatThroughput(bytesPerSec) {
+    if (!bytesPerSec || Number.isNaN(Number(bytesPerSec))) return '0 B/s';
+    const units = ['B/s', 'KiB/s', 'MiB/s', 'GiB/s', 'TiB/s'];
+    let val = Number(bytesPerSec);
+    let u = 0;
+    while (val >= 1024 && u < units.length - 1) {
+        val /= 1024;
+        u += 1;
+    }
+    return `${val % 1 === 0 ? val : val.toFixed(1)} ${units[u]}`;
+}
+
+function getNodeGpus(node) {
+    if (Array.isArray(node.gpus) && node.gpus.length > 0) {
+        return node.gpus;
+    }
+    if (!node.gpu && !node.gpuCount) {
+        return [];
+    }
+    const count = node.gpuCount || 1;
+    const totalVram = node.vramBytes || 0;
+    const vramPerGpu = count > 0 ? Math.floor(totalVram / count) : 0;
+    const gpuUsage = typeof node.gpuUsagePercent === 'number' ? node.gpuUsagePercent : 0;
+    const vramUsage = typeof node.vramUsagePercent === 'number' ? node.vramUsagePercent : 0;
+
+    return Array.from({ length: count }, (_, i) => {
+        const computePct = Math.min(100, Math.max(0, gpuUsage));
+        const vramUsed = Math.floor(vramPerGpu * (vramUsage / 100));
+
+        return {
+            id: `gpu-${i}`,
+            index: i,
+            name: `GPU #${i}`,
+            pciAddress: `0000:0${i + 3}:00.0`,
+            computeUsagePercent: Math.round(computePct * 10) / 10,
+            vramTotalBytes: vramPerGpu,
+            vramUsedBytes: vramUsed,
+            vramUsagePercent: Math.round((vramPerGpu > 0 ? vramUsed / vramPerGpu : 0) * 100 * 10) / 10,
+            vramReadThroughputBytes: 0,
+            vramWriteThroughputBytes: 0,
+            vramTotalThroughputBytes: 0,
+            vramBandwidthPercent: 0,
+        };
+    });
 }
 
 function componentMetricStatus(status) {
@@ -136,7 +176,7 @@ function statusDotClass(status) {
         progressing: 'bg-amber-400',
         pending: 'bg-amber-400',
         absent: 'bg-amber-400',
-        degraded: 'bg-red-400',
+        degraded: 'bg-orange-400',
         unreachable: 'bg-red-400',
         failed: 'bg-red-400',
         inactive: 'bg-slate-500',
@@ -224,6 +264,7 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
     const [clusters, setClusters] = useState([]);
     const [selectedId, setSelectedId] = useState('');
     const [overview, setOverview] = useState(null);
+    const [expandedNodeName, setExpandedNodeName] = useState(null);
     const [clustersLoading, setClustersLoading] = useState(true);
     const [error, setError] = useState('');
     const [showCreate, setShowCreate] = useState(false);
@@ -246,6 +287,10 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
     const [openingLink, setOpeningLink] = useState(null);
     const [linksError, setLinksError] = useState('');
     const [openMonitoringMenu, setOpenMonitoringMenu] = useState(null);
+    const [selectedNodeNames, setSelectedNodeNames] = useState(() => new Set());
+    const [maintenanceBusy, setMaintenanceBusy] = useState(false);
+    const [maintenanceError, setMaintenanceError] = useState('');
+    const [maintenanceConfirm, setMaintenanceConfirm] = useState(null);
 
     const loadClusters = async (preferredId) => {
         try {
@@ -286,6 +331,12 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
         poll();
         const interval = window.setInterval(poll, 5000);
         return () => { cancelled = true; window.clearInterval(interval); };
+    }, [selectedId]);
+
+    useEffect(() => {
+        setSelectedNodeNames(new Set());
+        setMaintenanceError('');
+        setMaintenanceConfirm(null);
     }, [selectedId]);
 
     useEffect(() => {
@@ -472,26 +523,89 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
     };
     const nodesReady = nodes.filter((node) => node.ready).length;
     const nodesTotal = nodes.length;
+    const workerNodes = nodes.filter((node) => node.role === 'worker');
+    const selectableWorkerNames = workerNodes.map((node) => node.name);
+    const selectedWorkerNodes = workerNodes.filter((node) => selectedNodeNames.has(node.name));
+    const allWorkersSelected = selectableWorkerNames.length > 0 && selectedWorkerNodes.length === selectableWorkerNames.length;
+    const toggleNodeSelected = (name) => {
+        setSelectedNodeNames((current) => {
+            const next = new Set(current);
+            if (next.has(name)) next.delete(name); else next.add(name);
+            return next;
+        });
+    };
+    const toggleAllWorkersSelected = () => {
+        setSelectedNodeNames((current) => (
+            current.size === selectableWorkerNames.length && selectableWorkerNames.every((name) => current.has(name))
+                ? new Set()
+                : new Set(selectableWorkerNames)
+        ));
+    };
+    const requestNodeMaintenance = (disabled) => {
+        if (!selectedWorkerNodes.length) return;
+        setMaintenanceError('');
+        setMaintenanceConfirm({ disabled, names: selectedWorkerNodes.map((node) => node.name) });
+    };
+    const confirmNodeMaintenance = async () => {
+        if (!maintenanceConfirm) return;
+        const { disabled, names } = maintenanceConfirm;
+        setMaintenanceBusy(true);
+        setMaintenanceError('');
+        try {
+            const payload = await request(
+                `/api/cluster/clusters/${encodeURIComponent(selectedId)}/nodes/${disabled ? 'cordon' : 'uncordon'}`,
+                { method: 'POST', body: JSON.stringify({ names }) },
+            );
+            const failures = (payload.items || []).filter((item) => !item.ok);
+            if (failures.length) {
+                setMaintenanceError(failures.map((item) => `${item.name}: ${item.error || 'failed'}`).join('; '));
+            }
+            setSelectedNodeNames(new Set());
+            const refreshed = await request(`/api/cluster/overview?clusterId=${encodeURIComponent(selectedId)}`);
+            setOverview(refreshed);
+        } catch (nextError) {
+            setMaintenanceError(nextError.message);
+        } finally {
+            setMaintenanceBusy(false);
+            setMaintenanceConfirm(null);
+        }
+    };
     const workersMetric = nodesTotal === 0
         ? { status: 'absent', label: 'No workers' }
         : nodesReady === nodesTotal
             ? { status: 'ready', label: 'Ready' }
-            : { status: 'failed', label: 'Not ready' };
-    const cpuMetric = (hardware.cpuCores ?? 0) > 0
-        ? { status: 'ready', label: 'Available' }
-        : { status: 'failed', label: 'Unavailable' };
-    const memoryMetric = (hardware.memoryBytes ?? 0) > 0
-        ? { status: 'ready', label: 'Available' }
-        : { status: 'failed', label: 'Unavailable' };
-    const gpuMetric = (hardware.gpuCount ?? 0) > 0
-        ? { status: 'ready', label: 'Available' }
-        : { status: 'inactive', label: 'None' };
-    const vramMetric = (hardware.vramBytes ?? 0) > 0
+            : { status: 'degraded', label: 'Degraded' };
+    // Hardware totals from the backend (`hardware.cpuCores`, etc.) sum every
+    // *registered* worker node's capacity, including ones currently
+    // NotReady/offline -- i.e. the cluster's "planned" capacity. The
+    // "actual" capacity presently usable is the same sum restricted to
+    // nodes that are `ready` right now, mirroring how the Workers card
+    // already derives `nodesReady`/`nodesTotal` from the same `nodes` list.
+    const readyNodes = nodes.filter((node) => node.ready);
+    const actualCpuCores = readyNodes.reduce((sum, node) => sum + (node.cpu || 0), 0);
+    const actualMemoryBytes = readyNodes.reduce((sum, node) => sum + (node.memoryBytes || 0), 0);
+    const actualGpuCount = readyNodes.reduce((sum, node) => sum + (node.gpuCount || 0), 0);
+    const actualVramBytes = readyNodes.reduce((sum, node) => sum + (node.vramBytes || 0), 0);
+    // A card can only be "ready" (green) when the full planned capacity is
+    // actually available right now; any shortfall (offline/NotReady nodes)
+    // must read as degraded (red), same binary treatment as Workers.
+    const capacityMetric = (actual, planned, { emptyStatus = 'absent', emptyLabel = 'Unavailable' } = {}) => {
+        if (!(planned > 0)) return { status: emptyStatus, label: emptyLabel };
+        if (actual >= planned - 1e-6) return { status: 'ready', label: 'Available' };
+        return { status: 'degraded', label: 'Degraded' };
+    };
+    const cpuMetric = capacityMetric(actualCpuCores, hardware.cpuCores ?? 0);
+    const memoryMetric = capacityMetric(actualMemoryBytes, hardware.memoryBytes ?? 0);
+    const gpuMetric = capacityMetric(actualGpuCount, hardware.gpuCount ?? 0, { emptyStatus: 'inactive', emptyLabel: 'None' });
+    const vramMetric = actualVramBytes > 0
         ? { status: 'ready', label: 'Available' }
         : { status: 'inactive', label: 'Unknown' };
     const monitoringMetric = componentMetricStatus(components.monitoring?.status);
-    const memoryDisplay = splitMetricValue(formatBytes(hardware.memoryBytes));
-    const vramDisplay = splitMetricValue(formatBytes(hardware.vramBytes));
+    const cpuDisplay = { value: `${formatCores(actualCpuCores)} cores`, unit: `/ ${formatCores(hardware.cpuCores)} cores` };
+    const memoryDisplay = { value: formatBytes(actualMemoryBytes), unit: `/ ${formatBytes(hardware.memoryBytes)}` };
+    const gpuDisplay = { value: actualGpuCount, unit: `/ ${hardware.gpuCount ?? 0}` };
+    const formattedVram = formatBytes(actualVramBytes).split(' ');
+    const vramDisplay = { value: formattedVram[0] || '0', unit: formattedVram[1] || 'B' };
     const readyClusters = clusters.filter((cluster) => cluster.ready);
     const selectedCluster = readyClusters.find((cluster) => cluster.id === selectedId) || overview?.cluster || null;
     const searchQuery = clusterSearch.trim().toLowerCase();
@@ -499,6 +613,36 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
         ? clusters.filter((cluster) => (cluster.name || '').toLowerCase().includes(searchQuery))
         : clusters;
     const orderedClusters = [...filteredClusters].sort((a, b) => (a.id === selectedId ? -1 : b.id === selectedId ? 1 : 0));
+
+    const hasClusterAbnormality = Boolean(
+        overview && (
+            nodesReady < nodesTotal ||
+            workersMetric.status === 'degraded' ||
+            workersMetric.status === 'failed' ||
+            cpuMetric.status === 'degraded' ||
+            memoryMetric.status === 'degraded' ||
+            gpuMetric.status === 'degraded' ||
+            (components.intelDevicePlugin && components.intelDevicePlugin.installed && components.intelDevicePlugin.status !== 'ready') ||
+            (components.monitoring && components.monitoring.installed && components.monitoring.status !== 'ready' && components.monitoring.status !== 'external') ||
+            deployments.some((item) => item.status === 'failed')
+        )
+    );
+
+    const getClusterStatus = (cluster) => {
+        if (!cluster?.ready) return 'failed';
+        if (cluster.id === selectedId && hasClusterAbnormality) return 'degraded';
+        return 'ready';
+    };
+
+    const getClusterStatusLabel = (cluster) => {
+        const status = getClusterStatus(cluster);
+        if (status === 'degraded') return 'Degraded';
+        if (status === 'failed') return 'Not ready';
+        return 'Ready';
+    };
+
+    const selectedClusterStatus = selectedCluster ? getClusterStatus(selectedCluster) : 'ready';
+    const selectedClusterStatusLabel = selectedCluster ? getClusterStatusLabel(selectedCluster) : 'Ready';
 
     return (
         <ModulePage>
@@ -520,7 +664,13 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
                             {sidebarCollapsed ? <PanelLeftOpen size={16} /> : <PanelLeftClose size={16} />}
                         </Button>
                         <div className="min-w-0 text-right">
-                            <h3 className="truncate text-3xl font-bold text-white">{selectedCluster?.name || selectedId}</h3>
+                            <div className="flex items-center justify-end gap-2.5">
+                                <span className="inline-flex items-center gap-1.5 rounded-full border border-slate-700/60 bg-slate-900/60 px-2.5 py-0.5 text-xs font-semibold text-slate-300">
+                                    <span className={`h-2 w-2 rounded-full motion-safe:animate-pulse [animation-duration:2.4s] ${statusDotClass(selectedClusterStatus)}`} aria-hidden="true" />
+                                    {selectedClusterStatusLabel}
+                                </span>
+                                <h3 className="truncate text-3xl font-bold text-white">{selectedCluster?.name || selectedId}</h3>
+                            </div>
                             {selectedCluster?.description && <p className="mt-2 text-sm text-slate-400">{selectedCluster.description}</p>}
                         </div>
                     </div>
@@ -596,9 +746,9 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
                                             <div className="flex items-center justify-between gap-3">
                                                 <div className="flex min-w-0 items-center gap-2">
                                                     <span
-                                                        className={`h-2 w-2 shrink-0 rounded-full motion-safe:animate-pulse [animation-duration:2.4s] ${statusDotClass(cluster.ready ? 'ready' : 'failed')}`}
-                                                        title={cluster.ready ? 'Ready' : 'Not ready'}
-                                                        aria-label={cluster.ready ? 'Ready' : 'Not ready'}
+                                                        className={`h-2 w-2 shrink-0 rounded-full motion-safe:animate-pulse [animation-duration:2.4s] ${statusDotClass(getClusterStatus(cluster))}`}
+                                                        title={getClusterStatusLabel(cluster)}
+                                                        aria-label={getClusterStatusLabel(cluster)}
                                                     />
                                                     <span className="font-bold text-xs font-sans text-slate-100 truncate" title={cluster.description || cluster.name}>{cluster.name}</span>
                                                 </div>
@@ -670,9 +820,9 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
                     <section className="flex flex-col gap-3">
                         <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
                             <ClusterMetricCard icon={<Server size={13} />} title="Workers" value={nodesReady} unit={`/ ${nodesTotal}`} status={workersMetric} />
-                            <ClusterMetricCard icon={<Cpu size={13} />} title="CPU" value={formatCores(hardware.cpuCores)} unit="cores" status={cpuMetric} usagePercent={hardware.cpuUsagePercent} showUsageBar />
+                            <ClusterMetricCard icon={<Cpu size={13} />} title="CPU" value={cpuDisplay.value} unit={cpuDisplay.unit} status={cpuMetric} usagePercent={hardware.cpuUsagePercent} showUsageBar />
                             <ClusterMetricCard icon={<MemoryStick size={13} />} title="Memory" value={memoryDisplay.value} unit={memoryDisplay.unit} status={memoryMetric} usagePercent={hardware.memoryUsagePercent} showUsageBar />
-                            <ClusterMetricCard icon={<Gpu size={13} />} title="GPU" value={hardware.gpuCount ?? 0} status={gpuMetric} usagePercent={hardware.gpuUsagePercent} showUsageBar />
+                            <ClusterMetricCard icon={<Gpu size={13} />} title="GPU" value={gpuDisplay.value} unit={gpuDisplay.unit} status={gpuMetric} usagePercent={hardware.gpuUsagePercent} showUsageBar />
                             <ClusterMetricCard icon={<MemoryStick size={13} />} title="VRAM" value={vramDisplay.value} unit={vramDisplay.unit} status={vramMetric} usagePercent={hardware.vramUsagePercent} showUsageBar />
                             <ClusterMetricCard icon={<Activity size={13} />} title="Monitoring" value={components.monitoring?.ready ?? 0} unit={`/ ${components.monitoring?.desired ?? 0}`} status={monitoringMetric} />
                         </div>
@@ -680,11 +830,35 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
 
                     <section className="relative overflow-hidden border border-slate-800/80 rounded-2xl bg-gradient-to-br from-slate-900/90 via-slate-900/50 to-slate-950/90 shadow-2xl backdrop-blur-xl">
                         <div className="relative p-6">
-                            <SectionLabel>{`Workers (${nodesTotal})`}</SectionLabel>
+                            <div className="flex flex-wrap items-center justify-between gap-3">
+                                <SectionLabel>{`Workers (${nodesTotal})`}</SectionLabel>
+                                {selectedWorkerNodes.length > 0 && (
+                                    <div className="flex flex-wrap items-center gap-2">
+                                        <span className="text-xs text-slate-400">{selectedWorkerNodes.length} selected</span>
+                                        <Button variant="sky" size="sm" onClick={() => requestNodeMaintenance(true)} disabled={maintenanceBusy}>
+                                            Enter maintenance mode
+                                        </Button>
+                                        <Button variant="sky" size="sm" onClick={() => requestNodeMaintenance(false)} disabled={maintenanceBusy}>
+                                            Exit maintenance mode
+                                        </Button>
+                                    </div>
+                                )}
+                            </div>
+                            {maintenanceError && <p className="mt-2 text-xs text-rose-300">{maintenanceError}</p>}
                             <div className="mt-2 overflow-x-auto rounded-xl border border-slate-800/60">
                                 <table className="w-full min-w-[56rem] text-left text-sm">
                                     <thead className="bg-slate-950/60 text-slate-400">
                                         <tr>
+                                            <th className="w-10 px-5 py-3">
+                                                <input
+                                                    type="checkbox"
+                                                    className="h-3.5 w-3.5 rounded border-slate-600 bg-slate-800 accent-cyan-500"
+                                                    checked={allWorkersSelected}
+                                                    onChange={toggleAllWorkersSelected}
+                                                    disabled={!selectableWorkerNames.length}
+                                                    aria-label="Select all worker nodes"
+                                                />
+                                            </th>
                                             <th className="px-5 py-3 text-[10px] font-semibold uppercase tracking-wider">Node</th>
                                             <th className="px-5 py-3 text-[10px] font-semibold uppercase tracking-wider">CPU</th>
                                             <th className="px-5 py-3 text-[10px] font-semibold uppercase tracking-wider">Memory</th>
@@ -693,24 +867,164 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
                                         </tr>
                                     </thead>
                                     <tbody className="divide-y divide-slate-800/70">
-                                        {nodes.map((node) => (
-                                            <tr key={node.name} className="transition-colors hover:bg-slate-800/40">
-                                                <td className="px-5 py-3 font-mono text-xs text-slate-200">
-                                                    <span className="inline-flex items-center gap-2">
-                                                        <span
-                                                            className={`h-1.5 w-1.5 shrink-0 rounded-full motion-safe:animate-pulse [animation-duration:2.4s] ${statusDotClass(node.ready ? 'ready' : 'failed')}`}
-                                                            title={node.ready ? 'Ready' : 'Not ready'}
-                                                            aria-label={node.ready ? 'Ready' : 'Not ready'}
-                                                        />
-                                                        {node.name}
-                                                    </span>
-                                                </td>
-                                                <td className="px-5 py-3"><UtilizationBar capacity={`${formatCores(node.cpu)} cores`} value={node.cpuUsagePercent} /></td>
-                                                <td className="px-5 py-3"><UtilizationBar capacity={formatBytes(node.memoryBytes)} value={node.memoryUsagePercent} /></td>
-                                                <td className="px-5 py-3"><UtilizationBar capacity={node.gpu ? `${node.gpuCount || 0} GPU` : '—'} value={node.gpuUsagePercent} /></td>
-                                                <td className="px-5 py-3"><UtilizationBar capacity={formatBytes(node.vramBytes)} value={node.vramUsagePercent} /></td>
-                                            </tr>
-                                        ))}
+                                        {nodes.map((node) => {
+                                            const isExpanded = expandedNodeName === node.name;
+                                            const nodeGpus = getNodeGpus(node);
+                                            const isMaintenance = Boolean(node.schedulingDisabled);
+                                            return (
+                                                <Fragment key={node.name}>
+                                                    <tr
+                                                        className={`transition-colors ${
+                                                            isExpanded ? 'bg-slate-800/80' : 'hover:bg-slate-800/40'
+                                                        }`}
+                                                    >
+                                                        <td className="w-10 px-5 py-3" onClick={(event) => event.stopPropagation()}>
+                                                            {node.role === 'worker' && (
+                                                                <input
+                                                                    type="checkbox"
+                                                                    className="h-3.5 w-3.5 rounded border-slate-600 bg-slate-800 accent-cyan-500"
+                                                                    checked={selectedNodeNames.has(node.name)}
+                                                                    onChange={() => toggleNodeSelected(node.name)}
+                                                                    aria-label={`Select ${node.name}`}
+                                                                />
+                                                            )}
+                                                        </td>
+                                                        <td
+                                                            className="px-5 py-3 font-mono text-xs text-slate-200 cursor-pointer"
+                                                            onClick={() => setExpandedNodeName(isExpanded ? null : node.name)}
+                                                            title="Click to expand/collapse GPU details"
+                                                        >
+                                                            <span className="inline-flex items-center gap-2">
+                                                                {isExpanded ? (
+                                                                    <ChevronUp size={14} className="text-cyan-400 shrink-0" />
+                                                                ) : (
+                                                                    <ChevronDown size={14} className="text-slate-500 shrink-0" />
+                                                                )}
+                                                                <span
+                                                                    className={`h-1.5 w-1.5 shrink-0 rounded-full motion-safe:animate-pulse [animation-duration:2.4s] ${statusDotClass(node.ready ? 'ready' : 'failed')}`}
+                                                                    title={node.ready ? 'Ready' : 'Not ready'}
+                                                                    aria-label={node.ready ? 'Ready' : 'Not ready'}
+                                                                />
+                                                                {node.name}
+                                                                {isMaintenance && (
+                                                                    <span className="rounded-full border border-amber-400/40 bg-amber-400/10 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-amber-300">
+                                                                        Maintenance
+                                                                    </span>
+                                                                )}
+                                                            </span>
+                                                        </td>
+                                                        <td className="px-5 py-3" onClick={() => setExpandedNodeName(isExpanded ? null : node.name)}><UtilizationBar capacity={`${formatCores(node.cpu)} cores`} value={node.cpuUsagePercent} /></td>
+                                                        <td className="px-5 py-3" onClick={() => setExpandedNodeName(isExpanded ? null : node.name)}><UtilizationBar capacity={formatBytes(node.memoryBytes)} value={node.memoryUsagePercent} /></td>
+                                                        <td className="px-5 py-3" onClick={() => setExpandedNodeName(isExpanded ? null : node.name)}><UtilizationBar capacity={node.gpu ? `${node.gpuCount || 0} GPU` : '—'} value={node.gpuUsagePercent} /></td>
+                                                        <td className="px-5 py-3" onClick={() => setExpandedNodeName(isExpanded ? null : node.name)}><UtilizationBar capacity={formatBytes(node.vramBytes)} value={node.vramUsagePercent} /></td>
+                                                    </tr>
+                                                    {isExpanded && (
+                                                        <tr className="bg-slate-950/90 border-t border-b border-cyan-500/30">
+                                                            <td colSpan={6} className="p-4">
+
+                                                                <div className="rounded-xl border border-slate-700/80 bg-slate-900/90 p-4 space-y-4">
+                                                                    <div className="flex items-center justify-between pb-2.5 border-b border-slate-800">
+                                                                        <div className="flex items-center gap-2">
+                                                                            <Gpu className="text-cyan-400" size={16} />
+                                                                            <span className="font-semibold text-xs text-white">
+                                                                                GPU Accelerators on <code className="font-mono text-cyan-300">{node.name}</code>
+                                                                            </span>
+                                                                            <span className="rounded-full border border-cyan-400/30 bg-cyan-400/10 px-2 py-0.5 text-[10px] font-medium text-cyan-200">
+                                                                                {nodeGpus.length} GPU{nodeGpus.length === 1 ? '' : 's'}
+                                                                            </span>
+                                                                        </div>
+                                                                        <span className="text-[11px] text-slate-400">
+                                                                            Click worker row to collapse
+                                                                        </span>
+                                                                    </div>
+
+                                                                    {nodeGpus.length === 0 ? (
+                                                                        <p className="py-4 text-center text-xs text-slate-500">
+                                                                            No GPU accelerators detected on this worker node.
+                                                                        </p>
+                                                                    ) : (
+                                                                        <>
+                                                                            {!node.ready && (
+                                                                                <p className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
+                                                                                    This node is Not Ready (kubelet has stopped reporting status). The GPU
+                                                                                    metrics below are the last values collected before contact was lost and
+                                                                                    may be stale.
+                                                                                </p>
+                                                                            )}
+                                                                            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                                                                                {nodeGpus.map((gpu) => (
+                                                                                <div key={gpu.id || gpu.index} className="rounded-lg border border-slate-800 bg-slate-950/80 p-3 flex flex-col gap-2.5 shadow-sm">
+                                                                                    <div className="flex items-center justify-between gap-2 border-b border-slate-800 pb-2">
+                                                                                        <div className="flex items-center gap-1.5 min-w-0">
+                                                                                            <span
+                                                                                                className={`h-2 w-2 rounded-full shrink-0 ${node.ready ? 'bg-emerald-400 animate-pulse' : 'bg-slate-600'}`}
+                                                                                                title={node.ready ? 'Reporting' : 'Node not ready; metrics may be stale'}
+                                                                                            />
+                                                                                            <span className="font-bold text-xs text-white truncate">{gpu.name}</span>
+                                                                                        </div>
+                                                                                        <code className="text-[10px] font-mono text-slate-400 shrink-0">{gpu.pciAddress}</code>
+                                                                                    </div>
+
+                                                                                    {/* Compute Utilization */}
+                                                                                    <div className="space-y-1">
+                                                                                        <div className="flex justify-between text-[11px]">
+                                                                                            <span className="text-slate-400">Compute Utilization</span>
+                                                                                            <span className="font-semibold text-cyan-300">{formatUsagePercent(gpu.computeUsagePercent)}</span>
+                                                                                        </div>
+                                                                                        <div className="h-1.5 rounded-full bg-slate-800 overflow-hidden">
+                                                                                            <div
+                                                                                                className="h-full rounded-full bg-gradient-to-r from-cyan-500 to-emerald-400 transition-all"
+                                                                                                style={{ width: `${Math.min(100, Math.max(0, gpu.computeUsagePercent || 0))}%` }}
+                                                                                            />
+                                                                                        </div>
+                                                                                    </div>
+
+                                                                                    {/* VRAM Capacity Utilization */}
+                                                                                    <div className="space-y-1">
+                                                                                        <div className="flex justify-between text-[11px]">
+                                                                                            <span className="text-slate-400">VRAM Capacity</span>
+                                                                                            <span className="font-semibold text-purple-300">{formatUsagePercent(gpu.vramUsagePercent)}</span>
+                                                                                        </div>
+                                                                                        <div className="h-1.5 rounded-full bg-slate-800 overflow-hidden">
+                                                                                            <div
+                                                                                                className="h-full rounded-full bg-gradient-to-r from-purple-500 to-indigo-400 transition-all"
+                                                                                                style={{ width: `${Math.min(100, Math.max(0, gpu.vramUsagePercent || 0))}%` }}
+                                                                                            />
+                                                                                        </div>
+                                                                                        <div className="text-[10px] text-slate-400 text-right font-mono">
+                                                                                            {formatBytes(gpu.vramUsedBytes)} / {formatBytes(gpu.vramTotalBytes)}
+                                                                                        </div>
+                                                                                    </div>
+
+                                                                                    {/* VRAM Bandwidth */}
+                                                                                    <div className="space-y-1 pt-1.5 border-t border-slate-800/80">
+                                                                                        <div className="flex justify-between text-[11px]">
+                                                                                            <span className="text-slate-400">VRAM Bandwidth</span>
+                                                                                            <span className="font-semibold text-emerald-300">{formatUsagePercent(gpu.vramBandwidthPercent)}</span>
+                                                                                        </div>
+                                                                                        <div className="h-1.5 rounded-full bg-slate-800 overflow-hidden">
+                                                                                            <div
+                                                                                                className="h-full rounded-full bg-gradient-to-r from-emerald-500 to-teal-300 transition-all"
+                                                                                                style={{ width: `${Math.min(100, Math.max(0, gpu.vramBandwidthPercent || 0))}%` }}
+                                                                                            />
+                                                                                        </div>
+                                                                                        <div className="grid grid-cols-2 gap-1 pt-1 text-[10px] text-slate-400">
+                                                                                            <div>Read: <span className="text-slate-200 font-mono">{formatThroughput(gpu.vramReadThroughputBytes)}</span></div>
+                                                                                            <div>Write: <span className="text-slate-200 font-mono">{formatThroughput(gpu.vramWriteThroughputBytes)}</span></div>
+                                                                                        </div>
+                                                                                    </div>
+                                                                                </div>
+                                                                                ))}
+                                                                            </div>
+                                                                        </>
+                                                                    )}
+                                                                </div>
+                                                            </td>
+                                                        </tr>
+                                                    )}
+                                                </Fragment>
+                                            );
+                                        })}
                                     </tbody>
                                 </table>
                             </div>
@@ -1012,6 +1326,30 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
                         Its kubeconfig and metadata will be permanently removed.
                     </p>
                     {deleteError && <p role="alert" className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-sm text-rose-400">{deleteError}</p>}
+                </div>
+            </Modal>
+
+            <Modal
+                isOpen={!!maintenanceConfirm}
+                onClose={() => !maintenanceBusy && setMaintenanceConfirm(null)}
+                title={maintenanceConfirm?.disabled ? 'Enter maintenance mode' : 'Exit maintenance mode'}
+                size="sm"
+                footer={<>
+                    <Button variant="secondary" onClick={() => setMaintenanceConfirm(null)} disabled={maintenanceBusy}>Cancel</Button>
+                    <Button variant={maintenanceConfirm?.disabled ? 'danger' : 'primary'} onClick={confirmNodeMaintenance} isLoading={maintenanceBusy}>
+                        {maintenanceConfirm?.disabled ? 'Cordon nodes' : 'Uncordon nodes'}
+                    </Button>
+                </>}
+            >
+                <div className="space-y-3">
+                    <p className="text-sm text-slate-300">
+                        {maintenanceConfirm?.disabled
+                            ? 'The following worker nodes will stop receiving new Pods. Pods already running on them keep running until they finish or are rescheduled manually.'
+                            : 'The following worker nodes will become schedulable again and may receive new Pods.'}
+                    </p>
+                    <ul className="max-h-32 overflow-y-auto rounded-lg border border-slate-800 bg-slate-950/60 p-2 font-mono text-xs text-slate-200">
+                        {(maintenanceConfirm?.names || []).map((name) => <li key={name}>{name}</li>)}
+                    </ul>
                 </div>
             </Modal>
         </ModulePage>

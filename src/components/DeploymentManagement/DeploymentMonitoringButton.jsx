@@ -11,11 +11,11 @@ const CENTRAL_NAMESPACE = 'llm-d-monitoring';
 const GRAFANA_PERFORMANCE_DASHBOARD = '/d/llm-d-performance/llm-d-performance-dashboard';
 
 const TONE_CLASSES = {
-    enabled: 'text-emerald-300 hover:bg-emerald-500/10',
-    disabled: 'text-slate-400 hover:bg-slate-800/70',
-    absent: 'text-amber-300 hover:bg-amber-500/10',
-    unreachable: 'text-red-300 hover:bg-red-500/10',
-    neutral: 'text-slate-400 hover:bg-slate-800/70',
+    enabled: 'text-slate-400 hover:bg-slate-800/70 hover:text-slate-100',
+    disabled: 'text-slate-400 hover:bg-slate-800/70 hover:text-slate-100',
+    absent: 'text-slate-400 hover:bg-slate-800/70 hover:text-slate-100',
+    unreachable: 'text-slate-400 hover:bg-slate-800/70 hover:text-slate-100',
+    neutral: 'text-slate-400 hover:bg-slate-800/70 hover:text-slate-100',
 };
 
 function MenuItem({ onClick, disabled, icon, label, danger = false }) {

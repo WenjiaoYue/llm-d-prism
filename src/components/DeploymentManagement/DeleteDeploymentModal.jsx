@@ -5,9 +5,9 @@ import { Button } from '../ui/Button';
 import { Checkbox, Input, Label } from '../ui/FormControls';
 import {
     deleteConfirmationPhrase,
-    deletionBlockedReason,
     deploymentTitle,
     errorMessage,
+    isDeletionInProgressStatus,
 } from './deploymentPresentation';
 
 export function DeleteDeploymentModal({ deployment, onCancel, onDelete }) {
@@ -24,12 +24,12 @@ export function DeleteDeploymentModal({ deployment, onCancel, onDelete }) {
     if (!deployment) return null;
 
     const phrase = deleteConfirmationPhrase(deployment);
-    const blocked = deletionBlockedReason(deployment);
+    const inProgress = isDeletionInProgressStatus(deployment);
     const confirmed = confirmation.trim() === phrase;
 
     const submit = async (event) => {
         event.preventDefault();
-        if (!confirmed || blocked || deleting) return;
+        if (!confirmed || deleting) return;
         setDeleting(true);
         setError('');
         try {
@@ -56,7 +56,7 @@ export function DeleteDeploymentModal({ deployment, onCancel, onDelete }) {
                         form="delete-deployment-form"
                         variant="danger"
                         isLoading={deleting}
-                        disabled={!confirmed || Boolean(blocked)}
+                        disabled={!confirmed || deleting}
                     >
                         {deleting ? 'Deleting' : 'Delete deployment'}
                     </Button>
@@ -87,42 +87,41 @@ export function DeleteDeploymentModal({ deployment, onCancel, onDelete }) {
                     </div>
                 </dl>
 
-                {!blocked && (
-                    <div className="rounded-lg border border-slate-700/70 bg-slate-800/40 px-3 py-2.5">
-                        <Checkbox
-                            id="delete-namespace"
-                            checked={deleteNamespace}
-                            onChange={(event) => setDeleteNamespace(event.target.checked)}
-                            disabled={deleting}
-                            label="Also delete the Kubernetes namespace"
-                        />
-                        <p className="mt-1.5 pl-6 text-[11px] leading-relaxed text-slate-400">
-                            When checked, Prism also deletes namespace{' '}
-                            <span className="font-mono text-slate-300">{deployment.namespace || '—'}</span> and all
-                            resources in it. Leave unchecked to remove only this record and keep the namespace intact.
-                        </p>
-                    </div>
+                {inProgress && (
+                    <p role="alert" className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+                        This deployment is still being created or rolled back. Deleting it now cancels the
+                        in-flight operation and cleans up any resources it already created.
+                    </p>
                 )}
 
-                {blocked ? (
-                    <p role="alert" className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
-                        {blocked}
+                <div className="rounded-lg border border-slate-700/70 bg-slate-800/40 px-3 py-2.5">
+                    <Checkbox
+                        id="delete-namespace"
+                        checked={deleteNamespace}
+                        onChange={(event) => setDeleteNamespace(event.target.checked)}
+                        disabled={deleting}
+                        label="Also delete the Kubernetes namespace"
+                    />
+                    <p className="mt-1.5 pl-6 text-[11px] leading-relaxed text-slate-400">
+                        When checked, Prism also deletes namespace{' '}
+                        <span className="font-mono text-slate-300">{deployment.namespace || '—'}</span> and all
+                        resources in it. Leave unchecked to remove only this record and keep the namespace intact.
                     </p>
-                ) : (
-                    <div>
-                        <Label htmlFor="delete-confirmation">
-                            Type <span className="font-mono text-slate-300">{phrase}</span> to confirm
-                        </Label>
-                        <Input
-                            id="delete-confirmation"
-                            ref={inputRef}
-                            value={confirmation}
-                            onChange={(event) => setConfirmation(event.target.value)}
-                            autoComplete="off"
-                            disabled={deleting}
-                        />
-                    </div>
-                )}
+                </div>
+
+                <div>
+                    <Label htmlFor="delete-confirmation">
+                        Type <span className="font-mono text-slate-300">{phrase}</span> to confirm
+                    </Label>
+                    <Input
+                        id="delete-confirmation"
+                        ref={inputRef}
+                        value={confirmation}
+                        onChange={(event) => setConfirmation(event.target.value)}
+                        autoComplete="off"
+                        disabled={deleting}
+                    />
+                </div>
 
                 {error && (
                     <p role="alert" className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">

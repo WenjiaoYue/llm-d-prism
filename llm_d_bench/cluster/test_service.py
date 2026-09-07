@@ -14,6 +14,62 @@ def _claim(*results: dict) -> dict:
     return {"status": {"allocation": {"devices": {"results": list(results)}}}}
 
 
+def test_node_summary_reports_scheduling_disabled_from_spec_unschedulable():
+    cordoned = {
+        "metadata": {"name": "worker-1", "labels": {}},
+        "spec": {"unschedulable": True},
+        "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+    }
+    schedulable = {
+        "metadata": {"name": "worker-2", "labels": {}},
+        "spec": {},
+        "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+    }
+
+    assert service._node_summary(cordoned)["schedulingDisabled"] is True
+    assert service._node_summary(schedulable)["schedulingDisabled"] is False
+
+
+@pytest.mark.asyncio
+async def test_set_node_maintenance_cordons_worker_but_rejects_control_plane(monkeypatch):
+    nodes_payload = {
+        "items": [
+            {
+                "metadata": {"name": "worker-1", "labels": {}},
+                "spec": {"taints": []},
+                "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+            },
+            {
+                "metadata": {"name": "cp-1", "labels": {"node-role.kubernetes.io/control-plane": ""}},
+                "spec": {"taints": [{"key": "node-role.kubernetes.io/control-plane", "effect": "NoSchedule"}]},
+                "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+            },
+        ]
+    }
+
+    calls: list[list[str]] = []
+
+    async def fake_kubectl(command, *_args, **_kwargs):
+        if command[:2] == ["get", "nodes"]:
+            return CommandResult(("kubectl",), 0, json.dumps(nodes_payload), "")
+        calls.append(command)
+        return CommandResult(("kubectl",), 0, "node/worker-1 cordoned", "")
+
+    monkeypatch.setattr(service, "run_kubectl", fake_kubectl)
+
+    results = await service.set_node_maintenance(
+        SimpleNamespace(id="cluster"), ["worker-1", "cp-1", "missing-node"], disabled=True
+    )
+
+    by_name = {item["name"]: item for item in results}
+    assert by_name["worker-1"]["ok"] is True
+    assert by_name["worker-1"]["schedulingDisabled"] is True
+    assert by_name["cp-1"]["ok"] is False
+    assert "control-plane" in by_name["cp-1"]["error"]
+    assert by_name["missing-node"]["ok"] is False
+    assert calls == [["cordon", "worker-1"]]
+
+
 def test_active_gpu_allocations_ignore_admin_access_monitoring_claims():
     claims = [
         _claim(
@@ -96,6 +152,56 @@ def test_hardware_summary_reports_usage_and_vram():
     assert hardware["gpuUsagePercent"] == 25
     assert hardware["vramBytes"] == 192 * 1024**3
     assert hardware["vramUsagePercent"] is None
+
+
+def test_node_summary_with_gpus_validates_in_pydantic():
+    from llm_d_bench.cluster.models import KubernetesSummary
+
+    node = {
+        "name": "worker-1",
+        "version": "v1.28.0",
+        "osImage": "Ubuntu 22.04",
+        "ready": True,
+        "cpu": 16.0,
+        "cpuUsagePercent": 25.0,
+        "memoryBytes": 64 * 1024**3,
+        "memoryUsagePercent": 50.0,
+        "gpu": True,
+        "gpuCount": 2,
+        "gpuUsagePercent": 80.0,
+        "vramBytes": 96 * 1024**3,
+        "vramUsagePercent": 40.0,
+        "role": "worker",
+        "gpus": [
+            {
+                "id": "gpu-0",
+                "index": 0,
+                "name": "GPU #0",
+                "pciAddress": "0000:03:00.0",
+                "computeUsagePercent": 80.0,
+                "vramTotalBytes": 48 * 1024**3,
+                "vramUsedBytes": 20 * 1024**3,
+                "vramUsagePercent": 41.6,
+                "vramReadThroughputBytes": 10000,
+                "vramWriteThroughputBytes": 20000,
+                "vramTotalThroughputBytes": 30000,
+                "vramBandwidthPercent": 15.0,
+            }
+        ],
+    }
+    overview = {
+        "components": {
+            "intelDevicePlugin": {"installed": True, "ready": 1, "desired": 1, "status": "ready"},
+            "monitoring": {"installed": True, "ready": 5, "desired": 5, "status": "ready"},
+        },
+        "nodes": [node],
+        "namespaces": [],
+        "hardware": {},
+    }
+    parsed = KubernetesSummary.model_validate(overview)
+    assert len(parsed.nodes) == 1
+    assert parsed.nodes[0].gpus[0].pci_address == "0000:03:00.0"
+    assert parsed.nodes[0].gpus[0].vram_bandwidth_percent == 15.0
 
 
 def test_hardware_summary_prefers_prometheus_gpu_and_vram_metrics():
