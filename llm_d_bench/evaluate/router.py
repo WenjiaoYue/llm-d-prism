@@ -14,7 +14,7 @@ import sys
 import tempfile
 import math
 import yaml
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -24,10 +24,18 @@ from pydantic import BaseModel, Field, model_validator
 from llm_d_bench.cluster import deployment_runtime_overrides, sessions
 from llm_d_bench.configuration.service import get_configuration_artifact
 from llm_d_bench.deploy.application import deployment_run_manager
-from llm_d_bench.deploy.capabilities import provider_capability
 from llm_d_bench.deploy.contracts import DeployableConfiguration, DeploymentRunCreateRequest, DeploymentStatus, RuntimeBinding
+from llm_d_bench.deploy.capabilities import provider_supports
 from llm_d_bench.deploy.usage import register_usage_probe
-from llm_d_bench.evaluate.models import BenchmarkSource, ConcurrencyStage, EvaluationCreateRequest, RateStage, SharedPrefixWorkloadSpec, WorkloadMatrixPoint
+from llm_d_bench.evaluate.models import (
+    BenchmarkSource,
+    ConcurrencyStage,
+    EvaluationCreateRequest,
+    RateStage,
+    SharedPrefixWorkloadSpec,
+    WorkloadMatrixPoint,
+    validate_inline_workload,
+)
 from llm_d_bench.monitoring.deployment import service as deployment_monitoring
 from llm_d_bench.monitoring.profiling.service import (
     collect_benchmark_observability,
@@ -172,15 +180,7 @@ class EvaluateRunRequest(BaseModel):
         if generators > 1:
             raise ValueError("matrix, shared_prefix, and workload_yaml are mutually exclusive workload generators")
         if self.workload_yaml:
-            try:
-                content = yaml.safe_load(self.workload_yaml)
-            except yaml.YAMLError as error:
-                raise ValueError(f"workload_yaml is not valid YAML: {error}") from error
-            if not isinstance(content, dict):
-                raise ValueError("workload_yaml must contain a YAML mapping")
-            for required in ("load", "api", "data"):
-                if not isinstance(content.get(required), dict):
-                    raise ValueError(f"workload_yaml requires a {required} mapping")
+            validate_inline_workload(self.workload_yaml)
         return self
 
 
@@ -226,7 +226,7 @@ def _baseline_configuration(
            and isinstance(source_content["officialGuide"].get("modelSecret"), dict) else {}),
     }
     provider_ref = "baseline-vllm"
-    if baseline_type in {"router-neutral", "router-round-robin", "optimized-baseline"}:
+    if baseline_type in {"router-neutral", "router-round-robin", "load-only", "affinity-only", "optimized-baseline"}:
         provider_ref = "optimized-baseline"
         baseline_content["routerProfile"] = (
             "router-neutral" if baseline_type in {"router-neutral", "router-round-robin"} else baseline_type
@@ -274,23 +274,16 @@ def _baseline_configuration(
     )
 
 
-def _supports_kubernetes_service_baseline(provider_ref: str) -> bool:
-    capability = provider_capability(provider_ref)
-    return bool(capability and capability.get("supports_kubernetes_service_baseline"))
-
-
 def _evaluation_cases(request: EvaluationCreateRequest, artifacts: dict) -> list[dict]:
     cases: list[dict] = []
     baseline_ids: dict[str, str] = {}
     for ordinal, plan in enumerate(request.benchmark_plans):
         artifact = artifacts[plan.configuration_artifact_id]
-        if (
-            "kubernetes-service" in plan.baseline_types
-            and not _supports_kubernetes_service_baseline(artifact.deployable_configuration.provider_ref)
+        if "kubernetes-service" in plan.baseline_types and not provider_supports(
+            artifact.deployable_configuration.provider_ref, "supports_kubernetes_service_baseline"
         ):
             raise ValueError(
-                "kubernetes-service baseline is not supported by this configuration's provider "
-                f"({artifact.deployable_configuration.provider_ref})"
+                f"kubernetes-service baseline is not supported for {artifact.deployable_configuration.provider_ref} configurations"
             )
         scenarios = plan.scenarios or [None]
         for scenario_ordinal, scenario in enumerate(scenarios):
@@ -567,11 +560,16 @@ def _configuration_facts(case: dict) -> dict:
     content = configuration.content
     decode = content.get("decode") or content.get("serving") or {}
     prefill = content.get("prefill") or {}
+    runtime = content.get("runtime") or {}
+    guide_source = configuration.provenance.get("guide_source") or {}
     return {
         "configuration_artifact_id": artifact_id,
         "model": (content.get("model") or {}).get("name"),
         "guide": configuration.provider_ref,
         "guide_variant": content.get("guideVariant"),
+        "runtime": runtime.get("modelServer") or guide_source.get("modelServer") or guide_source.get("model_server"),
+        "accelerator": guide_source.get("accelerator"),
+        "image": runtime.get("image"),
         "replicas": decode.get("replicaCount"),
         "tensor_parallel_size": decode.get("tensorParallelSize"),
         "decode_replicas": decode.get("replicaCount"),
@@ -580,6 +578,31 @@ def _configuration_facts(case: dict) -> dict:
         "prefill_tensor_parallel_size": prefill.get("tensorParallelSize"),
         "benchmark": case.get("benchmark") or case.get("spec", {}).get("benchmark", {}),
     }
+
+
+def _accelerator_count(configuration: dict) -> int | None:
+    if configuration.get("prefill_replicas") is not None:
+        values = (
+            configuration.get("prefill_replicas"), configuration.get("prefill_tensor_parallel_size"),
+            configuration.get("decode_replicas"), configuration.get("decode_tensor_parallel_size"),
+        )
+        if all(isinstance(value, int) for value in values):
+            return values[0] * values[1] + values[2] * values[3]
+        return None
+    replicas = configuration.get("replicas")
+    tp = configuration.get("tensor_parallel_size")
+    return replicas * tp if isinstance(replicas, int) and isinstance(tp, int) else None
+
+
+def _comparison_parity(guide: dict, baseline: dict) -> dict:
+    checks = {
+        "model": bool(guide.get("model") and guide.get("model") == baseline.get("model")),
+        "runtime": bool(guide.get("runtime") and guide.get("runtime") == baseline.get("runtime")),
+        "accelerator_type": bool(guide.get("accelerator") and guide.get("accelerator") == baseline.get("accelerator")),
+        "accelerator_count": _accelerator_count(guide) is not None and _accelerator_count(guide) == _accelerator_count(baseline),
+        "workload": bool(guide.get("benchmark") and guide.get("benchmark") == baseline.get("benchmark")),
+    }
+    return {"valid": all(checks.values()), "checks": checks, "guide_accelerators": _accelerator_count(guide), "baseline_accelerators": _accelerator_count(baseline)}
 
 
 def _sla_evaluation(metrics: dict, targets: dict) -> dict:
@@ -610,6 +633,319 @@ def _sla_evaluation(metrics: dict, targets: dict) -> dict:
         }
     evaluated = [item["met"] for item in checks.values() if item["met"] is not None]
     return {"met": all(evaluated) if evaluated else None, "checks": checks}
+
+
+def _apply_capacity_metrics(record: dict) -> bool:
+    """Derive stable capacity and the first SLO/saturation boundary from a rate sweep."""
+    stages = record.get("rate_stage_results") or []
+    metrics = record.get("metrics")
+    if not stages or not isinstance(metrics, dict):
+        return False
+    if not any(
+        isinstance((stage.get("metrics") or {}).get(key), (int, float))
+        for stage in stages for key in ("throughput_rps", "success_rate")
+    ):
+        return False
+    targets = record.get("sla_targets") or {}
+    rows = []
+    for stage in sorted(stages, key=lambda item: item.get("rate") or 0):
+        rate = stage.get("rate")
+        stage_metrics = stage.get("metrics") or {}
+        achieved = stage_metrics.get("throughput_rps")
+        success = stage_metrics.get("success_rate")
+        target_success = targets.get("success_rate_min_percent", 99.0)
+        sla = _sla_evaluation(stage_metrics, {**targets, "success_rate_min_percent": target_success})
+        load_met = (
+            achieved >= rate * 0.95
+            if isinstance(rate, (int, float)) and isinstance(achieved, (int, float))
+            else None
+        )
+        stable = sla["met"] is not False and load_met is not False
+        # A stage without either achieved request rate or success rate cannot prove stability.
+        if achieved is None and success is None:
+            stable = False
+        rows.append({
+            "offered_rate_rps": rate,
+            "achieved_rate_rps": achieved,
+            "success_rate": success,
+            "stable": stable,
+            "load_met": load_met,
+            "sla": sla,
+        })
+    stable_rows = [row for row in rows if row["stable"] and isinstance(row["offered_rate_rps"], (int, float))]
+    violation = next((row["offered_rate_rps"] for row in rows if not row["stable"]), None)
+    saturation = next((row["offered_rate_rps"] for row in rows if row["load_met"] is False), None)
+    maximum_stable = max((row["offered_rate_rps"] for row in stable_rows), default=None)
+    goodput = max(
+        (row["achieved_rate_rps"] for row in stable_rows if isinstance(row["achieved_rate_rps"], (int, float))),
+        default=None,
+    )
+    analysis = {
+        "method": "highest offered rate meeting configured SLOs, >=99% success by default, and >=95% offered-rate attainment",
+        "maximum_stable_qps": maximum_stable,
+        "slo_goodput_rps": goodput,
+        "slo_violation_point": violation,
+        "saturation_point": saturation,
+        "rows": rows,
+    }
+    changed = metrics.get("capacity_analysis") != analysis
+    metrics["capacity_analysis"] = analysis
+    for key, value in {
+        "maximum_stable_qps": maximum_stable,
+        "slo_goodput_rps": goodput,
+        "slo_violation_point": violation,
+        "saturation_point": saturation,
+    }.items():
+        if value is not None:
+            metrics[key] = value
+    return changed
+
+
+def _attach_rate_stage_observability(record: dict, observability: dict) -> None:
+    """Align Prometheus samples to sequential open-loop stages and persist stage summaries."""
+    stages = record.get("rate_stage_results") or []
+    series = observability.get("series") or []
+    if not stages or not series:
+        return
+    total_duration = sum(float(stage.get("duration") or 0) for stage in stages)
+    try:
+        window_end = datetime.fromisoformat(str(observability["window"]["end"]).replace("Z", "+00:00"))
+    except (KeyError, TypeError, ValueError):
+        return
+    traffic_start = window_end - timedelta(seconds=total_duration)
+    cursor = traffic_start
+    for stage in stages:
+        stage_end = cursor + timedelta(seconds=float(stage.get("duration") or 0))
+        samples = []
+        for point in series:
+            try:
+                timestamp = datetime.fromisoformat(str(point.get("timestamp")).replace("Z", "+00:00"))
+            except (TypeError, ValueError):
+                continue
+            if cursor <= timestamp <= stage_end:
+                samples.append(point)
+        summary = {}
+        metric_names = sorted({key for point in samples for key in point if key != "timestamp"})
+        for metric_name in metric_names:
+            values = sorted(float(point[metric_name]) for point in samples if isinstance(point.get(metric_name), (int, float)))
+            if not values:
+                continue
+            pick = lambda fraction: values[min(len(values) - 1, max(0, math.ceil(len(values) * fraction) - 1))]
+            summary[metric_name] = {
+                "mean": sum(values) / len(values), "p50": pick(0.50),
+                "p95": pick(0.95), "p99": pick(0.99), "max": values[-1],
+            }
+        stage["observability"] = {"window": {"start": cursor.isoformat(), "end": stage_end.isoformat()}, "summary": summary}
+        stage_metrics = stage.setdefault("metrics", {})
+        for source, target in (
+            ("queue_depth", "queue_depth"), ("running_requests", "running_requests"),
+            ("prefix_cache_hit_percent", "prefix_cache_hit_rate"),
+            ("epp_inflight_requests", "epp_inflight_requests"),
+        ):
+            if isinstance((summary.get(source) or {}).get("mean"), (int, float)):
+                stage_metrics[target] = summary[source]["mean"]
+        cursor = stage_end
+
+
+def _apply_guide_mechanism_metrics(record: dict) -> bool:
+    metrics = record.get("metrics")
+    if not isinstance(metrics, dict):
+        return False
+    mechanism = dict(metrics.get("mechanism_metrics") or {})
+    configuration = _embedded_configuration(record)
+    content = configuration.content if configuration is not None else (record.get("configuration") or record.get("spec") or {})
+    guide = configuration.provider_ref if configuration is not None else content.get("guide")
+    decode = content.get("decode") or content.get("serving") or {}
+    prefill = content.get("prefill") or {}
+    if guide == "pd-disaggregation" or prefill:
+        prefill_replicas = prefill.get("replicaCount")
+        prefill_tp = prefill.get("tensorParallelSize")
+        decode_replicas = decode.get("replicaCount")
+        decode_tp = decode.get("tensorParallelSize")
+        mechanism["prefill_pool"] = {"replicas": prefill_replicas, "tensor_parallel_size": prefill_tp}
+        mechanism["decode_pool"] = {"replicas": decode_replicas, "tensor_parallel_size": decode_tp}
+        mechanism["pd_topology"] = f"{prefill_replicas or '—'}P×TP{prefill_tp or '—'} / {decode_replicas or '—'}D×TP{decode_tp or '—'}"
+        if all(isinstance(value, int) for value in (prefill_replicas, prefill_tp, decode_replicas, decode_tp)):
+            prefill_accelerators = prefill_replicas * prefill_tp
+            decode_accelerators = decode_replicas * decode_tp
+            mechanism["pd_accelerator_ratio"] = round(prefill_accelerators / decode_accelerators, 4) if decode_accelerators else None
+        source = (content.get("officialGuide") or {}).get("source") or {}
+        model_server = str(source.get("modelServer") or source.get("model_server") or "")
+        mechanism["rdma_tcp_ucx_path"] = "NIXL / UCX (configured)" if "rdma" in model_server.lower() else "TCP / runtime default (configured)"
+    variant = content.get("guideVariant") or ((content.get("officialGuide") or {}).get("source") or {}).get("variant")
+    if guide == "tiered-prefix-cache" or variant:
+        mechanism["cache_topology"] = variant or "HBM-only"
+        mechanism["offload_enabled_disabled"] = "enabled" if variant and variant != "base" else "disabled"
+        mechanism["connector_backend"] = "LMCache" if "lmcache" in str(variant).lower() else "Native" if variant and variant != "base" else "None"
+    custom_parameters = content.get("customParameters") or []
+    parameter_values = {str(item.get("name")): item.get("value") for item in custom_parameters if isinstance(item, dict)}
+    block_size = next((item.get("value") for item in custom_parameters if item.get("name") == "block-size"), None)
+    if block_size is not None:
+        mechanism["block_size"] = block_size
+    for target, names, unit in (
+        ("cpu_cache_capacity", ("cpu-offload-gb", "cpu-cache-gb", "kv-cache-cpu-gb"), "GiB configured"),
+        ("filesystem_capacity", ("filesystem-cache-gb", "fs-cache-gb", "kv-cache-fs-gb"), "GiB configured"),
+    ):
+        configured = next((parameter_values[name] for name in names if parameter_values.get(name) not in (None, "")), None)
+        if configured is not None:
+            try:
+                configured = float(configured)
+            except (TypeError, ValueError):
+                pass
+            mechanism[target] = {"value": configured, "unit": unit, "status": "configured"}
+    router_config = content.get("router") or {}
+    if router_config.get("peakPrefillThroughput") is not None:
+        mechanism["calibration"] = {"peak_prefill_throughput": router_config["peakPrefillThroughput"], "status": "configured"}
+    benchmark = record.get("benchmark") or (record.get("spec") or {}).get("benchmark") or {}
+    shared_prefix = benchmark.get("shared_prefix") or {}
+    if shared_prefix:
+        groups = shared_prefix.get("num_groups")
+        prompt_length = shared_prefix.get("system_prompt_len")
+        if isinstance(groups, int) and isinstance(prompt_length, int):
+            mechanism["working_set"] = {"value": groups * prompt_length, "unit": "unique prompt tokens", "status": "derived from workload"}
+    observability = metrics.get("observability") or {}
+    observed_capacity = observability.get("cache_config") or {}
+    hbm_capacity = observed_capacity.get("hbm_capacity_tokens")
+    effective_capacity = observed_capacity.get("effective_capacity_tokens")
+    if isinstance(hbm_capacity, (int, float)):
+        mechanism["hbm_capacity"] = {"value": hbm_capacity, "unit": "tokens", "status": "runtime reported"}
+    if isinstance(effective_capacity, (int, float)):
+        mechanism["effective_cache_capacity"] = {"value": effective_capacity, "unit": "tokens", "status": "runtime reported"}
+    working_set = mechanism.get("working_set") or {}
+    working_set_tokens = working_set.get("value") if isinstance(working_set, dict) else None
+    if isinstance(working_set_tokens, (int, float)) and isinstance(hbm_capacity, (int, float)) and hbm_capacity > 0:
+        mechanism["working_set_hbm_ratio"] = round(working_set_tokens / hbm_capacity, 4)
+    if isinstance(working_set_tokens, (int, float)) and isinstance(effective_capacity, (int, float)) and effective_capacity > 0:
+        mechanism["working_set_effective_capacity_ratio"] = round(working_set_tokens / effective_capacity, 4)
+    rate_stages = record.get("rate_stage_results") or []
+    distributions = metrics.get("latency_distributions") or {}
+    itl = distributions.get("itl") or {}
+    tpot = distributions.get("tpot") or {}
+    latency_tail = {
+        key: value for key, value in {
+            "itl_p95_ms": itl.get("p95_ms"),
+            "itl_p99_ms": itl.get("p99_ms"),
+            "tpot_p95_ms": tpot.get("p95_ms"),
+            "tpot_p99_ms": tpot.get("p99_ms"),
+        }.items() if isinstance(value, (int, float))
+    }
+    if latency_tail:
+        mechanism["itl_tpot_p95_p99"] = latency_tail
+    itl_p95 = []
+    for stage in rate_stages:
+        distribution = ((stage.get("metrics") or {}).get("latency_distributions") or {}).get("itl") or {}
+        if isinstance(distribution.get("p95_ms"), (int, float)):
+            itl_p95.append(distribution["p95_ms"])
+    if len(itl_p95) >= 2 and itl_p95[0]:
+        mechanism["decode_interference_penalty"] = round((max(itl_p95[1:]) - itl_p95[0]) / itl_p95[0] * 100, 3)
+    contract = dict(metrics.get("evidence_contract") or {})
+    units = {
+        "decode_interference_penalty": "%", "pd_accelerator_ratio": "ratio",
+        "working_set": "unique prompt tokens", "kv_transfer_success_rate": "%",
+        "transfer_bandwidth": "bytes/s", "offloaded_bytes": "bytes", "restored_bytes": "bytes",
+        "offload_bandwidth": "bytes/s", "restore_bandwidth": "bytes/s",
+        "hbm_hit_rate": "%", "lower_tier_hit_rate": "%", "miss_rate": "%",
+        "hbm_cache_utilization": "%", "cpu_cache_utilization": "%",
+        "kv_event_subscriber_coverage": "%", "index_lookup_latency": "ms p95",
+        "working_set_hbm_ratio": "ratio", "working_set_effective_capacity_ratio": "ratio",
+    }
+    for key, value in mechanism.items():
+        if key in contract or value in (None, [], {}):
+            continue
+        status = value.get("status", "derived") if isinstance(value, dict) else "derived"
+        contract[key] = {
+            "status": status,
+            "value": value,
+            **({"unit": units[key]} if key in units and not isinstance(value, dict) else {}),
+            "source": "benchmark configuration and persisted benchmark-window measurements",
+        }
+    changed = metrics.get("mechanism_metrics") != mechanism or metrics.get("evidence_contract") != contract
+    if mechanism:
+        metrics["mechanism_metrics"] = mechanism
+    if contract:
+        metrics["evidence_contract"] = contract
+    return changed
+
+
+def _apply_diagnosis(record: dict) -> bool:
+    metrics = record.get("metrics")
+    if not isinstance(metrics, dict):
+        return False
+    mechanism = metrics.get("mechanism_metrics") or {}
+    observability = metrics.get("observability") or {}
+    summary = observability.get("summary") or {}
+    capacity = metrics.get("capacity_analysis") or {}
+    diagnoses = []
+
+    def add(category, severity, diagnosis_summary, evidence, possible_cause, recommended_action):
+        diagnoses.append({
+            "category": category, "severity": severity, "diagnosis_summary": diagnosis_summary,
+            "evidence": evidence, "possible_cause": possible_cause,
+            "recommended_action": recommended_action,
+        })
+
+    if observability and observability.get("status") != "available":
+        add("Data Availability", "info", "Benchmark-window system metrics are incomplete.", observability.get("reason") or "No Prometheus samples", "Monitoring was unavailable, warming, or the runtime did not export compatible metrics.", "Verify ServiceMonitor targets before rerunning the benchmark if these signals are required.")
+    availability = (observability.get("availability") or {}).get("metrics") or {}
+    embedded = _embedded_configuration(record)
+    guide = observability.get("guide_type") or (embedded.provider_ref if embedded is not None else None) or record.get("guide") or (record.get("spec") or {}).get("guide")
+    required_by_guide = {
+        "optimized-baseline": ("prefix_cache_hit_percent", "per_endpoint.inflight_token_load"),
+        "pd-disaggregation": ("router.pd_decision_rate_rps", "running_requests"),
+        "precise-prefix-cache-routing": ("router.index_lookups_per_second", "router.index_lookup_latency_p95_ms"),
+        "tiered-prefix-cache": ("external_prefix_cache_hit_percent", "per_pod.memory_working_set_bytes"),
+    }
+    missing_required = [
+        key for key in required_by_guide.get(guide, ())
+        if availability.get(key) != "available"
+    ]
+    if missing_required and not any(item["category"] == "Data Availability" for item in diagnoses):
+        add(
+            "Data Availability", "info",
+            "One or more guide-critical runtime signals were not exported during the benchmark.",
+            {"missing_metrics": missing_required},
+            "The deployed Router, runtime, or monitoring stack does not expose a compatible series for this configuration.",
+            "Check the metric availability map and enable the corresponding exporter before the next run.",
+        )
+    if capacity.get("slo_violation_point") is not None:
+        add("Saturation", "warning", f"The first unstable stage occurred at {capacity['slo_violation_point']} req/s.", capacity.get("rows"), "Offered load exceeded an SLO or the endpoint stopped attaining at least 95% of offered rate.", "Use the maximum stable rate as the operating bound and inspect queue/resource evidence at the next stage.")
+    queue_p99 = (summary.get("queue_depth") or {}).get("p99")
+    if isinstance(queue_p99, (int, float)) and queue_p99 > 0:
+        add("Queue Growth", "warning", "Requests queued during the benchmark window.", {"queue_depth_p99": queue_p99}, "Serving or routing capacity did not keep up with arrivals.", "Compare the first queueing stage with accelerator, KV-cache, and per-pod load.")
+    if isinstance(metrics.get("error_rate"), (int, float)) and metrics["error_rate"] > 0:
+        add("Timeout / Failure", "critical" if metrics["error_rate"] >= 5 else "warning", "The benchmark recorded failed requests.", {"error_rate_percent": metrics["error_rate"], "failure_count": metrics.get("failure_count")}, "Timeouts, backend errors, overload, or transfer failure may have occurred.", "Inspect benchmark, Router, model-server, and Kubernetes event logs before comparing throughput.")
+    cache_hit = metrics.get("prefix_cache_hit_rate")
+    load_cv = metrics.get("token_load_cv")
+    if isinstance(cache_hit, (int, float)) and cache_hit < 20:
+        add("Low Cache Locality", "warning", "Prefix cache locality remained low.", {"prefix_cache_hit_rate": cache_hit}, "The workload has little prefix reuse or affinity routing did not preserve locality.", "Validate the shared-prefix geometry and Router affinity plugin configuration.")
+    if isinstance(load_cv, (int, float)) and load_cv > 0.25:
+        add("Poor Token Load Balance", "warning", "Per-endpoint token work is imbalanced.", {"token_load_cv": load_cv}, "Affinity may be too sticky or the token-load scorer may not see current endpoint load.", "Inspect per-endpoint in-flight tokens and affinity relaxation behavior.")
+    pd_ratio = mechanism.get("pd_decision_ratio")
+    if isinstance(pd_ratio, (int, float)) and pd_ratio < 95:
+        add("Prefill Interference Not Isolated", "warning", "Not all requests followed the intended P/D decision path.", {"pd_decision_ratio_percent": pd_ratio}, "The disaggregation decision plugin may be falling back or misconfigured.", "Validate the P/D decider, endpoint discovery, and KV connector readiness.")
+    penalty = mechanism.get("decode_interference_penalty")
+    if isinstance(penalty, (int, float)) and penalty > 20:
+        add("Decode-bound", "warning", "Decode ITL degraded materially as offered load increased.", {"decode_interference_penalty_percent": penalty}, "Decode capacity or KV pressure may be limiting isolation.", "Increase Decode share or reduce Prefill interference, then rerun the same rate sweep.")
+    if guide == "pd-disaggregation" and "rdma" in str(mechanism.get("rdma_tcp_ucx_path", "")).lower() and mechanism.get("kv_transfer_success_rate") is None:
+        add("Transfer-bound", "warning", "The configured RDMA/NIXL path did not expose transfer completion evidence.", {"configured_path": mechanism.get("rdma_tcp_ucx_path")}, "NIXL metrics may be disabled, unscripted, or no KV handoff occurred.", "Verify vLLM NIXL Prometheus metrics and exercise at least one successful prefill-to-decode handoff.")
+    if guide == "precise-prefix-cache-routing":
+        lookups = mechanism.get("index_lookups")
+        if not isinstance(lookups, (int, float)) or lookups <= 0:
+            add("Precise Index Unhealthy", "warning", "No precise KV-index lookup activity was observed.", {"index_lookups_per_second": lookups}, "The precise scorer may be disabled, metrics may be disabled, or requests bypassed EPP.", "Enable KV index metrics and verify that benchmark traffic uses the precise Router endpoint.")
+        event_errors = mechanism.get("kv_event_errors")
+        if isinstance(event_errors, (int, float)) and event_errors > 0:
+            add("Stale Index / Recovery Failure", "critical", "KV-event processing errors were observed.", {"kv_event_error_rate_rps": event_errors}, "The ZMQ event stream or subscriber is unhealthy.", "Inspect EPP KV-event logs and subscriber connectivity before interpreting precise-routing gains.")
+    if guide == "tiered-prefix-cache":
+        if mechanism.get("offload_enabled_disabled") == "enabled" and not (isinstance(mechanism.get("offloaded_bytes"), (int, float)) and mechanism["offloaded_bytes"] > 0):
+            add("CPU Offload Not Observed", "warning", "The tiered configuration was enabled but no offload traffic was measured.", {"offloaded_bytes": mechanism.get("offloaded_bytes"), "cache_topology": mechanism.get("cache_topology")}, "The workload may not exceed HBM capacity or the connector metric is unavailable.", "Increase cache pressure and verify vLLM kv_offload_total_bytes is exported with transfer_type labels.")
+        effective_hit = mechanism.get("effective_prefix_hit_rate")
+        if isinstance(effective_hit, (int, float)) and effective_hit < 20:
+            add("Low Effective Cache Hit", "warning", "Effective prefix-cache hit rate remained low.", {"effective_prefix_hit_rate": effective_hit}, "The lower tier may not retain the workload's reuse set or restore latency may prevent reuse.", "Inspect offload/restore traffic and rerun with repeated prefixes after warmup.")
+    if not diagnoses and "diagnoses" not in metrics:
+        return False
+    changed = metrics.get("diagnoses") != diagnoses
+    metrics["diagnoses"] = diagnoses
+    return changed
 
 
 def _deployment_source(case: dict) -> dict:
@@ -866,6 +1202,8 @@ def _rate_stage_comparison(guide_stages: list[dict], baseline_stages: list[dict]
         baseline_distributions = baseline_metrics.get("latency_distributions") or {}
         row = {
             "rate": guide_stage.get("rate"), "duration": guide_stage.get("duration"),
+            "guide": {}, "guide_p90": {}, "guide_p99": {},
+            "baseline": {}, "baseline_p90": {}, "baseline_p99": {},
             "ratio": {}, "ratio_p90": {}, "ratio_p99": {},
         }
         for metric_key in metric_keys:
@@ -884,6 +1222,18 @@ def _rate_stage_comparison(guide_stages: list[dict], baseline_stages: list[dict]
                 baseline_value_p90 = (baseline_distributions.get(distribution_name) or {}).get("p90_ms")
                 guide_value_p99 = (guide_distributions.get(distribution_name) or {}).get("p99_ms")
                 baseline_value_p99 = (baseline_distributions.get(distribution_name) or {}).get("p99_ms")
+            if isinstance(guide_value, (int, float)):
+                row["guide"][metric_key] = round(guide_value, 4)
+            if isinstance(baseline_value, (int, float)):
+                row["baseline"][metric_key] = round(baseline_value, 4)
+            if isinstance(guide_value_p90, (int, float)):
+                row["guide_p90"][metric_key] = round(guide_value_p90, 4)
+            if isinstance(baseline_value_p90, (int, float)):
+                row["baseline_p90"][metric_key] = round(baseline_value_p90, 4)
+            if isinstance(guide_value_p99, (int, float)):
+                row["guide_p99"][metric_key] = round(guide_value_p99, 4)
+            if isinstance(baseline_value_p99, (int, float)):
+                row["baseline_p99"][metric_key] = round(baseline_value_p99, 4)
             if isinstance(guide_value, (int, float)) and isinstance(baseline_value, (int, float)) and baseline_value:
                 ratio = guide_value / baseline_value
                 row["ratio"][metric_key] = round(ratio, 4)
@@ -943,18 +1293,25 @@ def _comparison_report(workflow: dict) -> dict:
         )
         baselines = [by_id[item] for item in baseline_case_ids if item in by_id] or [None]
         for baseline in baselines:
+            guide_configuration = _configuration_facts(case)
+            baseline_configuration = _configuration_facts(baseline) if baseline else {}
             baseline_metrics = baseline.get("metrics") if baseline else {}
             baseline_matrix = (baseline.get("matrix_results") if baseline else None) or []
             baseline_rate_stages = (baseline.get("rate_stage_results") if baseline else None) or []
+            guide_mechanism = guide_metrics.get("mechanism_metrics") or {}
+            baseline_mechanism = (baseline_metrics or {}).get("mechanism_metrics") or {}
             comparisons.append({
                 "workload_id": case["workload_ids"][0],
                 "scenario_id": case.get("scenario_id"),
                 "scenario_name": case.get("scenario_name"),
                 "sla": _sla_evaluation(guide_metrics, case.get("sla_targets") or {}),
-                "guide": _configuration_facts(case).get("guide"),
+                "guide": guide_configuration.get("guide"),
+                "guide_configuration": guide_configuration,
+                "baseline_configuration": baseline_configuration,
                 "guide_case_id": case["id"],
                 "baseline_case_id": baseline.get("id") if baseline else None,
                 "baseline_type": baseline.get("baseline_type", "direct-vllm") if baseline else None,
+                "parity": _comparison_parity(guide_configuration, baseline_configuration) if baseline else {"valid": False, "checks": {}},
                 "guide_metrics": guide_metrics,
                 "baseline_metrics": baseline_metrics or {},
                 "delta_percent": {
@@ -962,8 +1319,16 @@ def _comparison_report(workflow: dict) -> dict:
                     for metric in (
                         "throughput_tps", "input_throughput_tps", "throughput_rps",
                         "ttft_ms", "itl_ms", "tpot_ms", "request_latency_ms", "error_rate",
+                        "maximum_stable_qps", "slo_goodput_rps", "prefix_cache_hit_rate", "token_load_cv",
                     )
                     if isinstance(guide_metrics.get(metric), (int, float)) and isinstance((baseline_metrics or {}).get(metric), (int, float)) and baseline_metrics[metric]
+                },
+                "mechanism_delta_percent": {
+                    metric: round((guide_mechanism[metric] - baseline_mechanism[metric]) / baseline_mechanism[metric] * 100, 2)
+                    for metric in set(guide_mechanism) & set(baseline_mechanism)
+                    if isinstance(guide_mechanism.get(metric), (int, float))
+                    and isinstance(baseline_mechanism.get(metric), (int, float))
+                    and baseline_mechanism[metric]
                 },
                 "matrix_statistics": _matrix_comparison(guide_matrix, baseline_matrix) if guide_matrix and baseline_matrix else None,
                 "rate_stage_statistics": _rate_stage_comparison(guide_rate_stages, baseline_rate_stages) if guide_rate_stages and baseline_rate_stages else None,
@@ -1008,6 +1373,23 @@ def _comparison_report(workflow: dict) -> dict:
         "comparisons": comparisons,
         "topology_comparisons": topology_comparisons,
     }
+
+
+def _comparison_report_needs_refresh(report: dict | None) -> bool:
+    """Detect reports created before rate-stage absolutes/config identities were persisted."""
+    if not report:
+        return True
+    for comparison in report.get("comparisons") or []:
+        if "parity" not in comparison or "mechanism_delta_percent" not in comparison:
+            return True
+        statistics = comparison.get("rate_stage_statistics") or {}
+        if statistics.get("rows") and (
+            not comparison.get("guide_configuration")
+            or not comparison.get("baseline_configuration")
+            or any("guide" not in row or "baseline" not in row for row in statistics["rows"])
+        ):
+            return True
+    return False
 
 
 
@@ -1087,6 +1469,9 @@ async def _execute_shared_pods_baseline_case(workflow: dict, case: dict) -> None
             rate_stage_results=result.get("rate_stage_results", []),
             result_output=result.get("output"), error=result.get("error"), finished_at=_now(),
         )
+        _apply_capacity_metrics(case)
+        _apply_guide_mechanism_metrics(case)
+        _apply_diagnosis(case)
         case["resource_snapshot"] = await _kubernetes_resource_snapshot(
             workflow.get("cluster_session_id"), execution.namespace,
         )
@@ -1225,6 +1610,9 @@ async def _execute_evaluation(workflow_id: str) -> None:
                     rate_stage_results=result.get("rate_stage_results", []),
                     result_output=result.get("output"), error=result.get("error"), finished_at=_now(),
                 )
+                _apply_capacity_metrics(case)
+                _apply_guide_mechanism_metrics(case)
+                _apply_diagnosis(case)
                 execution = _store.get_execution(ready_case.execution_id) if ready_case.execution_id else None
                 case["resource_snapshot"] = await _kubernetes_resource_snapshot(
                     workflow.get("cluster_session_id"), execution.namespace if execution else None,
@@ -1529,7 +1917,7 @@ def _shared_prefix_workload_yaml(spec: "SharedPrefixWorkloadSpec", model: str, e
 
 def _inline_workload_yaml(content: str, model: str, endpoint_url: str) -> str:
     """Bind a user-authored inference-perf workload to the selected deployment."""
-    workload = yaml.safe_load(content)
+    workload = validate_inline_workload(content)
     workload["server"] = {
         "type": "vllm",
         "model_name": model,
@@ -2040,6 +2428,8 @@ async def _execute(run_id: str) -> None:
     observability_started_at: str | None = None
     monitoring_enabled = False
     try:
+        if run.get("workload_yaml"):
+            validate_inline_workload(run["workload_yaml"])
         execution = _store.get_execution(run["deployment_execution_id"])
         if execution is None or execution.status != DeploymentStatus.READY or execution.endpoint is None:
             raise ValueError("deployment execution is not ready for evaluation")
@@ -2329,7 +2719,143 @@ async def _execute(run_id: str) -> None:
                     observability_started_at,
                     observability_finished_at,
                 )
-                run.setdefault("metrics", {})["observability"] = observability
+                _attach_rate_stage_observability(run, observability)
+                normalized_metrics = run.setdefault("metrics", {})
+                normalized_metrics["observability"] = observability
+                observability_summary = observability.get("summary") or {}
+                observability_derived = observability.get("derived") or {}
+                router_summary = observability.get("router") or {}
+                def router_mean(key: str) -> Any:
+                    return (router_summary.get(key) or {}).get("mean")
+                def observed_mean(key: str) -> Any:
+                    return (observability_summary.get(key) or {}).get("mean")
+                derived_evidence = observability.get("evidence") or {}
+                role_summary = observability_derived.get("role_summary") or {}
+                prefill_role = role_summary.get("prefill") or {}
+                decode_role = role_summary.get("decode") or {}
+                prefill_pressure = (prefill_role.get("waiting_requests") or 0) + (prefill_role.get("running_requests") or 0) if prefill_role else None
+                decode_pressure = (decode_role.get("waiting_requests") or 0) + (decode_role.get("running_requests") or 0) if decode_role else None
+                balance_indicator = (
+                    "prefill-bound" if prefill_pressure > decode_pressure
+                    else "decode-bound" if decode_pressure > prefill_pressure
+                    else "balanced"
+                ) if isinstance(prefill_pressure, (int, float)) and isinstance(decode_pressure, (int, float)) else None
+                mechanism_metrics = {
+                    key: value for key, value in {
+                        "prefix_cache_hit_rate": (observability_summary.get("prefix_cache_hit_percent") or {}).get("mean"),
+                        "effective_prefix_hit_rate": next((value for value in (
+                            observability_derived.get("avoided_prefill_ratio"),
+                            (observability_summary.get("external_prefix_cache_hit_percent") or {}).get("mean"),
+                            (observability_summary.get("prefix_cache_hit_percent") or {}).get("mean"),
+                        ) if isinstance(value, (int, float))), None),
+                        "hbm_hit_rate": observed_mean("prefix_cache_hit_percent"),
+                        "lower_tier_hit_rate": observed_mean("external_prefix_cache_hit_percent"),
+                        "miss_rate": next((100 - value for value in (
+                            observability_derived.get("avoided_prefill_ratio"),
+                            observed_mean("external_prefix_cache_hit_percent"),
+                            observed_mean("prefix_cache_hit_percent"),
+                        ) if isinstance(value, (int, float))), None),
+                        "effective_cached_prompt_fraction": observability_derived.get("avoided_prefill_ratio"),
+                        "cached_prompt_fraction": observability_derived.get("avoided_prefill_ratio"),
+                        "prefill_recomputation_avoided": observability_derived.get("avoided_prefill_ratio"),
+                        "recomputed_prompt_tokens": observability_derived.get("recomputed_prefill_tokens"),
+                        "recomputed_prefill_tokens": observability_derived.get("recomputed_prefill_tokens"),
+                        "pd_decision_ratio": observability_derived.get("pd_decision_ratio"),
+                        "kv_transfer_success_rate": observability_derived.get("kv_transfer_success_rate"),
+                        "kv_transfer_failure_rate": observed_mean("nixl_failed_transfer_rate_rps"),
+                        "kv_transfer_success_failure": {
+                            key: value for key, value in {
+                                "success_rate_percent": observability_derived.get("kv_transfer_success_rate"),
+                                "failed_transfers_per_second": observed_mean("nixl_failed_transfer_rate_rps"),
+                                "failed_notifications_per_second": observed_mean("nixl_failed_notification_rate_rps"),
+                            }.items() if isinstance(value, (int, float))
+                        },
+                        "kv_transfer_timeout_errors": observed_mean("nixl_expired_request_rate_rps"),
+                        "kv_handoff_status": "active · successful transfers observed" if isinstance(observed_mean("nixl_transfer_rate_rps"), (int, float)) and observed_mean("nixl_transfer_rate_rps") > 0 else None,
+                        "transfer_latency_p50_p95_p99": {
+                            key: value for key, value in {
+                                "p50_ms": observed_mean("nixl_transfer_latency_p50_ms"),
+                                "p95_ms": observed_mean("nixl_transfer_latency_p95_ms"),
+                                "p99_ms": observed_mean("nixl_transfer_latency_p99_ms"),
+                            }.items() if isinstance(value, (int, float))
+                        },
+                        "transfer_bandwidth": observed_mean("nixl_transfer_bytes_per_second"),
+                        "prefill_endpoint_distribution": observability_derived.get("prefill_endpoint_distribution"),
+                        "decode_endpoint_distribution": observability_derived.get("decode_endpoint_distribution"),
+                        "index_admissions": router_mean("index_admissions_per_second"),
+                        "index_evictions": router_mean("index_evictions_per_second"),
+                        "index_lookups": router_mean("index_lookups_per_second"),
+                        "matched_blocks_lookup": observability_derived.get("matched_blocks_per_lookup"),
+                        "index_lookup_latency": router_mean("index_lookup_latency_p95_ms"),
+                        "index_entry_count": router_mean("index_entry_count"),
+                        "kv_event_rate": router_mean("kv_event_rate_rps"),
+                        "kv_event_errors": router_mean("kv_event_error_rate_rps"),
+                        "kv_event_subscriber_coverage": observability_derived.get("kv_event_subscriber_coverage"),
+                        "active_subscribers": router_mean("active_subscribers"),
+                        "subscriber_recovery": router_mean("subscriber_reconnect_rate_rps"),
+                        "precise_index_health": (
+                            "healthy · lookup activity observed"
+                            if isinstance(router_mean("index_lookups_per_second"), (int, float))
+                            and router_mean("index_lookups_per_second") > 0
+                            and not (isinstance(router_mean("kv_event_error_rate_rps"), (int, float)) and router_mean("kv_event_error_rate_rps") > 0)
+                            else None
+                        ),
+                        "offloaded_bytes": observability_derived.get("offloaded_bytes"),
+                        "restored_bytes": observability_derived.get("restored_bytes"),
+                        "offload_bandwidth": observed_mean("kv_offload_bytes_per_second"),
+                        "restore_bandwidth": observed_mean("kv_restore_bytes_per_second"),
+                        "hbm_cache_utilization": observed_mean("gpu_cache_usage_percent") or observed_mean("kv_cache_usage_percent"),
+                        "cpu_cache_utilization": observed_mean("cpu_cache_usage_percent"),
+                        "epp_scheduler_latency": router_mean("scheduler_latency_p95_ms"),
+                        "plugin_latency": router_mean("plugin_latency_p95_ms"),
+                    }.items() if value not in (None, [], {})
+                }
+                system_metrics = {
+                    key: value for key, value in {
+                        "per_pod_requests_s": observability.get("per_pod"),
+                        "per_pod_output_tokens_s": observability.get("per_pod"),
+                        "in_flight_tokens": observability.get("per_endpoint"),
+                        "recomputed_tokens_s": observability_derived.get("recomputed_token_rate_tps"),
+                        "prefill_accelerator_utilization": prefill_role.get("gpu_utilization_percent"),
+                        "prefill_running_requests": prefill_role.get("running_requests"),
+                        "prefill_queue": prefill_role.get("waiting_requests"),
+                        "prefill_pressure": prefill_pressure,
+                        "decode_accelerator_utilization": decode_role.get("gpu_utilization_percent"),
+                        "decode_active_requests": decode_role.get("running_requests"),
+                        "decode_kv_utilization": decode_role.get("kv_cache_usage_percent"),
+                        "decode_pressure": decode_pressure,
+                        "pd_balance_gap": abs(prefill_pressure - decode_pressure) if isinstance(prefill_pressure, (int, float)) and isinstance(decode_pressure, (int, float)) else None,
+                        "prefill_bound_decode_bound_indicator": balance_indicator,
+                        "accelerator_utilization": observed_mean("gpu_utilization_percent"),
+                        "hbm_usage": observed_mean("gpu_memory_usage_bytes") or observed_mean("gpu_framebuffer_used_bytes"),
+                        "cpu_memory_usage": observed_mean("cpu_memory_usage_bytes"),
+                        "cpu_cache_usage": observed_mean("cpu_cache_usage_percent"),
+                        "cpu_utilization": observability.get("per_pod"),
+                        "transfer_bandwidth": observed_mean("nixl_transfer_bytes_per_second"),
+                        "filesystem_read_write_latency": observability.get("per_pod"),
+                        "queue_depth": observed_mean("queue_depth"),
+                        "restore_traffic": observed_mean("kv_restore_bytes_per_second"),
+                    }.items() if value not in (None, [], {})
+                }
+                normalized_metrics.update({
+                    key: value for key, value in {
+                        "prefix_cache_hit_rate": (observability_summary.get("prefix_cache_hit_percent") or {}).get("mean"),
+                        "token_load_cv": observability_derived.get("token_load_cv"),
+                        "request_destination_distribution": observability_derived.get("request_destination_distribution"),
+                        "avoided_prefill_ratio": observability_derived.get("avoided_prefill_ratio"),
+                        "recomputed_prefill_tokens": observability_derived.get("recomputed_prefill_tokens"),
+                        "per_pod": observability.get("per_pod"),
+                        "per_endpoint": observability.get("per_endpoint"),
+                        "routing_evidence": {
+                            "router": observability.get("router") or {},
+                            "availability": observability.get("availability") or {},
+                            "metric_sources": observability.get("metric_sources") or {},
+                        },
+                        "evidence_contract": derived_evidence,
+                        "mechanism_metrics": mechanism_metrics,
+                        "system_metrics": system_metrics,
+                    }.items() if value not in (None, [], {})
+                })
                 run["monitoring"] = {
                     **run.get("monitoring", {}),
                     "status": observability["status"],
@@ -2460,13 +2986,11 @@ async def create_evaluation(request: EvaluationCreateRequest) -> dict:
             if artifact is None:
                 raise ValueError(f"configuration artifact is not available for benchmark plan {plan.id}")
             _validate_evaluation_capacity(artifact.deployable_configuration)
-            if (
-                "kubernetes-service" in plan.baseline_types
-                and not _supports_kubernetes_service_baseline(artifact.deployable_configuration.provider_ref)
+            if "kubernetes-service" in plan.baseline_types and not provider_supports(
+                artifact.deployable_configuration.provider_ref, "supports_kubernetes_service_baseline"
             ):
                 raise ValueError(
-                    "kubernetes-service baseline is not supported by this configuration's provider "
-                    f"({artifact.deployable_configuration.provider_ref})"
+                    f"kubernetes-service baseline is not supported for {artifact.deployable_configuration.provider_ref} configurations"
                 )
             artifacts[artifact_id] = artifact
     except ValueError as error:
@@ -2756,7 +3280,10 @@ async def get_workflow_run_details(workflow_id: str) -> dict:
         metrics_changed = False
         for case in workflow["cases"]:
             metrics_changed = _backfill_metric_summary(case) or metrics_changed
-        if metrics_changed:
+            metrics_changed = _apply_capacity_metrics(case) or metrics_changed
+            metrics_changed = _apply_guide_mechanism_metrics(case) or metrics_changed
+            metrics_changed = _apply_diagnosis(case) or metrics_changed
+        if metrics_changed or _comparison_report_needs_refresh(workflow.get("report")):
             workflow["report"] = _comparison_report(workflow)
             _save(workflow)
         if not workflow_terminal and _restore_deployment_links(workflow):

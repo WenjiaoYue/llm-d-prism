@@ -136,6 +136,52 @@ def _iso_timestamp(value: str) -> datetime:
     return parsed.astimezone(timezone.utc)
 
 
+def _cache_config_snapshot(results: list[dict]) -> dict:
+    """Extract numeric vLLM cache capacity labels from its info gauge."""
+    numeric_labels = (
+        "block_size", "num_gpu_blocks", "num_cpu_blocks", "kv_cache_size_tokens",
+        "kv_cache_max_concurrency", "gpu_memory_utilization", "kv_cache_memory_bytes",
+        "cpu_kvcache_space_bytes", "cpu_offload_gb", "swap_space_bytes",
+    )
+    engines = []
+    seen = set()
+    for entry in results:
+        labels = entry.get("metric") or {}
+        identity = (labels.get("pod"), labels.get("instance"), labels.get("engine"))
+        if identity in seen:
+            continue
+        seen.add(identity)
+        item = {key: labels.get(key) for key in ("pod", "instance", "engine") if labels.get(key) is not None}
+        for key in numeric_labels:
+            raw = labels.get(key)
+            if raw in (None, "", "None", "none", "null", "NaN"):
+                continue
+            try:
+                value = float(raw)
+            except (TypeError, ValueError):
+                continue
+            item[key] = int(value) if value.is_integer() else value
+        if any(key in item for key in numeric_labels):
+            engines.append(item)
+
+    gpu_tokens = sum(
+        item["kv_cache_size_tokens"] for item in engines
+        if isinstance(item.get("kv_cache_size_tokens"), (int, float))
+    )
+    cpu_tokens = sum(
+        item["num_cpu_blocks"] * item["block_size"] for item in engines
+        if isinstance(item.get("num_cpu_blocks"), (int, float))
+        and isinstance(item.get("block_size"), (int, float))
+    )
+    return {
+        "source": "vllm:cache_config_info",
+        "engines": engines,
+        **({"hbm_capacity_tokens": gpu_tokens} if gpu_tokens > 0 else {}),
+        **({"cpu_capacity_tokens": cpu_tokens} if cpu_tokens > 0 else {}),
+        **({"effective_capacity_tokens": gpu_tokens + cpu_tokens} if gpu_tokens + cpu_tokens > 0 else {}),
+    }
+
+
 def _range_points(results: list[dict]) -> dict[float, float]:
     """Sum finite samples across every series at each timestamp."""
     points: dict[float, float] = {}
@@ -151,6 +197,38 @@ def _range_points(results: list[dict]) -> dict[float, float]:
                 continue
             points[timestamp] = points.get(timestamp, 0.0) + number
     return points
+
+
+def _range_series(results: list[dict], identity_labels: tuple[str, ...]) -> dict[str, dict[float, float]]:
+    """Preserve labelled range vectors instead of collapsing every pod into one sum."""
+    series: dict[str, dict[float, float]] = {}
+    for index, entry in enumerate(results):
+        labels = entry.get("metric") or {}
+        identity = next((str(labels.get(key)) for key in identity_labels if labels.get(key)), f"series-{index + 1}")
+        points: dict[float, float] = {}
+        for sample in entry.get("values") or []:
+            if len(sample) < 2:
+                continue
+            try:
+                timestamp, number = float(sample[0]), float(sample[1])
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(number):
+                continue
+            points[timestamp] = points.get(timestamp, 0.0) + number
+        if points:
+            target = series.setdefault(identity, {})
+            for timestamp, number in points.items():
+                target[timestamp] = target.get(timestamp, 0.0) + number
+    return series
+
+
+def _coefficient_of_variation(values: list[float]) -> float | None:
+    finite = [value for value in values if math.isfinite(value)]
+    if len(finite) < 2:
+        return 0.0 if finite else None
+    mean = statistics.fmean(finite)
+    return round(statistics.pstdev(finite) / mean, 5) if mean else None
 
 
 def _summary(values: list[float]) -> dict[str, float] | None:
@@ -525,6 +603,14 @@ async def collect_benchmark_observability(
             "series": [],
             "summary": {},
         }
+    try:
+        components = await _discover_components(namespace, cluster_id)
+    except Exception:
+        logger.warning("Unable to classify benchmark pods by serving role", exc_info=True)
+        components = {role: [] for role in FLOW_ORDER}
+    role_by_pod = {
+        pod: role for role, pods in components.items() for pod in pods
+    }
 
     matcher = f'{{namespace="{namespace}"}}'
     queries = {
@@ -534,21 +620,108 @@ async def collect_benchmark_observability(
         "queue_depth": f'sum(vllm:num_requests_waiting{matcher})',
         "running_requests": f'sum(vllm:num_requests_running{matcher})',
         "kv_cache_usage_percent": f'avg(vllm:kv_cache_usage_perc{matcher}) * 100',
+        "gpu_cache_usage_percent": f'avg(vllm:gpu_cache_usage_perc{matcher}) * 100',
+        "cpu_cache_usage_percent": f'avg(vllm:cpu_cache_usage_perc{matcher}) * 100',
+        "gpu_memory_usage_bytes": f'sum(vllm:gpu_memory_usage_bytes{matcher})',
+        "cpu_memory_usage_bytes": f'sum(vllm:cpu_memory_usage_bytes{matcher})',
         "prefix_cache_hit_percent": (
             f'sum(rate(vllm:prefix_cache_hits_total{matcher}[30s]))'
             f' / sum(rate(vllm:prefix_cache_queries_total{matcher}[30s])) * 100'
+        ),
+        "external_prefix_cache_hit_percent": (
+            f'sum(rate(vllm:external_prefix_cache_hits_total{matcher}[30s]))'
+            f' / sum(rate(vllm:external_prefix_cache_queries_total{matcher}[30s])) * 100'
         ),
         "epp_inflight_requests": f'sum(llm_d_epp_request_running{matcher})',
         "failed_request_rate_rps": (
             f'sum(rate(vllm:request_success_total{{namespace="{namespace}", '
             f'finished_reason=~"{FAIL_REASONS}"}}[30s]))'
         ),
+        "nixl_transfer_rate_rps": f'sum(rate(vllm:nixl_xfer_time_seconds_count{matcher}[30s]))',
+        "nixl_failed_transfer_rate_rps": f'sum(rate(vllm:nixl_num_failed_transfers{matcher}[30s]))',
+        "nixl_failed_notification_rate_rps": f'sum(rate(vllm:nixl_num_failed_notifications{matcher}[30s]))',
+        "nixl_expired_request_rate_rps": f'sum(rate(vllm:nixl_num_kv_expired_reqs{matcher}[30s]))',
+        "nixl_transfer_bytes_per_second": f'sum(rate(vllm:nixl_bytes_transferred_sum{matcher}[30s]))',
+        "nixl_transfer_latency_p50_ms": f'histogram_quantile(0.50, sum(rate(vllm:nixl_xfer_time_seconds_bucket{matcher}[30s])) by (le)) * 1000',
+        "nixl_transfer_latency_p95_ms": f'histogram_quantile(0.95, sum(rate(vllm:nixl_xfer_time_seconds_bucket{matcher}[30s])) by (le)) * 1000',
+        "nixl_transfer_latency_p99_ms": f'histogram_quantile(0.99, sum(rate(vllm:nixl_xfer_time_seconds_bucket{matcher}[30s])) by (le)) * 1000',
+        "kv_offload_bytes_per_second": f'sum(rate(vllm:kv_offload_total_bytes{{namespace="{namespace}", transfer_type=~"GPU_to_.*"}}[30s]))',
+        "kv_restore_bytes_per_second": f'sum(rate(vllm:kv_offload_total_bytes{{namespace="{namespace}", transfer_type=~".*_to_GPU"}}[30s]))',
+        "kv_offload_time_seconds_per_second": f'sum(rate(vllm:kv_offload_total_time{{namespace="{namespace}", transfer_type=~"GPU_to_.*"}}[30s]))',
+        "kv_restore_time_seconds_per_second": f'sum(rate(vllm:kv_offload_total_time{{namespace="{namespace}", transfer_type=~".*_to_GPU"}}[30s]))',
+        "gpu_utilization_percent": f'avg(DCGM_FI_DEV_GPU_UTIL{matcher})',
+        "gpu_framebuffer_used_bytes": f'sum(DCGM_FI_DEV_FB_USED{matcher}) * 1024 * 1024',
+        "network_receive_bytes_per_second": f'sum(rate(container_network_receive_bytes_total{{namespace="{namespace}", pod!=""}}[30s]))',
+        "network_transmit_bytes_per_second": f'sum(rate(container_network_transmit_bytes_total{{namespace="{namespace}", pod!=""}}[30s]))',
+    }
+    per_pod_queries = {
+        "request_rate_rps": f'sum(rate(vllm:request_success_total{matcher}[30s])) by (pod)',
+        "input_token_rate_tps": f'sum(rate(vllm:prompt_tokens_total{matcher}[30s])) by (pod)',
+        "running_requests": f'sum(vllm:num_requests_running{matcher}) by (pod)',
+        "waiting_requests": f'sum(vllm:num_requests_waiting{matcher}) by (pod)',
+        "output_token_rate_tps": f'sum(rate(vllm:generation_tokens_total{matcher}[30s])) by (pod)',
+        "kv_cache_usage_percent": f'avg(vllm:kv_cache_usage_perc{matcher}) by (pod) * 100',
+        "prefix_cache_hit_percent": (
+            f'sum(rate(vllm:prefix_cache_hits_total{matcher}[30s])) by (pod)'
+            f' / sum(rate(vllm:prefix_cache_queries_total{matcher}[30s])) by (pod) * 100'
+        ),
+        "gpu_cache_usage_percent": f'avg(vllm:gpu_cache_usage_perc{matcher}) by (pod) * 100',
+        "cpu_cache_usage_percent": f'avg(vllm:cpu_cache_usage_perc{matcher}) by (pod) * 100',
+        "gpu_memory_usage_bytes": f'sum(vllm:gpu_memory_usage_bytes{matcher}) by (pod)',
+        "cpu_memory_usage_bytes": f'sum(vllm:cpu_memory_usage_bytes{matcher}) by (pod)',
+        "cpu_usage_cores": f'sum(rate(container_cpu_usage_seconds_total{{namespace="{namespace}", container!="", image!=""}}[30s])) by (pod)',
+        "memory_working_set_bytes": f'sum(container_memory_working_set_bytes{{namespace="{namespace}", container!="", image!=""}}) by (pod)',
+        "filesystem_read_bytes_per_second": f'sum(rate(container_fs_reads_bytes_total{{namespace="{namespace}", container!="", image!=""}}[30s])) by (pod)',
+        "filesystem_write_bytes_per_second": f'sum(rate(container_fs_writes_bytes_total{{namespace="{namespace}", container!="", image!=""}}[30s])) by (pod)',
+        "network_receive_bytes_per_second": f'sum(rate(container_network_receive_bytes_total{{namespace="{namespace}", pod!=""}}[30s])) by (pod)',
+        "network_transmit_bytes_per_second": f'sum(rate(container_network_transmit_bytes_total{{namespace="{namespace}", pod!=""}}[30s])) by (pod)',
+        "gpu_utilization_percent": f'avg(DCGM_FI_DEV_GPU_UTIL{matcher}) by (pod)',
+    }
+    router_queries = {
+        "request_rate_rps": f'sum(rate(llm_d_epp_request_total{matcher}[30s]))',
+        "input_token_rate_tps": f'sum(rate(llm_d_epp_request_input_tokens_sum{matcher}[30s]))',
+        "cached_token_rate_tps": f'sum(rate(llm_d_epp_request_cached_tokens_sum{matcher}[30s]))',
+        "scheduler_attempt_rate_rps": f'sum(rate(llm_d_epp_scheduler_attempts_total{matcher}[30s]))',
+        "ready_endpoints": f'avg(llm_d_epp_ready_endpoints{matcher})',
+        "scheduler_latency_p95_ms": (
+            f'histogram_quantile(0.95, sum(rate(llm_d_epp_scheduler_e2e_duration_seconds_bucket{matcher}[30s])) by (le)) * 1000'
+        ),
+        "plugin_latency_p95_ms": (
+            f'histogram_quantile(0.95, sum(rate(llm_d_epp_plugin_duration_seconds_bucket{matcher}[30s])) by (le)) * 1000'
+        ),
+        "pd_decision_rate_rps": (
+            f'sum(rate(llm_d_epp_disagg_decision_total{{namespace="{namespace}", decision_type=~"prefill-decode|encode-prefill-decode"}}[30s]))'
+            f' or sum(rate(llm_d_epp_pd_decision_total{matcher}[30s]))'
+            f' or sum(rate(llm_d_inference_scheduler_pd_decision_total{matcher}[30s]))'
+        ),
+        "index_admissions_per_second": f'sum(rate(llm_d_epp_kv_cache_index_admissions_total{matcher}[30s])) or sum(rate(kvcache_index_admissions_total{matcher}[30s]))',
+        "index_evictions_per_second": f'sum(rate(llm_d_epp_kv_cache_index_evictions_total{matcher}[30s])) or sum(rate(kvcache_index_evictions_total{matcher}[30s]))',
+        "index_lookups_per_second": f'sum(rate(llm_d_epp_kv_cache_index_lookup_requests_total{matcher}[30s])) or sum(rate(kvcache_index_lookup_requests_total{matcher}[30s]))',
+        "index_matched_blocks_per_second": f'sum(rate(llm_d_epp_kv_cache_index_lookup_hits_total{matcher}[30s])) or sum(rate(kvcache_index_lookup_hits_total{matcher}[30s]))',
+        "index_max_pod_hit_blocks_per_second": f'sum(rate(llm_d_epp_kv_cache_index_max_pod_hit_count_total{matcher}[30s]))',
+        "index_lookup_latency_p95_ms": (
+            f'histogram_quantile(0.95, sum(rate(llm_d_epp_kv_cache_index_lookup_latency_seconds_bucket{matcher}[30s])) by (le)) * 1000'
+        ),
+        "index_lookup_latency_p99_ms": f'histogram_quantile(0.99, sum(rate(llm_d_epp_kv_cache_index_lookup_latency_seconds_bucket{matcher}[30s])) by (le)) * 1000',
+        "index_entry_count": f'sum(kvcache_index_entry_count{matcher}) or sum(inference_extension_prefix_indexer_size{matcher})',
+        "kv_event_rate_rps": f'sum(rate(kvcache_kvevents_messages_total{matcher}[30s]))',
+        "kv_event_error_rate_rps": f'sum(rate(kvcache_kvevents_errors_total{matcher}[30s]))',
+        "active_subscribers": f'sum(kvcache_kvevents_active_subscribers{matcher})',
+        "subscriber_reconnect_rate_rps": f'sum(rate(kvcache_kvevents_reconnections_total{matcher}[30s]))',
+    }
+    per_endpoint_queries = {
+        "inflight_token_load": f'sum(llm_d_epp_inflight_tokens{matcher}) by (endpoint_name, pod, endpoint, target_pod, model_server)',
+        "waiting_requests": f'sum(llm_d_epp_per_endpoint_queue_size{matcher}) by (model_server_endpoint, endpoint_name, pod, endpoint, target_pod, model_server)',
     }
     async with httpx.AsyncClient(
         base_url=f"http://127.0.0.1:{local_port}", timeout=10.0
     ) as client:
-        results = await asyncio.gather(
-            *(_query_range(client, query, start, end, step_seconds) for query in queries.values())
+        results, per_pod_results, router_results, per_endpoint_results, cache_config_results = await asyncio.gather(
+            asyncio.gather(*(_query_range(client, query, start, end, step_seconds) for query in queries.values())),
+            asyncio.gather(*(_query_range(client, query, start, end, step_seconds) for query in per_pod_queries.values())),
+            asyncio.gather(*(_query_range(client, query, start, end, step_seconds) for query in router_queries.values())),
+            asyncio.gather(*(_query_range(client, query, start, end, step_seconds) for query in per_endpoint_queries.values())),
+            _query_range(client, f'vllm:cache_config_info{matcher}', start, end, step_seconds),
         )
 
     values_by_metric = {
@@ -571,15 +744,257 @@ async def collect_benchmark_observability(
         for key, points in values_by_metric.items()
         if (stats := _summary(list(points.values()))) is not None
     }
+    per_pod_vectors = {
+        key: _range_series(result, ("pod", "instance"))
+        for key, result in zip(per_pod_queries, per_pod_results)
+    }
+    pod_names = sorted({name for vector in per_pod_vectors.values() for name in vector})
+    per_pod = []
+    for pod_name in pod_names:
+        pod_metrics = {"pod": pod_name, "role": role_by_pod.get(pod_name, "model-server")}
+        for metric_name, vector in per_pod_vectors.items():
+            stats = _summary(list((vector.get(pod_name) or {}).values()))
+            if stats is not None:
+                pod_metrics[metric_name] = stats
+        per_pod.append(pod_metrics)
+
+    router_vectors = {
+        key: _range_points(result) for key, result in zip(router_queries, router_results)
+    }
+    router_summary = {
+        key: stats
+        for key, points in router_vectors.items()
+        if (stats := _summary(list(points.values()))) is not None
+    }
+    cache_config = _cache_config_snapshot(cache_config_results)
+    # Keep Router signals aligned with the common timeline so the result UI can
+    # render index/event behavior without issuing live queries after cleanup.
+    for point in series:
+        timestamp = _iso_timestamp(point["timestamp"]).timestamp()
+        for key, values in router_vectors.items():
+            if timestamp in values:
+                point[f"router_{key}"] = values[timestamp]
+    metric_availability = {
+        **{key: ("available" if result else "unavailable") for key, result in zip(queries, results)},
+        **{f"per_pod.{key}": ("available" if result else "unavailable") for key, result in zip(per_pod_queries, per_pod_results)},
+        **{f"router.{key}": ("available" if result else "unavailable") for key, result in zip(router_queries, router_results)},
+        **{f"per_endpoint.{key}": ("available" if result else "unavailable") for key, result in zip(per_endpoint_queries, per_endpoint_results)},
+        "cache_config_info": "available" if cache_config.get("engines") else "unavailable",
+    }
+    per_endpoint_vectors = {
+        key: _range_series(result, ("endpoint_name", "model_server_endpoint", "endpoint", "target_pod", "model_server", "pod"))
+        for key, result in zip(per_endpoint_queries, per_endpoint_results)
+    }
+    endpoint_names = sorted({name for vector in per_endpoint_vectors.values() for name in vector})
+    per_endpoint = []
+    for endpoint_name in endpoint_names:
+        endpoint_metrics = {"endpoint": endpoint_name}
+        for metric_name, vector in per_endpoint_vectors.items():
+            stats = _summary(list((vector.get(endpoint_name) or {}).values()))
+            if stats is not None:
+                endpoint_metrics[metric_name] = stats
+        per_endpoint.append(endpoint_metrics)
+
+    request_means = {
+        item["pod"]: item.get("request_rate_rps", {}).get("mean")
+        for item in per_pod
+        if isinstance(item.get("request_rate_rps", {}).get("mean"), (int, float))
+    }
+    request_total = sum(request_means.values())
+    destination_distribution = [
+        {"pod": pod, "request_rate_rps": rate, "percent": round(rate / request_total * 100, 3) if request_total else None}
+        for pod, rate in request_means.items()
+    ]
+    role_destination_distribution = {
+        role: [item for item in destination_distribution if role_by_pod.get(item["pod"]) == role]
+        for role in ("prefill", "decode")
+    }
+    token_load_means = [
+        item["inflight_token_load"]["mean"] for item in per_endpoint
+        if isinstance(item.get("inflight_token_load", {}).get("mean"), (int, float))
+    ]
+    input_rate = router_summary.get("input_token_rate_tps", {}).get("mean")
+    cached_rate = router_summary.get("cached_token_rate_tps", {}).get("mean")
+    avoided_prefill_ratio = (
+        round(min(100.0, max(0.0, cached_rate / input_rate * 100)), 3)
+        if isinstance(input_rate, (int, float)) and input_rate > 0 and isinstance(cached_rate, (int, float))
+        else None
+    )
+    recomputed_prefill_tokens = (
+        round(max(0.0, input_rate - cached_rate) * duration_seconds)
+        if isinstance(input_rate, (int, float)) and isinstance(cached_rate, (int, float))
+        else None
+    )
+    recomputed_token_rate = max(0.0, input_rate - cached_rate) if isinstance(input_rate, (int, float)) and isinstance(cached_rate, (int, float)) else None
+    router_request_rate = router_summary.get("request_rate_rps", {}).get("mean")
+    pd_decision_rate = router_summary.get("pd_decision_rate_rps", {}).get("mean")
+    pd_decision_ratio = (
+        round(min(100.0, max(0.0, pd_decision_rate / router_request_rate * 100)), 3)
+        if isinstance(router_request_rate, (int, float)) and router_request_rate > 0 and isinstance(pd_decision_rate, (int, float))
+        else None
+    )
+    successful_transfers = (summary.get("nixl_transfer_rate_rps") or {}).get("mean")
+    failed_transfers = (summary.get("nixl_failed_transfer_rate_rps") or {}).get("mean")
+    kv_transfer_success_rate = (
+        round(successful_transfers / (successful_transfers + failed_transfers) * 100, 3)
+        if isinstance(successful_transfers, (int, float))
+        and isinstance(failed_transfers, (int, float))
+        and successful_transfers + failed_transfers > 0
+        else None
+    )
+    index_lookups = (router_summary.get("index_lookups_per_second") or {}).get("mean")
+    matched_blocks = (router_summary.get("index_matched_blocks_per_second") or {}).get("mean")
+    matched_blocks_per_lookup = (
+        round(matched_blocks / index_lookups, 4)
+        if isinstance(matched_blocks, (int, float)) and isinstance(index_lookups, (int, float)) and index_lookups > 0
+        else None
+    )
+    active_subscribers = (router_summary.get("active_subscribers") or {}).get("mean")
+    expected_subscribers = len(components.get("prefill") or []) + len(components.get("decode") or [])
+    subscriber_coverage = (
+        round(min(100.0, active_subscribers / expected_subscribers * 100), 3)
+        if isinstance(active_subscribers, (int, float)) and expected_subscribers > 0
+        else None
+    )
+    role_summary: dict[str, dict] = {}
+    additive = {"request_rate_rps", "input_token_rate_tps", "running_requests", "waiting_requests", "output_token_rate_tps", "memory_working_set_bytes", "cpu_memory_usage_bytes", "gpu_memory_usage_bytes", "filesystem_read_bytes_per_second", "filesystem_write_bytes_per_second", "network_receive_bytes_per_second", "network_transmit_bytes_per_second"}
+    for role in ("prefill", "decode"):
+        pods = [item for item in per_pod if item.get("role") == role]
+        role_metrics: dict[str, float] = {}
+        metric_names = {key for item in pods for key in item if key not in {"pod", "role"}}
+        for metric_name in metric_names:
+            values = [(item.get(metric_name) or {}).get("mean") for item in pods]
+            finite = [value for value in values if isinstance(value, (int, float)) and math.isfinite(value)]
+            if finite:
+                role_metrics[metric_name] = sum(finite) if metric_name in additive else statistics.fmean(finite)
+        if role_metrics:
+            role_summary[role] = role_metrics
+
+    role_timestamps = sorted({
+        timestamp
+        for vector in per_pod_vectors.values()
+        for points in vector.values()
+        for timestamp in points
+    })
+    role_series = []
+    for timestamp in role_timestamps:
+        point = {"timestamp": datetime.fromtimestamp(timestamp, timezone.utc).isoformat().replace("+00:00", "Z")}
+        for role in ("prefill", "decode"):
+            role_pods = set(components.get(role) or [])
+            for metric_name, vector in per_pod_vectors.items():
+                values = [
+                    points[timestamp] for pod, points in vector.items()
+                    if pod in role_pods and timestamp in points and math.isfinite(points[timestamp])
+                ]
+                if values:
+                    point[f"{role}_{metric_name}"] = sum(values) if metric_name in additive else statistics.fmean(values)
+        if len(point) > 1:
+            role_series.append(point)
+
+    derived = {
+        "token_load_cv": _coefficient_of_variation(token_load_means),
+        "request_destination_distribution": destination_distribution,
+        "prefill_endpoint_distribution": role_destination_distribution["prefill"],
+        "decode_endpoint_distribution": role_destination_distribution["decode"],
+        "avoided_prefill_ratio": avoided_prefill_ratio,
+        "recomputed_prefill_tokens": recomputed_prefill_tokens,
+        "recomputed_token_rate_tps": recomputed_token_rate,
+        "pd_decision_ratio": pd_decision_ratio,
+        "kv_transfer_success_rate": kv_transfer_success_rate,
+        "matched_blocks_per_lookup": matched_blocks_per_lookup,
+        "kv_event_subscriber_coverage": subscriber_coverage,
+        "offloaded_bytes": round((summary.get("kv_offload_bytes_per_second") or {}).get("mean", 0) * duration_seconds) if summary.get("kv_offload_bytes_per_second") else None,
+        "restored_bytes": round((summary.get("kv_restore_bytes_per_second") or {}).get("mean", 0) * duration_seconds) if summary.get("kv_restore_bytes_per_second") else None,
+        "role_summary": role_summary,
+        "role_series": role_series,
+        "hbm_capacity_tokens": cache_config.get("hbm_capacity_tokens"),
+        "cpu_capacity_tokens": cache_config.get("cpu_capacity_tokens"),
+        "effective_capacity_tokens": cache_config.get("effective_capacity_tokens"),
+    }
+    evidence_specs = {
+        "prefix_cache_hit_rate": ((summary.get("prefix_cache_hit_percent") or {}).get("mean"), "%", "vLLM prefix cache counter ratio"),
+        "effective_prefix_hit_rate": (next((value for value in (
+            avoided_prefill_ratio,
+            (summary.get("external_prefix_cache_hit_percent") or {}).get("mean"),
+            (summary.get("prefix_cache_hit_percent") or {}).get("mean"),
+        ) if isinstance(value, (int, float))), None), "%", "EPP cached/input token ratio, with vLLM cache counters as fallback"),
+        "token_load_cv": (derived["token_load_cv"], "CV", "derived from EPP in-flight tokens by endpoint"),
+        "effective_cached_prompt_fraction": (avoided_prefill_ratio, "%", "derived from EPP cached tokens / input tokens"),
+        "prefill_recomputation_avoided": (avoided_prefill_ratio, "%", "derived from EPP cached tokens / input tokens"),
+        "recomputed_prompt_tokens": (recomputed_prefill_tokens, "tokens", "derived over the benchmark window from EPP token rates"),
+        "kv_transfer_success_rate": (kv_transfer_success_rate, "%", "derived from vLLM NIXL success and failure counters"),
+        "transfer_latency_p50": ((summary.get("nixl_transfer_latency_p50_ms") or {}).get("p50"), "ms", "vLLM NIXL transfer histogram"),
+        "transfer_latency_p95": ((summary.get("nixl_transfer_latency_p95_ms") or {}).get("p95"), "ms", "vLLM NIXL transfer histogram"),
+        "transfer_latency_p99": ((summary.get("nixl_transfer_latency_p99_ms") or {}).get("p99"), "ms", "vLLM NIXL transfer histogram"),
+        "transfer_bandwidth": ((summary.get("nixl_transfer_bytes_per_second") or {}).get("mean"), "bytes/s", "vLLM NIXL bytes-transferred histogram"),
+        "index_admissions": ((router_summary.get("index_admissions_per_second") or {}).get("mean"), "blocks/s", "llm-d KV index counter"),
+        "index_evictions": ((router_summary.get("index_evictions_per_second") or {}).get("mean"), "blocks/s", "llm-d KV index counter"),
+        "index_lookups": (index_lookups, "lookups/s", "llm-d KV index counter"),
+        "matched_blocks_lookup": (matched_blocks_per_lookup, "blocks/lookup", "derived from KV index hit and lookup counters"),
+        "index_lookup_latency": ((router_summary.get("index_lookup_latency_p95_ms") or {}).get("p95"), "ms p95", "llm-d KV index histogram"),
+        "kv_event_rate": ((router_summary.get("kv_event_rate_rps") or {}).get("mean"), "events/s", "llm-d KV event counter"),
+        "active_subscribers": ((router_summary.get("active_subscribers") or {}).get("mean"), "subscribers", "llm-d KV event subscriber gauge"),
+        "offloaded_bytes": (derived["offloaded_bytes"], "bytes", "vLLM offloading counter integrated over benchmark window"),
+        "restored_bytes": (derived["restored_bytes"], "bytes", "vLLM offloading counter integrated over benchmark window"),
+        "offload_bandwidth": ((summary.get("kv_offload_bytes_per_second") or {}).get("mean"), "bytes/s", "vLLM offloading counter"),
+        "restore_bandwidth": ((summary.get("kv_restore_bytes_per_second") or {}).get("mean"), "bytes/s", "vLLM offloading counter"),
+        "hbm_cache_utilization": ((summary.get("gpu_cache_usage_percent") or summary.get("kv_cache_usage_percent") or {}).get("mean"), "%", "vLLM GPU KV cache gauge"),
+        "cpu_cache_utilization": ((summary.get("cpu_cache_usage_percent") or {}).get("mean"), "%", "vLLM CPU KV cache gauge"),
+        "cpu_memory_usage": ((summary.get("cpu_memory_usage_bytes") or {}).get("mean"), "bytes", "vLLM CPU memory gauge"),
+        "gpu_xpu_utilization": ((summary.get("gpu_utilization_percent") or {}).get("mean"), "%", "DCGM device telemetry"),
+        "hbm_capacity": (cache_config.get("hbm_capacity_tokens"), "tokens", "vLLM cache_config_info runtime capacity"),
+        "effective_cache_capacity": (cache_config.get("effective_capacity_tokens"), "tokens", "vLLM GPU plus CPU cache_config_info capacities"),
+    }
+    evidence = {
+        key: {
+            "status": "measured" if isinstance(value, (int, float)) else "unavailable",
+            **({"value": value, "unit": unit} if isinstance(value, (int, float)) else {}),
+            "source": source,
+            "window": {"start": start, "end": end},
+            **({"reason": f"{source} returned no finite sample during the benchmark window"} if not isinstance(value, (int, float)) else {}),
+        }
+        for key, (value, unit, source) in evidence_specs.items()
+    }
     return {
         "status": "available" if series else "empty",
         "reason": None if series else "Prometheus returned no samples for the benchmark window",
         "source": "prometheus",
+        "guide_type": getattr(_context, "guide", None),
         "namespace": namespace,
         "window": {"start": start, "end": end},
         "step_seconds": step_seconds,
         "series": series,
         "summary": summary,
+        "per_pod": per_pod,
+        "per_endpoint": per_endpoint,
+        "role_series": role_series,
+        "router": router_summary,
+        "cache_config": cache_config,
+        "derived": {key: value for key, value in derived.items() if value is not None},
+        "evidence": evidence,
+        "availability": {
+            "metrics": metric_availability,
+            "prefix_group_stickiness": "not_exposed_by_current_router_metrics",
+            "prefix_group_pod_heatmap": "requires_request_prefix_group_destination_correlation",
+            "affinity_routing_evidence": "not_exposed_by_current_router_metrics",
+            "spillover_routing_evidence": "not_exposed_by_current_router_metrics",
+            "kv_event_subscriber_health": "upstream_metric_required",
+            "kv_event_publisher_coverage": "upstream_vLLM_does_not_export_per_publisher_KV_event_health",
+            "warm_route_share": "requires_request_level_route_and_resident-prefix correlation",
+            "cache_warm_route_share": "requires_request_level_route_and_resident-prefix correlation",
+            "kv_peer_connectivity": "upstream_connector_does_not_export_peer_connectivity_gauge",
+            "affinity_load_gate_behavior": "requires_per_request_router_decision_outcome_metrics",
+            "hbm_capacity": "available" if cache_config.get("hbm_capacity_tokens") is not None else "vllm_cache_config_info_did_not_expose_kv_cache_size_tokens",
+            "effective_cache_capacity": "available" if cache_config.get("effective_capacity_tokens") is not None else "vllm_cache_config_info_did_not_expose_GPU_or_CPU_token_capacity",
+            "cpu_hit_rate": "external_hits_are_not_attributed_to_CPU_vs_filesystem_by_vLLM",
+            "fs_hit_rate": "external_hits_are_not_attributed_to_CPU_vs_filesystem_by_vLLM",
+            "fs_cache_utilization": "filesystem_backend_does_not_export_capacity_utilization_gauge",
+        },
+        "metric_sources": {
+            "request_destination_distribution": "vLLM completed-request rate grouped by destination pod",
+            "token_load_cv": "llm_d_epp_inflight_tokens grouped by endpoint",
+            "avoided_prefill_ratio": "llm_d_epp_request_cached_tokens / llm_d_epp_request_input_tokens",
+        },
     }
 
 

@@ -15,13 +15,12 @@ import {
 } from "lucide-react";
 import { loadConfigurationArtifacts } from "./OptimizationWorkspace/configurationBackend";
 import { getDeploymentExecutions } from "./OptimizationWorkspace/remoteDeployBackend";
+import { TERMINAL_EVALUATION_STATUSES, evaluationStatusLabel, evaluationStatusTone } from "../features/evaluation/domain";
+import { clearEvaluationIntent, readEvaluationArtifact, readEvaluationIntent, readEvaluationPlans, storeEvaluationArtifact, storeEvaluationIntent } from "../features/evaluation/transfer";
 
-const terminalStatuses = new Set(["succeeded", "failed", "cancelled"]);
-const ARTIFACT_KEY = "prism_evaluate_configuration_artifact";
-const INTENT_KEY = "prism_evaluate_pending_intent";
 const inputClass =
     "mt-1 h-9 w-full border border-slate-700 bg-slate-950 px-2 text-xs text-slate-100 outline-none focus:border-cyan-500";
-const DEFAULT_LOAD_LEVELS = [1, 2, 4, 8];
+const DEFAULT_LOAD_LEVELS = [1, 2, 4, 8, 16];
 const defaultRuntime = {
     http_proxy: "",
     https_proxy: "",
@@ -73,16 +72,6 @@ async function api(path, options = {}) {
         throw error;
     }
     return payload;
-}
-
-function tone(status) {
-    if (["succeeded", "ready"].includes(status))
-        return "border-emerald-500/30 bg-emerald-500/10 text-emerald-200";
-    if (["failed", "cancelled"].includes(status))
-        return "border-red-500/30 bg-red-500/10 text-red-200";
-    if (["running", "benchmarking"].includes(status))
-        return "border-cyan-500/30 bg-cyan-500/10 text-cyan-200";
-    return "border-amber-500/30 bg-amber-500/10 text-amber-200";
 }
 
 function Metric({ label, value, suffix = "" }) {
@@ -254,9 +243,9 @@ function RunDetails({ details, onRefresh }) {
                                     {entry.case.kind} · {entry.case.configuration?.guide || entry.case.spec?.guide || "configuration artifact"}
                                 </b>
                                 <span
-                                    className={`border px-2 py-0.5 text-[10px] ${tone(entry.case.status)}`}
+                                    className={`border px-2 py-0.5 text-[10px] ${evaluationStatusTone(entry.case.status)}`}
                                 >
-                                    {entry.case.status}
+                                    {evaluationStatusLabel(entry.case.status)}
                                 </span>
                             </div>
                             <div className="mt-3 grid grid-cols-2 gap-2 lg:grid-cols-4">
@@ -288,9 +277,9 @@ function RunDetails({ details, onRefresh }) {
                                     >
                                         Deploy{" "}
                                         <span
-                                            className={`border px-1.5 ${tone(item.status)}`}
+                                            className={`border px-1.5 ${evaluationStatusTone(item.status)}`}
                                         >
-                                            {item.status}
+                                            {evaluationStatusLabel(item.status)}
                                         </span>{" "}
                                         ·{" "}
                                         <span className="font-mono">
@@ -368,8 +357,8 @@ function RunDetails({ details, onRefresh }) {
                 <div className="space-y-3">
                     <div className="flex gap-2 text-xs text-slate-500">
                         Deployment
-                        <span className={`border px-1.5 ${tone(details.deployment.status)}`}>
-                            {details.deployment.status}
+                        <span className={`border px-1.5 ${evaluationStatusTone(details.deployment.status)}`}>
+                            {evaluationStatusLabel(details.deployment.status)}
                         </span>
                         <span className="font-mono">{details.deployment.id}</span>
                     </div>
@@ -377,8 +366,8 @@ function RunDetails({ details, onRefresh }) {
                         <article key={item.id} className="border border-slate-800 p-4 text-xs">
                             <div className="flex gap-2">
                                 <b className="min-w-0 flex-1 truncate">{item.guide || item.id}</b>
-                                <span className={`border px-1.5 ${tone(item.status)}`}>
-                                    {item.status}
+                                <span className={`border px-1.5 ${evaluationStatusTone(item.status)}`}>
+                                    {evaluationStatusLabel(item.status)}
                                 </span>
                             </div>
                             <p className="mt-2 font-mono text-[11px] text-slate-500">
@@ -406,61 +395,33 @@ function RunDetails({ details, onRefresh }) {
 }
 
 export default function OptimizationEvaluateWorkspaceV2({ onNavigate }) {
-    const [pendingIntent] = useState(() => {
-        try {
-            return JSON.parse(sessionStorage.getItem(INTENT_KEY) || "null");
-        } catch {
-            return null;
-        }
-    });
+    const [pendingIntent] = useState(() => readEvaluationIntent());
     const [name, setName] = useState(pendingIntent?.name || "Evaluation");
     const [runtime, setRuntime] = useState(pendingIntent?.runtime || defaultRuntime);
     const [benchmarkDefaults, setBenchmarkDefaults] = useState(null);
     const [benchmarkSourceMode, setBenchmarkSourceMode] = useState(pendingIntent?.benchmark_source ? "custom" : "default");
     const [benchmarkSource, setBenchmarkSource] = useState(pendingIntent?.benchmark_source || { repository: "", revision: "" });
     const [prefilledCount] = useState(() => {
-        try {
-            const raw = sessionStorage.getItem("prism_evaluate_prefill_workloads");
-            if (raw) {
-                const parsed = JSON.parse(raw);
-                return Array.isArray(parsed) ? parsed.length : 0;
-            }
-        } catch {
-            // Ignore malformed prefill payloads.
-        }
-        return 0;
+        const plans = readEvaluationPlans();
+        return Array.isArray(plans) ? plans.length : 0;
     });
     const [prefillDismissed, setPrefillDismissed] = useState(false);
     const [workloads, setWorkloads] = useState(() => {
-        try {
-            const raw = sessionStorage.getItem("prism_evaluate_prefill_workloads");
-            if (raw) {
-                sessionStorage.removeItem("prism_evaluate_prefill_workloads");
-                const parsed = JSON.parse(raw);
-                if (Array.isArray(parsed) && parsed.length)
-                    return ensureDefaultLoadSweep(parsed.map((item, index) => ({
+        const plans = readEvaluationPlans(undefined, { consume: true });
+        if (Array.isArray(plans) && plans.length) {
+            return ensureDefaultLoadSweep(plans.map((item, index) => ({
                         ...newWorkload(item.id || `workload-${index + 1}`),
                         configuration_artifact_id: item.configuration_artifact_id || "",
                         include_baseline: item.include_baseline ?? true,
                         preserve_deployment: item.preserve_deployment ?? pendingIntent?.preserve_deployment ?? false,
                         benchmark: { ...newWorkload(item.id || `workload-${index + 1}`).benchmark, ...item.benchmark },
                     })));
-            }
-        } catch {
-            // Ignore malformed prefill payloads and fall back to a blank workload.
         }
         return defaultLoadSweep(newWorkload("workload-1"));
     });
     const [runs, setRuns] = useState([]);
     const [benchmarkRuns, setBenchmarkRuns] = useState([]);
-    const [configurationArtifact, setConfigurationArtifact] = useState(() => {
-        try {
-            const raw = sessionStorage.getItem(ARTIFACT_KEY);
-            return raw ? JSON.parse(raw) : null;
-        } catch {
-            return null;
-        }
-    });
+    const [configurationArtifact, setConfigurationArtifact] = useState(() => readEvaluationArtifact());
     const [session, setSession] = useState(null);
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState("");
@@ -510,7 +471,7 @@ export default function OptimizationEvaluateWorkspaceV2({ onNavigate }) {
         setConfigurationArtifact(artifact);
         if (!artifact) return;
         setWorkloads((items) => items.map((item) => ({ ...item, configuration_artifact_id: artifact.artifact_id })));
-        sessionStorage.setItem(ARTIFACT_KEY, JSON.stringify(artifact));
+        storeEvaluationArtifact(artifact);
     };
 
     const runExistingBenchmark = async () => {
@@ -564,7 +525,7 @@ export default function OptimizationEvaluateWorkspaceV2({ onNavigate }) {
         ]).catch((nextError) => setError(nextError.message));
     }, [sessionId]);
     useEffect(() => {
-        if (!runs.some((run) => !terminalStatuses.has(run.status)))
+        if (!runs.some((run) => !TERMINAL_EVALUATION_STATUSES.has(run.status)))
             return undefined;
         const timer = window.setInterval(() => {
             loadRuns();
@@ -586,7 +547,7 @@ export default function OptimizationEvaluateWorkspaceV2({ onNavigate }) {
         try {
             if (!session) throw new Error("Connect a cluster before starting.");
             if (workloads.some((workload) => !workload.configuration_artifact_id) && !configurationArtifact) {
-                sessionStorage.setItem(INTENT_KEY, JSON.stringify({
+                storeEvaluationIntent({
                     operation: "create-evaluation",
                     return_target: "optimization-evaluate",
                     name,
@@ -594,7 +555,7 @@ export default function OptimizationEvaluateWorkspaceV2({ onNavigate }) {
                     benchmark_source: benchmarkSourceMode === "custom" ? benchmarkSource : null,
                     workloads,
                     created_at: new Date().toISOString(),
-                }));
+                });
                 onNavigate("optimization-explore");
                 return;
             }
@@ -614,16 +575,16 @@ export default function OptimizationEvaluateWorkspaceV2({ onNavigate }) {
                     })),
                 }),
             });
-            sessionStorage.removeItem(INTENT_KEY);
+            clearEvaluationIntent();
             await loadRuns();
         } catch (nextError) {
             if (nextError.details?.code === "CONFIGURATION_REQUIRED") {
-                sessionStorage.setItem(INTENT_KEY, JSON.stringify({
+                storeEvaluationIntent({
                     name,
                     runtime,
                     benchmark_source: benchmarkSourceMode === "custom" ? benchmarkSource : null,
                     workloads,
-                }));
+                });
                 onNavigate(nextError.details.action?.target || "optimization-explore");
                 return;
             }
@@ -674,12 +635,12 @@ export default function OptimizationEvaluateWorkspaceV2({ onNavigate }) {
                         : configurationArtifact ? `Legacy deployment configuration ${configurationArtifact.artifact_id}` : "Each workload requires a published deployment configuration artifact."}
                 </span>
                 <button type="button" onClick={() => {
-                    sessionStorage.setItem(INTENT_KEY, JSON.stringify({
+                    storeEvaluationIntent({
                         name,
                         runtime,
                         benchmark_source: benchmarkSourceMode === "custom" ? benchmarkSource : null,
                         workloads,
-                    }));
+                    });
                     onNavigate("optimization-explore");
                 }} className="underline">
                     {configurationArtifact || workloads.some((item) => item.configuration_artifact_id) ? "Change configuration" : "Create configuration"}
@@ -969,9 +930,9 @@ export default function OptimizationEvaluateWorkspaceV2({ onNavigate }) {
                                         {run.name || run.model || run.id}
                                     </span>
                                     <span
-                                        className={`border px-2 py-0.5 text-[10px] ${tone(run.status)}`}
+                                        className={`border px-2 py-0.5 text-[10px] ${evaluationStatusTone(run.status)}`}
                                     >
-                                        {run.status}
+                                        {evaluationStatusLabel(run.status)}
                                     </span>
                                     <ChevronRight className="h-4 w-4" />
                                 </div>
@@ -989,7 +950,7 @@ export default function OptimizationEvaluateWorkspaceV2({ onNavigate }) {
                                             <RotateCcw className="h-3.5 w-3.5" />
                                         </button>
                                     )}
-                                {!terminalStatuses.has(run.status) && (
+                                {!TERMINAL_EVALUATION_STATUSES.has(run.status) && (
                                     <button
                                         title="Cancel"
                                         onClick={() => action(run, "cancel")}
@@ -997,7 +958,7 @@ export default function OptimizationEvaluateWorkspaceV2({ onNavigate }) {
                                         <Square className="h-3.5 w-3.5" />
                                     </button>
                                 )}
-                                {terminalStatuses.has(run.status) && (
+                                {TERMINAL_EVALUATION_STATUSES.has(run.status) && (
                                     <button
                                         title="Delete"
                                         onClick={() => action(run, "delete")}
@@ -1021,7 +982,7 @@ export default function OptimizationEvaluateWorkspaceV2({ onNavigate }) {
                                 <div key={run.id} className="mb-2 border border-slate-800 p-2 text-xs">
                                     <div className="flex items-center justify-between gap-2">
                                         <span className="truncate font-mono">{run.id}</span>
-                                        <span className={`border px-2 py-0.5 text-[10px] ${tone(run.status)}`}>{run.status}</span>
+                                        <span className={`border px-2 py-0.5 text-[10px] ${evaluationStatusTone(run.status)}`}>{evaluationStatusLabel(run.status)}</span>
                                     </div>
                                     <p className="mt-1 text-[10px] text-slate-500">{run.workload} · parallelism {run.parallelism}</p>
                                 </div>

@@ -764,6 +764,8 @@ def _build_optimized_baseline_provider(settings: RuntimeEnvironment) -> Optimize
             model_deployment_name=guide.readiness_deployment_name or "",
             endpoint_service_name=guide.endpoint_service_name or "",
             endpoint_service_port=guide.endpoint_service_port or 0,
+            baseline_service_name="optimized-baseline-modelserver",
+            baseline_service_port=8000,
             model_token_file=Path.home() / ".cache" / "huggingface" / "token",
             rendered_overlay_root=rendered_overlay_root,
             proxy_environment=guide.proxy_environment or {},

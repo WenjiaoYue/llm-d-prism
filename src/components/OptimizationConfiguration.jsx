@@ -8,8 +8,8 @@
 // (optional recommendation), then publish an immutable artifact for Evaluate.
 
 import { useEffect, useMemo, useState } from 'react';
-import { AlertTriangle, ChevronRight, FileCode, Loader2, Send, Upload, WandSparkles } from 'lucide-react';
-import { loadGuideCatalog, planGuideDeployment } from './OptimizationWorkspace/guidePlanningBackend';
+import { AlertTriangle, ChevronRight, FileCode, Loader2, Send, Upload, WandSparkles, X } from 'lucide-react';
+import { loadGuideCatalog, planGuideDeployment, prepareGuideSource } from './OptimizationWorkspace/guidePlanningBackend';
 import { checkAicSupport, searchAicCandidates } from './OptimizationWorkspace/candidateBackend';
 import { loadClusterOverview, loadClusters, selectCluster } from './OptimizationWorkspace/clusterBackend';
 import { loadConfigurationCapabilities, renderConfiguration, saveConfiguration } from './OptimizationWorkspace/configurationBackend';
@@ -17,6 +17,7 @@ import { MultiSelectDropdown } from './common/MultiSelectDropdown';
 import { listStorageVolumes } from './StorageManagement/storageManagementBackend';
 import { listModelCacheEntries } from './ModelCache/modelCacheBackend';
 import { sourceRepository } from './ModelCache/modelCachePresentation';
+import { createPlanningSession } from '../features/evaluation/planningSession';
 import { StorageVolumeSelect } from './common/StorageVolumeSelect';
 
 const PREFILL_KEY = 'prism_evaluate_prefill_workloads';
@@ -29,38 +30,34 @@ const inputClass =
 const labelClass = 'text-[11px] font-medium uppercase tracking-wide text-slate-400';
 const normalizeModelRepository = (value) => String(value || '').split('@')[0].trim().toLowerCase();
 
-const PRECISE_RUN1_RATE_STAGES = [
-    [15, 50], [3, 20], [10, 20], [15, 20], [20, 38], [22, 34], [25, 30],
-    [30, 25], [35, 21], [40, 38], [43, 36], [46, 33], [49, 30], [52, 29],
-    [55, 27], [57, 26], [60, 25],
+const PRECISE_DEFAULT_RATE_STAGES = [
+    [1, 20], [2, 20], [4, 20],
 ];
 
 const defaultBenchmark = (guide = '') => ({
     harness: 'inference-perf',
     workload: 'sanity_random.yaml',
     parallelism: 1,
-    wait_timeout_seconds: 7200,
+    wait_timeout_seconds: 1800,
     ...(guide === 'pd-disaggregation' ? {
-        matrix: [1024, 8192, 16384].flatMap((isl) => [128, 1024].map((osl) => ({ isl, osl }))),
+        matrix: [{ isl: 1024, osl: 128 }],
         concurrency_stages: [
-            { concurrency: 1, num_requests: 32 },
-            { concurrency: 8, num_requests: 32 },
-            { concurrency: 32, num_requests: 96 },
-            { concurrency: 64, num_requests: 192 },
+            { concurrency: 1, num_requests: 8 },
+            { concurrency: 4, num_requests: 16 },
         ],
-        warmup_requests: 2,
+        warmup_requests: 1,
     } : guide === 'precise-prefix-cache-routing' ? {
-        // Exact workload-WA.yaml.in used by the colleague's run1. The generated local YAML
-        // supersedes `workload` in Evaluate, while keeping the API's filename field valid.
+        // Keep the default suitable for validation on a development cluster. Larger
+        // saturation sweeps remain available by editing these values in Evaluation.
         shared_prefix: {
-            num_groups: 150,
-            num_prompts_per_group: 5,
-            system_prompt_len: 4000,
-            question_len: 800,
-            output_len: 700,
+            num_groups: 12,
+            num_prompts_per_group: 2,
+            system_prompt_len: 1024,
+            question_len: 128,
+            output_len: 128,
             enable_multi_turn_chat: false,
-            interval: 30,
-            stages: PRECISE_RUN1_RATE_STAGES.map(([rate, duration]) => ({ rate, duration })),
+            interval: 10,
+            stages: PRECISE_DEFAULT_RATE_STAGES.map(([rate, duration]) => ({ rate, duration })),
         },
     } : {}),
 });
@@ -129,8 +126,9 @@ async function resolveClusterSession(clusterId) {
     return cluster;
 }
 
-export default function OptimizationConfiguration({ onNavigate }) {
+export default function OptimizationConfiguration({ onNavigate, onCancel, onPublished, sharedContext, initialGuide, initialArtifact, editorResources, onBusyChange, embedded = false }) {
     const [modelMarketDraft] = useState(() => {
+        if (embedded) return null;
         try {
             const draft = JSON.parse(sessionStorage.getItem(MODEL_MARKET_DRAFT_KEY) || 'null');
             sessionStorage.removeItem(MODEL_MARKET_DRAFT_KEY);
@@ -148,15 +146,25 @@ export default function OptimizationConfiguration({ onNavigate }) {
     const [selectedClusterId, setSelectedClusterId] = useState(
         () => sessionStorage.getItem('prism_cluster_server_id') || '',
     );
-    const [connectedCluster, setConnectedCluster] = useState(null);
-    const [clusterHardware, setClusterHardware] = useState(null);
+    const [localConnectedCluster, setConnectedCluster] = useState(null);
+    const sharedCluster = sharedContext?.cluster;
+    const connectedCluster = useMemo(() => sharedCluster ? (sharedCluster.session_id ? {
+        sessionId: sharedCluster.session_id, serverId: sharedCluster.id,
+        name: sharedCluster.name, transport: sharedCluster.transport,
+    } : null) : localConnectedCluster, [sharedCluster, localConnectedCluster]);
+    const [localClusterHardware, setClusterHardware] = useState(null);
+    const clusterHardware = sharedContext?.clusterHardware ?? localClusterHardware;
     const [clusterHardwareLoading, setClusterHardwareLoading] = useState(false);
 
     // Shared model context.
-    const [model, setModel] = useState('Qwen/Qwen3-0.6B');
-    const [modelSource, setModelSource] = useState('auto-cache');
-    const [modelPath, setModelPath] = useState('/mnt/data/huggingface-cache');
-    const [deploymentName, setDeploymentName] = useState('');
+    const [localModel, setModel] = useState('Qwen/Qwen3-0.6B');
+    const model = sharedContext?.model ?? localModel;
+    const [localModelSource, setModelSource] = useState('auto-cache');
+    const modelSource = sharedContext?.modelSource ?? localModelSource;
+    const [localModelPath, setModelPath] = useState('/mnt/data/huggingface-cache');
+    const modelPath = sharedContext?.modelPath ?? localModelPath;
+    const [localDeploymentName, setDeploymentName] = useState('');
+    const deploymentName = sharedContext?.deploymentName ?? localDeploymentName;
     // "auto-cache" no longer accepts a free-typed path: it must come from a
     // registered Model Cache storage volume so the model's presence there can
     // actually be verified before allowing Generate/Deploy. `local-disk`
@@ -165,7 +173,8 @@ export default function OptimizationConfiguration({ onNavigate }) {
     // `persistentVolumeClaim` volume referencing the volume's already
     // provisioned `pvcName` instead (same PVC the real deploy path resolves
     // via `runtime.storageVolumeId` -> `storage_mount.py::resolve_mount()`).
-    const [modelCacheVolumeId, setModelCacheVolumeId] = useState('');
+    const [localModelCacheVolumeId, setModelCacheVolumeId] = useState('');
+    const modelCacheVolumeId = sharedContext?.storageVolumeId ?? localModelCacheVolumeId;
     const [modelCacheVolumes, setModelCacheVolumes] = useState([]);
     const [modelCacheVolumesLoading, setModelCacheVolumesLoading] = useState(false);
     const [modelCacheVolumesError, setModelCacheVolumesError] = useState('');
@@ -193,18 +202,21 @@ export default function OptimizationConfiguration({ onNavigate }) {
     const [prefillTensorParallelVariants, setPrefillTensorParallelVariants] = useState('1');
     const [pdTopologyVariants, setPdTopologyVariants] = useState('');
     const [guideVariant, setGuideVariant] = useState('vllm');
-    const [tieredGuideVariants, setTieredGuideVariants] = useState(new Set());
     const [customParametersText, setCustomParametersText] = useState('[]');
     const [maxModelLen, setMaxModelLen] = useState(16384);
     const [maxNumSeqs, setMaxNumSeqs] = useState(64);
     const [gpuMemoryUtilization, setGpuMemoryUtilization] = useState(0.9);
     const [blockSize, setBlockSize] = useState(64);
     const [maxNumBatchedTokens, setMaxNumBatchedTokens] = useState(2048);
-    const [imageMode, setImageMode] = useState('use-upstream-image');
-    const [image, setImage] = useState('ghcr.io/llm-d/llm-d-xpu:v0.9.0');
-    const [buildSourceUrl, setBuildSourceUrl] = useState('');
+    const [localImageMode, setImageMode] = useState('use-upstream-image');
+    const imageMode = sharedContext?.imageMode ?? localImageMode;
+    const [localImage, setImage] = useState('ghcr.io/llm-d/llm-d-xpu:v0.9.0');
+    const image = sharedContext?.image ?? localImage;
+    const [localBuildSourceUrl, setBuildSourceUrl] = useState('');
+    const buildSourceUrl = sharedContext?.buildSourceUrl ?? localBuildSourceUrl;
     const [planning, setPlanning] = useState(false);
     const [planResult, setPlanResult] = useState(null);
+    const [generatedYaml, setGeneratedYaml] = useState('');
     const [planError, setPlanError] = useState('');
     const [uploadingConfiguration, setUploadingConfiguration] = useState(false);
     const [uploadError, setUploadError] = useState('');
@@ -218,6 +230,21 @@ export default function OptimizationConfiguration({ onNavigate }) {
     const [pdRecommendation, setPdRecommendation] = useState(false);
     const [publishing, setPublishing] = useState(false);
     const [publishError, setPublishError] = useState('');
+    const [planInSession] = useState(() => createPlanningSession(planGuideDeployment));
+    const [progress, setProgress] = useState('');
+    const [elapsedSeconds, setElapsedSeconds] = useState(0);
+    const operationBusy = planning || publishing || uploadingConfiguration;
+    useEffect(() => {
+        onBusyChange?.(operationBusy);
+        return () => onBusyChange?.(false);
+    }, [operationBusy, onBusyChange]);
+    useEffect(() => {
+        if (!operationBusy) return undefined;
+        const started = Date.now();
+        setElapsedSeconds(0);
+        const timer = window.setInterval(() => setElapsedSeconds(Math.floor((Date.now() - started) / 1000)), 1000);
+        return () => window.clearInterval(timer);
+    }, [operationBusy]);
     const [pendingIntent] = useState(() => {
         try {
             return JSON.parse(sessionStorage.getItem(INTENT_KEY) || 'null');
@@ -225,6 +252,50 @@ export default function OptimizationConfiguration({ onNavigate }) {
             return null;
         }
     });
+    const [initialTarget] = useState(() => ({
+        guide: initialGuide || pendingIntent?.workloads?.[0]?.guide,
+        variant: initialArtifact?.deployable_configuration?.content?.guideVariant || initialArtifact?.deployable_configuration?.content?.guide_variant,
+        modelServer: sharedContext?.modelServer || pendingIntent?.runtime?.model_server,
+    }));
+    const [baselineTypes, setBaselineTypes] = useState(
+        () => pendingIntent?.baseline_types || (pendingIntent?.baseline_type ? [pendingIntent.baseline_type] : []),
+    );
+    const returnFromConfiguration = () => {
+        if (onCancel) onCancel();
+        else onNavigate(pendingIntent?.return_target || 'optimization-evaluate');
+    };
+
+    useEffect(() => {
+        if (sharedContext?.cluster?.id) setSelectedClusterId(sharedContext.cluster.id);
+        setPlanResult(null);
+    }, [sharedContext?.cluster?.id, model, modelSource, modelPath, modelCacheVolumeId, imageMode, image, buildSourceUrl, deploymentName]);
+
+    useEffect(() => {
+        const content = initialArtifact?.deployable_configuration?.content;
+        if (!content) return;
+        const decode = content.decode || content.serving || {};
+        const prefill = content.prefill || {};
+        const replicas = decode.replicaCount ?? decode.replicas ?? 1;
+        const tp = decode.tensorParallelSize ?? decode.tensor_parallel_size ?? 1;
+        const prefillReplicas = prefill.replicaCount ?? prefill.replicas ?? 1;
+        const prefillTp = prefill.tensorParallelSize ?? prefill.tensor_parallel_size ?? 1;
+        setReplicas(replicas);
+        setReplicaVariants(String(replicas));
+        setTensorParallelSize(tp);
+        setTensorParallelVariants(String(tp));
+        setPrefillReplicas(prefillReplicas);
+        setPrefillReplicaVariants(String(prefillReplicas));
+        setPrefillTensorParallelSize(prefillTp);
+        setPrefillTensorParallelVariants(String(prefillTp));
+        setMaxModelLen(decode.maxModelLen ?? decode.max_model_len ?? 16384);
+        setMaxNumSeqs(decode.maxNumSeqs ?? decode.max_num_seqs ?? 64);
+        setGuideVariant(content.guideVariant || content.guide_variant || 'vllm');
+        const parameters = content.customParameters || content.custom_parameters || [];
+        const controls = { 'max-num-seqs': setMaxNumSeqs, 'gpu-memory-utilization': setGpuMemoryUtilization, 'block-size': setBlockSize, 'max-num-batched-tokens': setMaxNumBatchedTokens };
+        parameters.forEach((item) => controls[item.name]?.(Number(item.value)));
+        setCustomParametersText(JSON.stringify(parameters.filter((item) => !controls[item.name])));
+    }, [initialArtifact]);
+
     useEffect(() => {
         if (!modelMarketDraft) return;
         const parsedReplicas = Number(modelMarketDraft.replicas);
@@ -250,6 +321,7 @@ export default function OptimizationConfiguration({ onNavigate }) {
         setMaxModelLen(modelMarketDraft.model?.includes('deepseek') ? 8192 : 4096);
     }, [modelMarketDraft]);
     useEffect(() => {
+        if (embedded) { setClustersLoading(false); return undefined; }
         let active = true;
         setClustersLoading(true);
         loadClusters()
@@ -273,9 +345,10 @@ export default function OptimizationConfiguration({ onNavigate }) {
             })
             .finally(() => active && setClustersLoading(false));
         return () => { active = false; };
-    }, [clusterReloadToken]);
+    }, [clusterReloadToken, embedded]);
 
     useEffect(() => {
+        if (embedded) return undefined;
         if (!selectedClusterId) {
             setConnectedCluster(null);
             setClusterHardware(null);
@@ -310,7 +383,7 @@ export default function OptimizationConfiguration({ onNavigate }) {
                 setClusterSessionLoading(false);
             });
         return () => { active = false; };
-    }, [selectedClusterId]);
+    }, [selectedClusterId, embedded]);
 
     // Model Cache storage volumes registered for the selected cluster --
     // "auto-cache" mode must pick one of these instead of typing a raw path,
@@ -319,6 +392,7 @@ export default function OptimizationConfiguration({ onNavigate }) {
     // patch, `nfs`/`dynamic-pvc` resolve to the volume's already-provisioned
     // PVC (`pvcName`) -- both are handled by the picker/derivation below.
     useEffect(() => {
+        if (embedded) return undefined;
         if (modelSource !== 'auto-cache' || !selectedClusterId) {
             setModelCacheVolumes([]);
             setModelCacheVolumesError('');
@@ -346,7 +420,7 @@ export default function OptimizationConfiguration({ onNavigate }) {
             })
             .finally(() => active && setModelCacheVolumesLoading(false));
         return () => { active = false; };
-    }, [modelSource, selectedClusterId]);
+    }, [modelSource, selectedClusterId, embedded]);
 
     // Derive the hostPath (local-disk) from the selected Model Cache volume --
     // sent as `modelPath`/`mountPath` exactly as before, just no longer
@@ -365,6 +439,7 @@ export default function OptimizationConfiguration({ onNavigate }) {
     // complete this configuration until an admin downloads it via the Model
     // Cache page (see canGenerate/publishWorkload guards below).
     useEffect(() => {
+        if (embedded) return undefined;
         if (modelSource !== 'auto-cache' || !modelCacheVolumeId) {
             setModelCacheEntries([]);
             setModelCacheEntriesError('');
@@ -385,11 +460,11 @@ export default function OptimizationConfiguration({ onNavigate }) {
             })
             .finally(() => active && setModelCacheEntriesLoading(false));
         return () => { active = false; };
-    }, [modelSource, modelCacheVolumeId, selectedClusterId]);
+    }, [modelSource, modelCacheVolumeId, selectedClusterId, embedded]);
 
     useEffect(() => {
         const requested = pendingIntent?.workloads?.[0];
-        if (!requested) return;
+        if (!requested || embedded) return;
         setModel(requested.model || 'Qwen/Qwen3-0.6B');
         setReplicas(requested.decode_replicas || requested.replicas || 1);
         setTensorParallelSize(requested.decode_tensor_parallel_size || requested.tensor_parallel_size || 1);
@@ -399,16 +474,16 @@ export default function OptimizationConfiguration({ onNavigate }) {
         setImage((current) => pendingIntent?.runtime?.image || pendingIntent?.runtime?.build_image_name || current);
         setBuildSourceUrl(pendingIntent?.runtime?.build_source_url || '');
         const requestedPath = pendingIntent?.runtime?.mount_path || requested.mount_path || '';
-        if (requestedPath) {
-            setModelPath(requestedPath);
-            setModelSource(pendingIntent?.runtime?.model_source || 'shared-path');
-        }
-    }, [pendingIntent]);
+        setModelPath(requestedPath);
+        setModelSource(pendingIntent?.runtime?.model_source || (requestedPath ? 'shared-path' : 'auto-cache'));
+        setModelCacheVolumeId(pendingIntent?.runtime?.storage_volume_id || '');
+        setDeploymentName(pendingIntent?.deployment_name || '');
+    }, [pendingIntent, embedded]);
 
     useEffect(() => {
         let active = true;
         setCatalogLoading(true);
-        Promise.all([loadGuideCatalog(), loadConfigurationCapabilities()])
+        (editorResources ? Promise.resolve([editorResources.catalog, editorResources.capabilities]) : Promise.all([loadGuideCatalog(), loadConfigurationCapabilities()]))
             .then(([payload, capabilityPayload]) => {
                 if (!active) return;
                 const supported = new Map((capabilityPayload.providers || []).map((item) => [item.id, item]));
@@ -432,21 +507,25 @@ export default function OptimizationConfiguration({ onNavigate }) {
                     }),
                 };
                 setCatalog(annotated);
-                const requestedGuide = pendingIntent?.workloads?.[0]?.guide;
+                const requestedGuide = initialTarget.guide;
                 const guide = annotated.guides.find((item) => item.id === requestedGuide && item.deploymentCapability)
                     || annotated.guides.find((item) => item.deploymentCapability);
                 const accelerator = guide?.accelerators?.[0];
-                const modelServer = accelerator?.modelServers?.[0];
+                const modelServer = accelerator?.modelServers?.find((item) => item.id.toLowerCase() === String(initialTarget.modelServer).toLowerCase()) || accelerator?.modelServers?.[0];
                 setSelection({
                     guide: guide?.id || '',
                     accelerator: accelerator?.id || '',
-                    modelServer: modelServer?.id || '',
+                    modelServer: initialTarget.modelServer?.toLowerCase() || modelServer?.id || '',
                 });
+                setGuideVariant(initialTarget.variant || (guide?.id === 'tiered-prefix-cache' ? guide.deploymentCapability?.evaluation?.default_variant || guide.deploymentCapability?.variants?.[0] || '' : guide?.id === 'pd-disaggregation' ? 'vllm' : ''));
+                if (!pendingIntent?.baseline_types && !pendingIntent?.baseline_type) {
+                    setBaselineTypes(guide?.id === 'precise-prefix-cache-routing' ? ['kubernetes-service'] : []);
+                }
             })
             .catch((error) => active && setCatalogError(error.message || 'Could not load guide catalog'))
             .finally(() => active && setCatalogLoading(false));
         return () => { active = false; };
-    }, [pendingIntent]);
+    }, [pendingIntent, initialTarget, editorResources]);
 
     const guides = catalog?.guides || [];
     const selectedGuide = guides.find((item) => item.id === selection.guide);
@@ -459,12 +538,15 @@ export default function OptimizationConfiguration({ onNavigate }) {
             ? selectedGuide?.deploymentCapability?.variants || []
             : selectedModelServer?.variants || []
     ), [selection.guide, selectedGuide, selectedModelServer]);
-    const selectedDeploymentVariants = useMemo(() => (
-        selection.guide === 'tiered-prefix-cache'
-            ? guideVariants.filter((variant) => tieredGuideVariants.has(variant))
-            : [guideVariant]
-    ), [selection.guide, guideVariants, tieredGuideVariants, guideVariant]);
-    const guideVariantLabel = (variant) => selectedGuide?.deploymentCapability?.variant_labels?.[variant] || variant;
+    const effectiveBaselineTypes = baselineTypes.filter((baseline) => (
+        baseline === 'direct-vllm'
+        || (baseline === 'optimized-baseline' && ['pd-disaggregation', 'tiered-prefix-cache'].includes(selection.guide))
+        || (baseline === 'kubernetes-service' && selection.guide === 'precise-prefix-cache-routing')
+        || (baseline === 'router-neutral' && selection.guide === 'optimized-baseline' && Number(replicas) >= 2)
+    ));
+    const launchBaselineTypes = selection.guide === 'precise-prefix-cache-routing'
+        ? ['kubernetes-service', ...effectiveBaselineTypes.filter((item) => item !== 'kubernetes-service')]
+        : effectiveBaselineTypes;
     const liveModelAdvice = useMemo(
         () => estimateModelResources(
             model,
@@ -490,9 +572,7 @@ export default function OptimizationConfiguration({ onNavigate }) {
         const prefillTpValues = isPd ? parse(prefillTensorParallelVariants, 'Prefill TP variants') : [1];
         const explicitPdTopologies = String(pdTopologyVariants).trim() ? String(pdTopologyVariants).split(',').map((item) => item.trim()) : [];
         if (explicitPdTopologies.some((item) => !/^\d+\s*:\s*\d+$/.test(item))) errors.push('Explicit P/D topologies must use P:D pairs such as 1:1,2:2,1:3,3:1.');
-        const topologyCount = explicitPdTopologies.length || replicaValues.length * tpValues.length * prefillReplicaValues.length * prefillTpValues.length;
-        const deploymentVariantCount = selection.guide === 'tiered-prefix-cache' ? selectedDeploymentVariants.length : 1;
-        if (topologyCount * deploymentVariantCount > 16) errors.push('Topology × Guide variant combinations may contain at most 16 configurations.');
+        if (explicitPdTopologies.length > 16 || (!explicitPdTopologies.length && replicaValues.length * tpValues.length * prefillReplicaValues.length * prefillTpValues.length > 16)) errors.push('The topology sweep may contain at most 16 combinations.');
         const available = Number(clusterHardware?.usableGpuCount ?? clusterHardware?.availableGpuCount ?? 0);
         for (const prefillTp of prefillTpValues) {
             for (const prefillReplicaCount of prefillReplicaValues) {
@@ -507,7 +587,7 @@ export default function OptimizationConfiguration({ onNavigate }) {
         }
         if (isPd && liveModelAdvice && prefillTpValues.some((value) => value < liveModelAdvice.recommendedTp)) errors.push(`Prefill TP is too small for ${model}; use TP ${liveModelAdvice.recommendedTp} or greater.`);
         if (isPd && !['vllm', 'vllm-rdma'].includes(guideVariant)) errors.push('P/D guide variant must be vllm or vllm-rdma.');
-        if (selection.guide === 'tiered-prefix-cache' && !selectedDeploymentVariants.length) errors.push('Select at least one supported tiered-prefix-cache variant.');
+        if (selection.guide === 'tiered-prefix-cache' && !guideVariants.includes(guideVariant)) errors.push('Select a supported tiered-prefix-cache variant.');
         try {
             const custom = JSON.parse(customParametersText || '[]');
             if (!Array.isArray(custom)) errors.push('Custom parameters must be a JSON array.');
@@ -521,7 +601,13 @@ export default function OptimizationConfiguration({ onNavigate }) {
         if (!Number.isInteger(Number(blockSize)) || Number(blockSize) < 1) errors.push('Block size must be a positive integer.');
         if (!Number.isInteger(Number(maxNumBatchedTokens)) || Number(maxNumBatchedTokens) < 1) errors.push('Maximum batched tokens must be a positive integer.');
         return [...new Set(errors)];
-    }, [replicaVariants, tensorParallelVariants, prefillReplicaVariants, prefillTensorParallelVariants, pdTopologyVariants, clusterHardware, liveModelAdvice, model, maxModelLen, maxNumSeqs, gpuMemoryUtilization, blockSize, maxNumBatchedTokens, selection.guide, guideVariant, selectedDeploymentVariants, customParametersText]);
+    }, [replicaVariants, tensorParallelVariants, prefillReplicaVariants, prefillTensorParallelVariants, pdTopologyVariants, clusterHardware, liveModelAdvice, model, maxModelLen, maxNumSeqs, gpuMemoryUtilization, blockSize, maxNumBatchedTokens, selection.guide, guideVariant, guideVariants, customParametersText]);
+
+    useEffect(() => {
+        if (!sharedContext?.modelServer) return;
+        setSelection((current) => ({ ...current, modelServer: sharedContext.modelServer.toLowerCase() }));
+        setPlanResult(null);
+    }, [sharedContext?.modelServer]);
 
     const selectGuide = (guide) => {
         const next = guides.find((item) => item.id === guide);
@@ -529,17 +615,16 @@ export default function OptimizationConfiguration({ onNavigate }) {
         setSelection({
             guide,
             accelerator: accelerator?.id || '',
-            modelServer: accelerator?.modelServers?.[0]?.id || '',
+            modelServer: sharedContext?.modelServer?.toLowerCase() || accelerator?.modelServers?.[0]?.id || '',
         });
         if (guide === 'pd-disaggregation') setGuideVariant('vllm');
-        else if (guide === 'tiered-prefix-cache') {
-            setTieredGuideVariants(new Set());
-        }
+        else if (guide === 'tiered-prefix-cache') setGuideVariant(next?.deploymentCapability?.variants?.includes('native/cpu/base') ? 'native/cpu/base' : next?.deploymentCapability?.variants?.[0] || '');
         else setGuideVariant('');
+        setBaselineTypes(guide === 'precise-prefix-cache-routing' ? ['kubernetes-service'] : []);
     };
     const selectAccelerator = (accelerator) => {
         const next = accelerators.find((item) => item.id === accelerator);
-        setSelection((current) => ({ ...current, accelerator, modelServer: next?.modelServers?.[0]?.id || '' }));
+        setSelection((current) => ({ ...current, accelerator, modelServer: sharedContext?.modelServer?.toLowerCase() || next?.modelServers?.[0]?.id || '' }));
     };
 
     // Model Cache validation for "auto-cache" mode: the selected storage
@@ -547,6 +632,7 @@ export default function OptimizationConfiguration({ onNavigate }) {
     // and "ready" in that volume's Model Cache entries.
     const modelCacheValidation = useMemo(() => {
         if (modelSource !== 'auto-cache') return { state: 'not-applicable' };
+        if (sharedContext?.cacheValidation) return sharedContext.cacheValidation;
         if (modelCacheVolumesLoading || modelCacheEntriesLoading) return { state: 'loading' };
         if (modelCacheVolumesError) return { state: 'error', message: modelCacheVolumesError };
         if (!modelCacheVolumeId) return { state: 'no-volume', message: 'Select a Model Cache storage volume registered for this cluster.' };
@@ -564,16 +650,16 @@ export default function OptimizationConfiguration({ onNavigate }) {
             };
         }
         return { state: 'ready' };
-    }, [modelSource, modelCacheVolumesLoading, modelCacheEntriesLoading, modelCacheVolumesError, modelCacheVolumeId, modelCacheEntriesError, model, modelCacheEntries]);
+    }, [modelSource, modelCacheVolumesLoading, modelCacheEntriesLoading, modelCacheVolumesError, modelCacheVolumeId, modelCacheEntriesError, model, modelCacheEntries, sharedContext?.cacheValidation]);
 
     // The volume object backing modelCacheVolumeId, when in "auto-cache" mode.
     const selectedModelCacheVolume = useMemo(
-        () => (modelSource === 'auto-cache' ? modelCacheVolumes.find((item) => item.id === modelCacheVolumeId) || null : null),
-        [modelSource, modelCacheVolumes, modelCacheVolumeId],
+        () => (modelSource === 'auto-cache' ? sharedContext?.storageVolume || modelCacheVolumes.find((item) => item.id === modelCacheVolumeId) || null : null),
+        [modelSource, modelCacheVolumes, modelCacheVolumeId, sharedContext?.storageVolume],
     );
 
     const canGenerate = useMemo(
-        () => Boolean(connectedCluster?.sessionId && selection.guide && selection.accelerator && selection.modelServer && model.trim())
+        () => Boolean(connectedCluster?.sessionId && selectedModelServer && selection.guide && selection.accelerator && selection.modelServer && model.trim())
             && (modelSource === 'huggingface'
                 || (modelSource === 'auto-cache' && modelCacheValidation.state === 'ready')
                 || (modelSource === 'shared-path' && modelPath.startsWith('/') && !modelPath.split('/').includes('..')))
@@ -587,10 +673,11 @@ export default function OptimizationConfiguration({ onNavigate }) {
                 Number.isInteger(Number(prefillReplicas)) && Number(prefillReplicas) >= 1
                 && Number.isInteger(Number(prefillTensorParallelSize)) && Number(prefillTensorParallelSize) >= 1
             )),
-        [connectedCluster, selection, model, modelSource, modelPath, modelCacheValidation, guideSourceMode, localGuidePath, remoteGuideRepository, remoteGuideRef, remoteGuidePath, replicas, tensorParallelSize, prefillReplicas, prefillTensorParallelSize, configurationInputErrors],
+        [connectedCluster, selectedModelServer, selection, model, modelSource, modelPath, modelCacheValidation, guideSourceMode, localGuidePath, remoteGuideRepository, remoteGuideRef, remoteGuidePath, replicas, tensorParallelSize, prefillReplicas, prefillTensorParallelSize, configurationInputErrors],
     );
 
     const requireSelectedCluster = async () => {
+        if (embedded && connectedCluster?.sessionId) return connectedCluster;
         if (!selectedClusterId) throw new Error('Select an available cluster before generating a configuration');
         try {
             const current = await resolveClusterSession(selectedClusterId);
@@ -603,7 +690,7 @@ export default function OptimizationConfiguration({ onNavigate }) {
         }
     };
 
-    const planningRequest = (current, replicaCount, tpCount, prefillReplicaCount = Number(prefillReplicas), prefillTpCount = Number(prefillTensorParallelSize), guideSelection = selection, deploymentVariant = guideVariant) => ({
+    const planningRequest = (current, replicaCount, tpCount, prefillReplicaCount = Number(prefillReplicas), prefillTpCount = Number(prefillTensorParallelSize), guideSelection = selection) => ({
         ...guideSelection,
         source: guideSourceMode === 'local'
             ? { mode: 'local', path: localGuidePath.trim() }
@@ -621,29 +708,41 @@ export default function OptimizationConfiguration({ onNavigate }) {
         modelPvcClaimName: modelSource === 'auto-cache' ? (selectedModelCacheVolume?.pvcName || '') : '',
         replicas: replicaCount,
         tensorParallelSize: tpCount,
-        prefillReplicas: prefillReplicaCount,
-        prefillTensorParallelSize: prefillTpCount,
+        prefillReplicas: guideSelection.guide === 'pd-disaggregation' ? prefillReplicaCount : 0,
+        prefillTensorParallelSize: guideSelection.guide === 'pd-disaggregation' ? prefillTpCount : 0,
         decodeReplicas: replicaCount,
         decodeTensorParallelSize: tpCount,
         maxModelLen: Number(maxModelLen),
         maxNumSeqs: Number(maxNumSeqs),
         gpuMemoryUtilization: Number(gpuMemoryUtilization),
         runtimeImage: image.trim(),
-        guideVariant: ['pd-disaggregation', 'tiered-prefix-cache'].includes(guideSelection.guide) ? deploymentVariant : '',
+        guideVariant: ['pd-disaggregation', 'tiered-prefix-cache'].includes(guideSelection.guide) ? guideVariant : '',
         clusterSessionId: current.sessionId,
         environment: { mode: 'current', kubernetesMode: 'required' },
     });
+
+    const previewInputs = JSON.stringify({ selection, model, modelSource, modelPath, image, guideSourceMode, localGuidePath, remoteGuideRepository, remoteGuideRef, remoteGuidePath, replicas, tensorParallelSize, prefillReplicas, prefillTensorParallelSize, guideVariant, maxModelLen, maxNumSeqs, gpuMemoryUtilization, blockSize, maxNumBatchedTokens, customParametersText });
+    useEffect(() => { setPlanResult(null); }, [previewInputs]);
+
+    useEffect(() => {
+        if (guideSourceMode !== 'official' || !selection.guide || !selection.accelerator || !selection.modelServer) return undefined;
+        const timer = window.setTimeout(() => {
+            prepareGuideSource({ ...selection, guideVariant }).catch(() => {});
+        }, 250);
+        return () => window.clearTimeout(timer);
+    }, [guideSourceMode, selection, guideVariant]);
 
     const generate = async () => {
         setPlanning(true);
         setPlanError('');
         setPlanResult(null);
+        setProgress('Preparing YAML and checking cluster capacity…');
         try {
             if (modelSource === 'auto-cache' && modelCacheValidation.state !== 'ready') {
                 throw new Error(modelCacheValidation.message || 'Select a Model Cache storage volume that has this model ready before generating a configuration');
             }
             const current = await requireSelectedCluster();
-            const result = await planGuideDeployment(planningRequest(current, Number(replicas), Number(tensorParallelSize), Number(prefillReplicas), Number(prefillTensorParallelSize), selection, selectedDeploymentVariants[0]));
+            const result = await planInSession(planningRequest(current, Number(replicas), Number(tensorParallelSize)));
             setPlanResult(result);
         } catch (error) {
             setPlanError(error.message || 'Guide planning failed');
@@ -652,13 +751,11 @@ export default function OptimizationConfiguration({ onNavigate }) {
         }
     };
 
-    const publishWorkload = async (workload, sourceName) => {
+    const publishWorkload = async (workload, sourceName, advance = false) => {
         setPublishing(true);
         setPublishError('');
+        setProgress('Preparing configuration…');
         try {
-            if (!planResult?.plannedDeployment?.content || planResult.source?.guide !== workload.guide) {
-                throw new Error('Generate and validate the official Guide YAML before publishing');
-            }
             if (modelSource === 'shared-path' && (!modelPath.startsWith('/') || modelPath.split('/').includes('..'))) {
                 throw new Error('Shared model path must be an absolute path available on every selected worker node');
             }
@@ -677,15 +774,15 @@ export default function OptimizationConfiguration({ onNavigate }) {
             const variants = explicitPdTopologies.length
                 ? explicitPdTopologies.flatMap(([prefillReplicaCount, replicaCount]) => prefillTpCounts.flatMap((prefillTpCount) => tpCounts.map((tpCount) => ({ prefillReplicaCount, prefillTpCount, replicaCount, tpCount }))))
                 : prefillReplicaCounts.flatMap((prefillReplicaCount) => prefillTpCounts.flatMap((prefillTpCount) => replicaCounts.flatMap((replicaCount) => tpCounts.map((tpCount) => ({ prefillReplicaCount, prefillTpCount, replicaCount, tpCount })))));
-            const deploymentVariants = workload.guide === 'tiered-prefix-cache' ? selectedDeploymentVariants : [guideVariant];
-            if (!deploymentVariants.length) throw new Error('Select at least one tiered-prefix-cache variant');
-            if (variants.length * deploymentVariants.length > 16) throw new Error('A configuration sweep is limited to 16 topology × Guide variant combinations');
+            if (variants.length > 16) throw new Error('A configuration sweep is limited to 16 topology combinations');
             const customParameters = JSON.parse(customParametersText || '[]');
             const savedArtifacts = [];
             const plans = [];
-            for (const [index, combination] of deploymentVariants.flatMap((deploymentVariant) => variants.map((variant) => ({ deploymentVariant, variant }))).entries()) {
-                const { deploymentVariant, variant } = combination;
-                const variantPlan = await planGuideDeployment(planningRequest(targetCluster, variant.replicaCount, variant.tpCount, variant.prefillReplicaCount, variant.prefillTpCount, selection, deploymentVariant));
+            for (const [index, variant] of variants.entries()) {
+                setProgress(`Preparing YAML · configuration ${index + 1} of ${variants.length}`);
+                const variantPlan = await planInSession(planningRequest(targetCluster, variant.replicaCount, variant.tpCount, variant.prefillReplicaCount, variant.prefillTpCount));
+                setPlanResult(variantPlan);
+                if (!variantPlan.plannedDeployment?.content) throw new Error('The Guide returned an empty configuration. Retry preparing it.');
                 if (variantPlan.validation?.status === 'invalid' || variantPlan.validation?.errors?.length) {
                     throw new Error(`R${variant.replicaCount} × TP${variant.tpCount}: ${(variantPlan.validation.errors || []).join('; ')}`);
                 }
@@ -706,9 +803,9 @@ export default function OptimizationConfiguration({ onNavigate }) {
                         ] : []),
                         ...customParameters,
                     ],
-                    guide_variant: ['pd-disaggregation', 'tiered-prefix-cache'].includes(workload.guide) ? deploymentVariant : undefined,
+                    guide_variant: ['pd-disaggregation', 'tiered-prefix-cache'].includes(workload.guide) ? guideVariant : undefined,
                     runtime: {
-                        image, imageMode, buildSourceUrl,
+                        image, imageMode, buildSourceUrl, modelServer: selection.modelServer,
                         modelSource,
                         mountPath: modelSource === 'huggingface' ? '' : modelPath.trim(),
                         // The actual Deploy providers resolve this into a PVC mount
@@ -717,7 +814,8 @@ export default function OptimizationConfiguration({ onNavigate }) {
                         storageVolumeId: modelSource === 'auto-cache' ? modelCacheVolumeId : '',
                     },
                 };
-                if (['pd-disaggregation', 'tiered-prefix-cache'].includes(workload.guide)) candidateConfig.guide_variant = deploymentVariant;
+                if (['pd-disaggregation', 'tiered-prefix-cache'].includes(workload.guide)) candidateConfig.guide_variant = guideVariant;
+                setProgress(`Rendering artifact · configuration ${index + 1} of ${variants.length}`);
                 const rendered = await renderConfiguration(candidateConfig, {
                     guide_ref: workload.guide,
                     template_ref: variantPlan.source?.files?.[0],
@@ -735,21 +833,24 @@ export default function OptimizationConfiguration({ onNavigate }) {
                         mode: 'none',
                     },
                 });
+                setProgress(`Saving configuration ${index + 1} of ${variants.length}`);
                 const saved = await saveConfiguration(
                     rendered.deployable_configuration,
-                    `${slug(workload.guide)}-${slug(deploymentVariant)}-${isPd ? `p${variant.prefillReplicaCount}d${variant.replicaCount}-ptp${variant.prefillTpCount}-dtp${variant.tpCount}` : `r${variant.replicaCount}-tp${variant.tpCount}`}-${Date.now().toString(36)}.yaml`,
+                    `${slug(workload.guide)}-${isPd ? `p${variant.prefillReplicaCount}d${variant.replicaCount}-ptp${variant.prefillTpCount}-dtp${variant.tpCount}` : `r${variant.replicaCount}-tp${variant.tpCount}`}-${Date.now().toString(36)}.yaml`,
                 );
                 savedArtifacts.push(saved.artifact);
                 plans.push({
-                    id: `${slug(workload.guide)}-${slug(deploymentVariant)}-${isPd ? `p${variant.prefillReplicaCount}d${variant.replicaCount}-ptp${variant.prefillTpCount}-dtp${variant.tpCount}` : `r${variant.replicaCount}-tp${variant.tpCount}`}-${index + 1}`,
+                    id: `${slug(workload.guide)}-${isPd ? `p${variant.prefillReplicaCount}d${variant.replicaCount}-ptp${variant.prefillTpCount}-dtp${variant.tpCount}` : `r${variant.replicaCount}-tp${variant.tpCount}`}-${index + 1}`,
                     configuration_artifact_id: saved.artifact.artifact_id,
-                    include_baseline: false,
-                    baseline_types: [],
+                    include_baseline: launchBaselineTypes.length > 0,
+                    baseline_type: launchBaselineTypes[0] || 'direct-vllm',
+                    baseline_types: launchBaselineTypes,
                     preserve_deployment: false,
                     benchmark: workload.benchmark,
                 });
             }
-            sendWorkloadsToEvaluate(plans, savedArtifacts[0], onNavigate);
+            if (onPublished) onPublished({ artifacts: savedArtifacts, plans, advance });
+            else sendWorkloadsToEvaluate(plans, savedArtifacts[0], onNavigate);
         } catch (error) {
             setPublishError(error.message || 'Could not publish configuration');
         } finally {
@@ -763,6 +864,7 @@ export default function OptimizationConfiguration({ onNavigate }) {
         if (!file) return;
         setUploadingConfiguration(true);
         setUploadError('');
+        setProgress('Importing configuration YAML…');
         try {
             if (modelSource === 'auto-cache' && modelCacheValidation.state !== 'ready') {
                 throw new Error(modelCacheValidation.message || 'Select a Model Cache storage volume that has this model ready before uploading a configuration');
@@ -786,7 +888,7 @@ export default function OptimizationConfiguration({ onNavigate }) {
                 prefill: isPd ? { replicas: Number(prefillReplicas), tensor_parallel_size: Number(prefillTensorParallelSize) } : null,
                 decode: { replicas: Number(replicas), tensor_parallel_size: Number(tensorParallelSize), max_model_len: Number(maxModelLen), max_num_seqs: Number(maxNumSeqs) },
                 runtime: {
-                    image, imageMode, buildSourceUrl, modelSource,
+                    image, imageMode, buildSourceUrl, modelSource, modelServer: selection.modelServer,
                     mountPath: modelSource === 'huggingface' ? '' : modelPath.trim(),
                     storageVolumeId: modelSource === 'auto-cache' ? modelCacheVolumeId : '',
                 },
@@ -801,14 +903,17 @@ export default function OptimizationConfiguration({ onNavigate }) {
                 modelSecret: { mode: 'none' },
             });
             const saved = await saveConfiguration(rendered.deployable_configuration, file.name);
-            sendWorkloadsToEvaluate([{
+            const plans = [{
                 id: `${slug(selection.guide)}-uploaded`,
                 configuration_artifact_id: saved.artifact.artifact_id,
-                include_baseline: false,
-                baseline_types: [],
+                include_baseline: launchBaselineTypes.length > 0,
+                baseline_type: launchBaselineTypes[0] || 'direct-vllm',
+                baseline_types: launchBaselineTypes,
                 preserve_deployment: false,
                 benchmark: defaultBenchmark(selection.guide),
-            }], saved.artifact, onNavigate);
+            }];
+            if (onPublished) onPublished({ artifacts: [saved.artifact], plans });
+            else sendWorkloadsToEvaluate(plans, saved.artifact, onNavigate);
         } catch (error) {
             setUploadError(error.message || 'Could not import the configuration YAML');
         } finally {
@@ -816,14 +921,14 @@ export default function OptimizationConfiguration({ onNavigate }) {
         }
     };
 
-    const sendGuideToEvaluate = () => {
+    const sendGuideToEvaluate = (advance = false) => {
         const isPd = selection.guide === 'pd-disaggregation';
         const reps = Number(replicas);
         const tp = Number(tensorParallelSize);
         const workload = {
             id: `${slug(selection.guide)}-${Date.now().toString(36)}`,
             guide: selection.guide,
-            guide_variant: selection.guide === 'pd-disaggregation' ? guideVariant : selectedDeploymentVariants[0] || '',
+            guide_variant: ['pd-disaggregation', 'tiered-prefix-cache'].includes(selection.guide) ? guideVariant : '',
             model: model.trim(),
             mount_path: '',
             replicas: reps,
@@ -836,28 +941,23 @@ export default function OptimizationConfiguration({ onNavigate }) {
             custom_parameters: JSON.parse(customParametersText || '[]'),
             benchmark: defaultBenchmark(selection.guide),
         };
-        publishWorkload(workload, 'manual');
+        publishWorkload(workload, 'manual', advance === true);
     };
 
     const usePdReportPreset = () => {
-        // Six B60s cannot host the report's Qwen3-32B TP4 P/D pairs. Qwen3-8B is
-        // verified on one 24 GiB B60 at TP1, so preserve the report's P:D replica
-        // ratios and 24-case workload while scaling each model-server Pod from TP4
-        // to TP1. All canonical topologies then consume at most four cards.
-        setModel('Qwen/Qwen3-8B');
+        // Apply the report's topology ratios to the currently selected model.
+        const tp = liveModelAdvice?.recommendedTp || Number(tensorParallelSize) || 1;
         setGuideVariant('vllm');
         setPrefillReplicas(1);
         setReplicas(1);
-        setPrefillTensorParallelSize(1);
-        setTensorParallelSize(1);
-        // Cartesian product intentionally includes the report's 1P1D, 2P2D, 1P3D and
-        // 3P1D operating points plus extra combinations. Users can delete values before
-        // publishing if they want only the four canonical P/D topologies.
+        setPrefillTensorParallelSize(tp);
+        setTensorParallelSize(tp);
+        // Preserve the report's four P:D ratios; capacity validation checks each one.
         setPdTopologyVariants('1:1,2:2,1:3,3:1');
         setPrefillReplicaVariants('1');
         setReplicaVariants('1');
-        setPrefillTensorParallelVariants('1');
-        setTensorParallelVariants('1');
+        setPrefillTensorParallelVariants(String(tp));
+        setTensorParallelVariants(String(tp));
         setMaxModelLen(20480);
         setMaxNumSeqs(128);
         setGpuMemoryUtilization(0.89);
@@ -918,7 +1018,7 @@ export default function OptimizationConfiguration({ onNavigate }) {
             setAicError(`No deployable official ${guideId} Guide matches ${preferredAccelerator}/${aicBackend}`);
             return;
         }
-        setSelection({ guide: guide.id, accelerator: accelerator.id, modelServer: modelServer.id });
+        setSelection({ guide: guide.id, accelerator: accelerator.id, modelServer: sharedContext?.modelServer?.toLowerCase() || modelServer.id });
         setPrefillReplicas(isPd ? candidate.prefillReplicas || 1 : 1);
         setPrefillTensorParallelSize(isPd ? candidate.prefillTp || 1 : 1);
         setReplicas(candidate.decodeReplicas || 1);
@@ -938,22 +1038,16 @@ export default function OptimizationConfiguration({ onNavigate }) {
             <header className="flex flex-wrap items-end justify-between gap-4 border-b border-slate-800 pb-5">
                 <div>
                     <p className="text-xs font-semibold uppercase text-emerald-400">Optimization</p>
-                    <h1 className="mt-1 text-2xl font-semibold">Configuration</h1>
+                    <h1 className="mt-1 text-2xl font-semibold">{embedded ? "Configuration editor" : "Configuration"}</h1>
                     <p className="mt-2 text-sm text-slate-400">
-                        Build a deployable configuration from an llm-d guide template, or let AIC predict a topology,
-                        then send the parameters to Evaluate.
+                        Build a deployable configuration from an llm-d guide template, or let AIC predict a topology,{' '}
+                        {embedded ? 'then save it to this task.' : 'then send the parameters to Evaluate.'}
                     </p>
                 </div>
+                <button type="button" disabled={operationBusy} onClick={returnFromConfiguration} aria-label="Close configuration" title="Close" className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-slate-700 text-slate-400 hover:border-slate-500 hover:bg-slate-800 hover:text-white">
+                    <X className="h-4 w-4" />
+                </button>
             </header>
-
-            {pendingIntent && (
-                <div className="flex items-center justify-between gap-3 border border-cyan-500/30 bg-cyan-500/10 p-3 text-sm text-cyan-100">
-                    <span>Complete a deployment configuration to resume “{pendingIntent.name || 'Evaluation'}”.</span>
-                    <button type="button" onClick={() => { sessionStorage.removeItem(INTENT_KEY); onNavigate('optimization-evaluate'); }} className="text-xs underline">
-                        Cancel and return
-                    </button>
-                </div>
-            )}
 
             {publishError && (
                 <div className="flex items-center gap-2 border border-red-500/30 bg-red-500/10 p-3 text-sm text-red-200">
@@ -961,7 +1055,7 @@ export default function OptimizationConfiguration({ onNavigate }) {
                 </div>
             )}
 
-            <section className="border border-slate-800 bg-slate-950/40 p-4">
+            <section id="configuration-cluster" className="border border-slate-800 bg-slate-950/40 p-4">
                 <div className="flex flex-wrap items-start justify-between gap-3">
                     <div>
                         <h2 className="text-sm font-semibold">Target cluster</h2>
@@ -1016,7 +1110,7 @@ export default function OptimizationConfiguration({ onNavigate }) {
                 )}
             </section>
 
-            <div className="grid gap-3 border border-slate-800 bg-slate-950/40 p-4 sm:grid-cols-2">
+            <div id="configuration-model" className="grid gap-3 border border-slate-800 bg-slate-950/40 p-4 sm:grid-cols-2">
                 <div className="sm:col-span-2">
                     <span className={labelClass}>Model source</span>
                     <select className={inputClass} value={modelSource} onChange={(event) => setModelSource(event.target.value)}>
@@ -1091,10 +1185,11 @@ export default function OptimizationConfiguration({ onNavigate }) {
                             <div><h2 className="text-sm font-semibold">Configuration source</h2><p className="mt-1 text-[10px] text-slate-500">Create from an llm-d Guide or import an existing Kubernetes configuration YAML.</p></div>
                             <label className={`inline-flex cursor-pointer items-center gap-2 rounded-lg border px-3 py-2 text-xs font-semibold transition ${uploadingConfiguration ? 'pointer-events-none border-slate-700 text-slate-500' : 'border-cyan-500/40 bg-cyan-500/10 text-cyan-200 hover:border-cyan-400 hover:bg-cyan-500/15'}`}>
                                 {uploadingConfiguration ? <Loader2 className="h-4 w-4 animate-spin" /> : <Upload className="h-4 w-4" />}{uploadingConfiguration ? 'Importing…' : 'Upload configuration YAML'}
-                                <input type="file" accept=".yaml,.yml,text/yaml,application/yaml" className="hidden" onChange={uploadConfiguration} disabled={uploadingConfiguration} />
+                                <input type="file" accept=".yaml,.yml,text/yaml,application/yaml" className="hidden" onChange={uploadConfiguration} disabled={operationBusy} />
                             </label>
                         </div>
                         {uploadError && <div className="mb-3 flex items-center gap-2 rounded-lg border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-200"><AlertTriangle className="h-4 w-4 shrink-0" />{uploadError}</div>}
+                        <fieldset disabled={operationBusy} className="min-w-0 border-0 p-0">
                         <h3 className="mb-3 text-xs font-semibold uppercase tracking-wider text-slate-400">Guide template</h3>
                         {catalogError && (
                             <div className="mb-3 flex items-center gap-2 border border-red-500/30 bg-red-500/10 p-2 text-xs text-red-200">
@@ -1122,7 +1217,7 @@ export default function OptimizationConfiguration({ onNavigate }) {
                                 </div>
                                 <div>
                                     <span className={labelClass}>Model server</span>
-                                    <select className={inputClass} value={selection.modelServer} onChange={(event) => setSelection((current) => ({ ...current, modelServer: event.target.value }))}>
+                                    <select disabled={Boolean(sharedContext)} className={inputClass} value={selection.modelServer} onChange={(event) => setSelection((current) => ({ ...current, modelServer: event.target.value }))}>
                                         {modelServers.map((server) => <option key={server.id} value={server.id}>{server.id}</option>)}
                                     </select>
                                 </div>
@@ -1183,13 +1278,13 @@ export default function OptimizationConfiguration({ onNavigate }) {
                             <div className="flex flex-wrap items-center justify-between gap-3"><div><p className="text-xs font-semibold text-slate-100">Live model capacity estimate</p><p className="mt-1 text-[10px] leading-4 text-slate-400">{liveModelAdvice.parametersBillions}B model ≈ {liveModelAdvice.estimatedWeightMemoryGiB} GiB BF16/FP16 footprint · B60 {liveModelAdvice.acceleratorMemoryGiB} GiB/card · recommendation TP ≥ {liveModelAdvice.recommendedTp}{selection.guide === 'pd-disaggregation' ? ` · one P/D pair needs at least ${liveModelAdvice.recommendedTp * 2} accelerators` : liveModelAdvice.maxReplicas != null ? ` · up to ${liveModelAdvice.maxReplicas} replica(s) with the current Prism XPU budget` : ''}.</p></div>{(Number(tensorParallelSize) < liveModelAdvice.recommendedTp || (selection.guide === 'pd-disaggregation' && Number(prefillTensorParallelSize) < liveModelAdvice.recommendedTp)) && <button type="button" onClick={() => { const nextReplicas = Math.max(1, Math.min(Number(replicas), liveModelAdvice.maxReplicas || 1)); setReplicas(nextReplicas); setReplicaVariants(String(nextReplicas)); setTensorParallelSize(liveModelAdvice.recommendedTp); setTensorParallelVariants(String(liveModelAdvice.recommendedTp)); if (selection.guide === 'pd-disaggregation') setPrefillTensorParallelSize(liveModelAdvice.recommendedTp); }} className="border border-cyan-500 px-3 py-1.5 text-[10px] font-semibold text-cyan-200">Use {selection.guide === 'pd-disaggregation' ? `P TP ${liveModelAdvice.recommendedTp} · D TP ${liveModelAdvice.recommendedTp}` : `${Math.max(1, Math.min(Number(replicas), liveModelAdvice.maxReplicas || 1))} replica × TP ${liveModelAdvice.recommendedTp}`}</button>}</div>
                             <p className="mt-2 text-[9px] text-slate-500">Preliminary estimate. Generate performs authoritative checks against the selected Guide manifest and live cluster resources.</p>
                         </div>}
-                        <details className="group mt-4 rounded-xl border border-slate-700/80 bg-gradient-to-br from-slate-900/90 to-slate-950/80 shadow-lg open:overflow-visible open:border-cyan-500/30">
+                        <details className="group mt-4 overflow-hidden rounded-xl border border-slate-700/80 bg-gradient-to-br from-slate-900/90 to-slate-950/80 shadow-lg open:border-cyan-500/30">
                             <summary className="flex cursor-pointer list-none items-center justify-between gap-3 px-4 py-3 transition hover:bg-slate-800/50"><span><span className="block text-xs font-semibold text-slate-100">Advanced settings</span><span className="mt-0.5 block text-[9px] text-slate-500">Topology sweeps, runtime batching, vLLM memory, variants, and custom parameters</span></span><ChevronRight className="h-4 w-4 text-slate-500 transition-transform group-open:rotate-90 group-open:text-cyan-300" /></summary>
                             <div className="space-y-5 border-t border-slate-800 px-4 py-4">
                             <section>
-                            <div className="flex items-center justify-between gap-3"><div><h4 className="text-[11px] font-semibold uppercase tracking-wider text-cyan-300">Topology sweep</h4><p className="mt-1 text-[10px] text-slate-500">Generate up to 16 independent configuration variants.</p></div>{selection.guide === 'pd-disaggregation' && <button type="button" onClick={usePdReportPreset} className="rounded-md border border-violet-500/40 bg-violet-500/10 px-2 py-1 text-[9px] font-semibold text-violet-200">Use scaled Qwen3-8B P/D preset</button>}</div>
+                            <div className="flex items-center justify-between gap-3"><div><h4 className="text-[11px] font-semibold uppercase tracking-wider text-cyan-300">Topology sweep</h4><p className="mt-1 text-[10px] text-slate-500">Generate up to 16 independent configuration variants.</p></div>{selection.guide === 'pd-disaggregation' && <button type="button" onClick={usePdReportPreset} className="rounded-md border border-violet-500/40 bg-violet-500/10 px-2 py-1 text-[9px] font-semibold text-violet-200">Use P/D topology preset</button>}</div>
                             <p className="mt-1 text-[10px] text-slate-500">Leave one value in each field for a normal deployment. Multiple comma-separated values generate independent configurations and one Evaluate task runs them sequentially; maximum 16 combinations.</p>
-                            {selection.guide === 'pd-disaggregation' && <p className="mt-1 text-[10px] text-violet-300">Scaled preset: Qwen3-8B BF16 · TP1 per Pod · max model length 20,480 · 1P1D uses 2 cards; 2P2D/1P3D/3P1D use 4 cards. Select comparison configurations in the Evaluation task after publishing.</p>}
+                            {selection.guide === 'pd-disaggregation' && <p className="mt-1 text-[10px] text-violet-300">Model: {model} · Prefill TP {prefillTensorParallelSize} · Decode TP {tensorParallelSize} · Max model length {Number(maxModelLen).toLocaleString()}. The topology preset keeps your selected model.</p>}
                             <div className="mt-2 grid gap-3 md:grid-cols-2">
                                 {selection.guide === 'pd-disaggregation' && <>
                                     <label className="md:col-span-2"><span className={labelClass}>Explicit P:D topology list (overrides Cartesian replica variants)</span><input className={inputClass} value={pdTopologyVariants} placeholder="1:1,2:2,1:3,3:1" onChange={(event) => setPdTopologyVariants(event.target.value)} /><span className="mt-1 block text-[9px] text-slate-500">Use P:D replica pairs for an exact topology suite. The whitepaper preset generates 1P1D, 2P2D, 1P3D and 3P1D.</span></label>
@@ -1216,14 +1311,19 @@ export default function OptimizationConfiguration({ onNavigate }) {
                                 <label><span className={labelClass}>Maximum concurrent sequences</span><input type="number" min="1" className={inputClass} value={maxNumSeqs} onChange={(event) => setMaxNumSeqs(event.target.value)} /><span className="mt-1 block text-[9px] text-slate-500">Higher values can improve throughput but consume more memory.</span></label>
                                 <label><span className={labelClass}>GPU/XPU memory utilization</span><input type="number" min="0.1" max="1" step="0.01" className={inputClass} value={gpuMemoryUtilization} onChange={(event) => setGpuMemoryUtilization(event.target.value)} /><span className="mt-1 block text-[9px] text-slate-500">Fraction of device memory vLLM may use.</span></label>
                             </div>
-                            {selection.guide === 'pd-disaggregation' && <div className="mt-3"><label><span className={labelClass}>P/D Guide variant</span><select className={inputClass} value={guideVariant} onChange={(event) => setGuideVariant(event.target.value)}><option value="vllm">vLLM (XPU)</option><option value="vllm-rdma">vLLM + RDMA overlay</option></select><span className="mt-1 block text-[9px] text-slate-500">The available deployment overlay is selected independently from topology and runtime parameters.</span></label></div>}
-                            {selection.guide === 'tiered-prefix-cache' && <div className="mt-3 grid gap-3 md:grid-cols-2">
-                                <div className="md:col-span-2"><span className={labelClass}>Deployment variants</span><div className="relative z-20 mt-1 max-w-md"><MultiSelectDropdown label="Variants" options={guideVariants} selected={tieredGuideVariants} onChange={(variant) => setTieredGuideVariants((current) => { if (!variant) return new Set(); const next = new Set(current); if (next.has(variant)) next.delete(variant); else next.add(variant); return next; })} emptyLabel="Select variants" clearLabel="Clear selection" formatLabel={guideVariantLabel} /></div><span className="mt-1 block text-[9px] text-slate-500">{selectedGuide?.deploymentCapability?.variant_description || 'Available variants are supplied by the selected deployment provider.'}</span></div>
+                            {selection.guide === 'pd-disaggregation' && <div className="mt-3 grid gap-3 md:grid-cols-2">
+                                <label><span className={labelClass}>P/D Guide variant</span><select className={inputClass} value={guideVariant} onChange={(event) => setGuideVariant(event.target.value)}><option value="vllm">vLLM (XPU)</option><option value="vllm-rdma">vLLM + RDMA overlay</option></select><span className="mt-1 block text-[9px] text-slate-500">The upstream RDMA overlay is one NIC per Pod. Use additional manifest patches only for the whitepaper's custom dual-rail topology.</span></label>
+                                <label className="md:col-span-2"><span className={labelClass}>Additional custom parameters (JSON array)</span><textarea rows={7} className={`${inputClass} h-auto py-2 font-mono`} value={customParametersText} onChange={(event) => setCustomParametersText(event.target.value)} placeholder='[{"target":"both","kind":"environment","name":"UCX_MEMTYPE_CACHE","value":"n"}]' /><span className="mt-1 block text-[9px] text-slate-500">Optional parameters beyond the explicit controls above. Target: prefill/decode/both; kind: argument/environment.</span></label>
                             </div>}
-                            <div className="mt-3"><label><span className={labelClass}>Additional custom parameters (JSON array)</span><textarea rows={5} className={`${inputClass} h-auto py-2 font-mono`} value={customParametersText} onChange={(event) => setCustomParametersText(event.target.value)} placeholder='[{"target":"decode","kind":"argument","name":"max-num-batched-tokens","value":"2048"}]' /><span className="mt-1 block text-[9px] text-slate-500">Optional provider-independent vLLM arguments or environment variables. Target: prefill/decode/both; kind: argument/environment. For structural changes, upload a complete configuration YAML instead.</span></label></div>
+                            {selection.guide === 'tiered-prefix-cache' && <div className="mt-3 grid gap-3 md:grid-cols-2">
+                                <label><span className={labelClass}>Tiered-prefix-cache variant</span><select className={inputClass} value={guideVariant} onChange={(event) => setGuideVariant(event.target.value)}>{guideVariants.map((variant) => <option key={variant} value={variant}>{variant === 'base' ? 'HBM-only baseline' : variant === 'native/cpu/base' ? 'Native OffloadingConnector · CPU 100 GiB' : variant === 'lmcache-connector/cpu/base' ? 'LMCacheConnector · CPU 20 GiB' : variant}</option>)}</select><span className="mt-1 block text-[9px] text-slate-500">Create separate base and offload artifacts, then select both in one Evaluation for a direct pairwise comparison.</span></label>
+                                <div className="border border-slate-800 p-3 text-[10px] text-slate-500"><p className="font-semibold text-slate-300">Reproduction mapping</p><p className="mt-1">Qwen3-32B report: base vs native/cpu/base, 1 replica × TP4.</p><p className="mt-1">LMCache path is a separate Qwen3-8B × TP1 experiment; do not compare it directly with the 32B native run.</p></div>
+                            </div>}
                             </section>
                             </div>
                         </details>
+                        {embedded && modelSource === 'auto-cache' && modelCacheValidation.state !== 'ready' && <p className="mt-3 text-xs text-amber-300">{modelCacheValidation.state === 'loading' ? 'Checking model cache…' : modelCacheValidation.message || 'Select a ready model cache in Evaluation Setup.'}</p>}
+                        {embedded && !catalogLoading && !selectedModelServer && <p className="mt-3 text-xs text-amber-300">This Guide does not support the runtime selected in Setup. Choose another Guide or edit Setup.</p>}
                         {configurationInputErrors.length > 0 && <div className="mt-3 border border-red-500/35 bg-red-500/10 p-3"><p className="text-xs font-semibold text-red-200">Configuration cannot be generated</p>{configurationInputErrors.map((error) => <p key={error} className="mt-1 text-[10px] text-red-300">• {error}</p>)}</div>}
                         {selection.guide === 'pd-disaggregation' && <div className="mt-4 border border-violet-500/30 bg-violet-500/5 p-3">
                             <div className="flex items-center justify-between gap-3"><div><p className="text-xs text-violet-200">AIC P/D recommendation</p><p className="mt-1 text-[10px] text-slate-500">AIC constrains the topology to the XPU cards allowed for this Prism instance.</p><p className="mt-1 text-[10px] text-violet-300">{clusterHardwareLoading ? 'Checking cluster XPU capacity…' : clusterHardware ? `${clusterHardware.usableGpuCount ?? clusterHardware.availableGpuCount} currently available · ${clusterHardware.configuredGpuLimit != null ? `${clusterHardware.configuredGpuLimit} in configured scope` : 'no device limit configured'} · ${clusterHardware.gpuCount} physical total` : 'Select a ready cluster to check XPU capacity.'}</p></div><button type="button" disabled={aicLoading || clusterHardwareLoading || !connectedCluster || Number(clusterHardware?.usableGpuCount ?? clusterHardware?.availableGpuCount ?? 0) < 1 || !model.trim()} onClick={() => { setPdRecommendation(true); runAic(true); }} className="inline-flex items-center gap-2 border border-violet-500 px-3 py-2 text-xs text-violet-200 disabled:opacity-40">{aicLoading || clusterHardwareLoading ? <Loader2 className="h-4 w-4 animate-spin" /> : <WandSparkles className="h-4 w-4" />}Use AIC for PD</button></div>
@@ -1244,14 +1344,15 @@ export default function OptimizationConfiguration({ onNavigate }) {
                                 Source: {catalog.repository || 'llm-d/llm-d'}@{catalog.ref || 'main'} / guides / {selection.guide} / {selection.accelerator} / {selection.modelServer}
                             </p>
                         )}
-                        <div className="mt-4 flex justify-end">
+                        {!embedded && <div className="mt-4 flex justify-end">
                             <button type="button" disabled={!canGenerate || planning}
                                 onClick={generate}
                                 className="inline-flex h-9 items-center gap-2 border border-cyan-500 bg-cyan-500/10 px-3 text-xs text-cyan-200 disabled:opacity-40">
                                 {planning ? <Loader2 className="h-4 w-4 animate-spin" /> : <WandSparkles className="h-4 w-4" />}
                                 Generate
                             </button>
-                        </div>
+                        </div>}
+                        </fieldset>
                     </section>
 
                     {planError && (
@@ -1260,7 +1361,7 @@ export default function OptimizationConfiguration({ onNavigate }) {
                         </div>
                     )}
 
-                    {planResult && (
+                    {!embedded && planResult && (
                         <section className="border border-slate-800 bg-slate-950/40 p-4">
                             <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                                 <h2 className="text-sm font-semibold">Generated deployable configuration</h2>
@@ -1289,12 +1390,36 @@ export default function OptimizationConfiguration({ onNavigate }) {
                             <div className="mt-4 flex flex-wrap items-center justify-end gap-3">
                                 <button type="button" disabled={validation.status === 'invalid' || publishing} onClick={sendGuideToEvaluate}
                                     className="inline-flex h-9 items-center gap-2 border border-emerald-500 bg-emerald-500/10 px-3 text-xs text-emerald-200 disabled:opacity-40">
-                                    {publishing ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />} Publish and return to Evaluate
+                                    {publishing ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />} {embedded ? 'Save configuration' : 'Publish and return to Evaluate'}
                                 </button>
                             </div>
                         </section>
                     )}
                 </div>
+
+            {embedded && <footer className="sticky bottom-3 z-30 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-700 bg-slate-950/95 p-3 shadow-xl backdrop-blur">
+                <div className="min-w-0 flex-1" role="status" aria-live="polite">
+                    {operationBusy && <><p className="flex items-center gap-2 text-xs text-cyan-200"><Loader2 className="h-3.5 w-3.5 animate-spin" />{progress || 'Generating deployable YAML…'} <span className="text-slate-500">{elapsedSeconds}s</span></p>{elapsedSeconds >= 15 && <p className="mt-1 text-[10px] text-slate-400">Still working. The Guide source and cluster checks may take a moment.</p>}</>}
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                    <button type="button" disabled={!canGenerate || operationBusy} onClick={generate} className="rounded-lg border border-cyan-500/50 px-3 py-2 text-xs text-cyan-200 hover:bg-cyan-500/10 disabled:opacity-40">Generate YAML</button>
+
+
+                </div>
+            </footer>}
+            {embedded && planResult && <details className="rounded-lg border border-slate-800 p-3" open>
+                <summary className="cursor-pointer text-xs text-cyan-300">Generated YAML</summary>
+                <p className="mt-2 text-[10px] text-slate-500">Deployment and runtime checks happen when you start Evaluation.</p>
+                {(validation.errors || []).map((error) => <p key={error} className="mt-2 text-xs text-rose-300">{error}</p>)}
+                {(validation.warnings || []).map((warning) => <p key={warning} className="mt-2 text-xs text-amber-300">{warning}</p>)}
+                <textarea aria-label="Generated YAML" value={generatedYaml || planResult.plannedDeployment?.content || ''} onChange={(event) => setGeneratedYaml(event.target.value)} rows={12} spellCheck={false} className="mt-3 w-full rounded-lg border border-slate-700 bg-slate-950 p-3 font-mono text-[10px] text-slate-300 outline-none focus:border-cyan-500" />
+            </details>}
+            {embedded && planResult?.plannedDeployment?.content && <div className="flex justify-end gap-2">
+                <button type="button" disabled={validation.status === 'invalid' || publishing} onClick={() => sendGuideToEvaluate(false)} className="inline-flex h-9 items-center rounded-lg border border-slate-700 px-4 text-xs text-slate-200 hover:border-cyan-500/50 disabled:opacity-40">Save &amp; add another</button>
+                <button type="button" disabled={validation.status === 'invalid' || publishing} onClick={() => sendGuideToEvaluate(true)} className="inline-flex h-9 items-center gap-1 rounded-lg bg-cyan-400 px-4 text-xs font-semibold text-slate-950 hover:bg-cyan-300 disabled:opacity-40">
+                    {publishing ? <Loader2 className="h-4 w-4 animate-spin" /> : null}Next<ChevronRight className="h-3.5 w-3.5" />
+                </button>
+            </div>}
 
             <div className="flex justify-end border border-slate-800 bg-slate-900/40 px-4 py-3 text-xs text-slate-500">
                 <button onClick={() => onNavigate('optimization-evaluate')} className="inline-flex items-center gap-1 text-slate-400 hover:text-slate-200">

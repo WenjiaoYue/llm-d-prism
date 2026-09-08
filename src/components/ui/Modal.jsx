@@ -34,6 +34,7 @@ export function Modal({
     closeOnBackdrop = true,
     closeOnEscape = true,
     className,
+    inline = false,
     children,
 }) {
     useEffect(() => {
@@ -47,21 +48,21 @@ export function Modal({
 
     if (!isOpen) return null;
 
-    return createPortal(
-        <div className="fixed inset-0 z-[200] flex items-center justify-center p-4">
-            <div
+    const content = (
+        <div className={inline ? 'w-full' : 'fixed inset-0 z-[200] flex items-center justify-center p-4'}>
+            {!inline && <div
                 className="absolute inset-0 bg-slate-950/60 backdrop-blur-sm"
                 onClick={closeOnBackdrop ? onClose : undefined}
                 aria-hidden="true"
-            />
+            />}
             <div
-                role="dialog"
-                aria-modal="true"
+                role={inline ? undefined : 'dialog'}
+                aria-modal={inline ? undefined : 'true'}
                 aria-label={typeof title === 'string' ? title : undefined}
                 className={cn(
                     'relative w-full bg-theme-card border border-theme-border rounded-2xl shadow-2xl',
-                    'max-h-[85vh] flex flex-col',
-                    SIZES[size],
+                    inline ? 'min-h-[calc(100vh-8rem)]' : 'max-h-[85vh] flex flex-col',
+                    inline ? 'max-w-none' : SIZES[size],
                     className
                 )}
             >
@@ -86,14 +87,19 @@ export function Modal({
                         )}
                     </div>
                 )}
-                <div className="px-6 py-4 overflow-y-auto custom-scrollbar">{children}</div>
+                <div className={inline ? 'px-6 py-5' : 'px-6 py-4 overflow-y-auto custom-scrollbar'}>{children}</div>
                 {footer && (
                     <div className="flex items-center justify-end gap-2 px-6 py-4 border-t border-theme-border shrink-0">
                         {footer}
                     </div>
                 )}
             </div>
-        </div>,
+        </div>
+    );
+
+    if (inline) return content;
+    return createPortal(
+        content,
         document.body
     );
 }

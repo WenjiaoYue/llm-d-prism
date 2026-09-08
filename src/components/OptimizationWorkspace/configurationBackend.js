@@ -6,6 +6,8 @@
 //
 //     https://www.apache.org/licenses/LICENSE-2.0
 
+import { createResourceLoader } from '../../utils/resourceLoader';
+
 async function postConfiguration(operation, body) {
     const response = await fetch(`/api/v1/configurations/${operation}`, {
         method: 'POST',
@@ -37,12 +39,12 @@ export function saveConfiguration(deployableConfiguration, name) {
     });
 }
 
-export async function loadConfigurationCapabilities() {
+export const loadConfigurationCapabilities = createResourceLoader(async () => {
     const response = await fetch('/api/v1/configurations/capabilities');
     const payload = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(payload.detail || 'Unable to load deployment capabilities');
     return payload;
-}
+});
 
 export async function loadConfigurationArtifacts() {
     const response = await fetch('/api/v1/configurations/artifacts');

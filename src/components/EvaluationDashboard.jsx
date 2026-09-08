@@ -17,13 +17,12 @@ import {
     RotateCcw,
     Search,
     Server,
-    SlidersHorizontal,
     Square,
     Trash2,
     Upload,
     Workflow,
 } from "lucide-react";
-import { deleteConfigurationArtifact, loadConfigurationArtifacts, loadConfigurationCapabilities, renderConfiguration, saveConfiguration } from "./OptimizationWorkspace/configurationBackend";
+import { deleteConfigurationArtifact, loadConfigurationArtifacts, renderConfiguration, saveConfiguration } from "./OptimizationWorkspace/configurationBackend";
 import { loadGuideCatalog, planGuideDeployment } from "./OptimizationWorkspace/guidePlanningBackend";
 import { getDeploymentExecutions } from "./OptimizationWorkspace/remoteDeployBackend";
 import { MultiSelectDropdown } from "./common/MultiSelectDropdown";
@@ -32,23 +31,22 @@ import { ModuleHeader } from "./ui/ModuleHeader";
 import { ModulePage } from "./ui/ModulePage";
 import { returnedEvaluationArtifactIds } from "../utils/evaluationArtifactSelection";
 
-const terminalStatuses = new Set(["succeeded", "failed", "cancelled"]);
-const activeStatuses = new Set(["queued", "running", "rendering", "deploying", "benchmarking"]);
+const TERMINAL_EVALUATION_STATUSES = new Set(["succeeded", "failed", "cancelled"]);
+const ACTIVE_EVALUATION_STATUSES = new Set(["queued", "running", "rendering", "deploying", "benchmarking"]);
 const INTENT_KEY = "prism_evaluate_pending_intent";
 const PREFILL_KEY = "prism_evaluate_prefill_workloads";
 const ARTIFACT_KEY = "prism_evaluate_configuration_artifact";
 const inputClass = "mt-1 h-10 w-full rounded-lg border border-slate-700 bg-slate-950/80 px-3 text-xs text-slate-100 outline-none transition focus:border-cyan-400 focus:ring-2 focus:ring-cyan-500/10";
-// Defaults mirror the shared-prefix workload shape published alongside the tiered-prefix-cache
-// Guide's own CPU-offload benchmark reports (60 groups, 3K-token system prompt) -- a starting
-// point for any Guide, not something specific to that one provider.
+// Conservative defaults keep ad-hoc development evaluations short. Users can expand
+// the prompt set, token lengths, and rate stages for an intentional saturation run.
 const DEFAULT_SHARED_PREFIX_CONFIG = {
-    num_groups: 60,
-    num_prompts_per_group: 5,
-    system_prompt_len: 3000,
-    question_len: 256,
-    output_len: 256,
+    num_groups: 12,
+    num_prompts_per_group: 2,
+    system_prompt_len: 1024,
+    question_len: 128,
+    output_len: 128,
     enable_multi_turn_chat: false,
-    interval: 60,
+    interval: 10,
 };
 const defaultRuntime = {
     http_proxy: "http://proxy.ims.intel.com:911",
@@ -71,12 +69,12 @@ data:
         min: 256
         max: 512
         mean: 384
-        total_count: 100
+        total_count: 20
     output_distribution:
         min: 10
         max: 100
         mean: 50
-        total_count: 100
+        total_count: 20
 report:
     request_lifecycle:
         summary: true
@@ -274,10 +272,10 @@ function ProgressRail({ cases = [], status }) {
         <div className="mt-3 grid grid-cols-4 gap-1.5">
             {stages.map((stage, index) => (
                 <div key={stage} className="relative">
-                    <div className={`relative h-1.5 overflow-hidden rounded-full ${index < activeStage || activeStage === stages.length ? "bg-gradient-to-r from-cyan-500 to-sky-300 shadow-[0_0_8px_rgba(34,211,238,.45)]" : index === activeStage && activeStatuses.has(status) ? "bg-cyan-950 ring-1 ring-cyan-500/50" : "bg-slate-800"}`}>
-                        {index === activeStage && activeStatuses.has(status) && <span className="absolute inset-0 animate-pulse bg-gradient-to-r from-cyan-500/20 via-cyan-300 to-cyan-500/20 shadow-[0_0_12px_rgba(34,211,238,.7)]" />}
+                    <div className={`relative h-1.5 overflow-hidden rounded-full ${index < activeStage || activeStage === stages.length ? "bg-gradient-to-r from-cyan-500 to-sky-300 shadow-[0_0_8px_rgba(34,211,238,.45)]" : index === activeStage && ACTIVE_EVALUATION_STATUSES.has(status) ? "bg-cyan-950 ring-1 ring-cyan-500/50" : "bg-slate-800"}`}>
+                        {index === activeStage && ACTIVE_EVALUATION_STATUSES.has(status) && <span className="absolute inset-0 animate-pulse bg-gradient-to-r from-cyan-500/20 via-cyan-300 to-cyan-500/20 shadow-[0_0_12px_rgba(34,211,238,.7)]" />}
                     </div>
-                    <p className={`mt-1.5 text-[8px] font-semibold uppercase tracking-[0.12em] ${index === activeStage && activeStatuses.has(status) ? "text-cyan-300" : index < activeStage || activeStage === stages.length ? "text-slate-400" : "text-slate-700"}`}>{stage}</p>
+                    <p className={`mt-1.5 text-[8px] font-semibold uppercase tracking-[0.12em] ${index === activeStage && ACTIVE_EVALUATION_STATUSES.has(status) ? "text-cyan-300" : index < activeStage || activeStage === stages.length ? "text-slate-400" : "text-slate-700"}`}>{stage}</p>
                 </div>
             ))}
         </div>
@@ -288,7 +286,7 @@ function TaskCard({ task, onOpen, onAction }) {
     const isWorkflow = task.kind === "workflow";
     const cases = task.cases || [];
     const deploymentCases = cases.filter((item) => item.kind !== "baseline");
-    const finishedDeployments = deploymentCases.filter((item) => terminalStatuses.has(item.status)).length;
+    const finishedDeployments = deploymentCases.filter((item) => TERMINAL_EVALUATION_STATUSES.has(item.status)).length;
     const configCount = isWorkflow ? Math.max(1, Object.keys(task.configuration_artifacts || {}).length) : 1;
     const configurations = deploymentCases.map(caseDetails);
     const guides = [...new Set(configurations.map((item) => item.guide))].join(", ") || "—";
@@ -301,8 +299,8 @@ function TaskCard({ task, onOpen, onAction }) {
     ].filter(Boolean));
     const modelApis = (task.readyDeployments || []).filter((item) => executionIds.has(item.execution_id));
     return (
-        <article role={isWorkflow ? "button" : undefined} tabIndex={isWorkflow ? 0 : undefined} onClick={isWorkflow ? onOpen : undefined} onKeyDown={isWorkflow ? (event) => { if (event.key === "Enter" || event.key === " ") onOpen(); } : undefined} className={`relative overflow-hidden rounded-lg border p-4 shadow-sm transition-colors ${isWorkflow ? "cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500/50" : ""} ${activeStatuses.has(task.status) ? "border-cyan-500/40 bg-cyan-950/10" : "border-slate-800 bg-slate-900 hover:border-slate-700 hover:bg-slate-800/50"}`}>
-            {activeStatuses.has(task.status) && <div className="pointer-events-none absolute inset-y-0 right-0 w-2/3 bg-[radial-gradient(ellipse_at_right,rgba(34,211,238,.10),transparent_65%)]" />}
+        <article role={isWorkflow ? "button" : undefined} tabIndex={isWorkflow ? 0 : undefined} onClick={isWorkflow ? onOpen : undefined} onKeyDown={isWorkflow ? (event) => { if (event.key === "Enter" || event.key === " ") onOpen(); } : undefined} className={`relative overflow-hidden rounded-lg border p-4 shadow-sm transition-colors ${isWorkflow ? "cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500/50" : ""} ${ACTIVE_EVALUATION_STATUSES.has(task.status) ? "border-cyan-500/40 bg-cyan-950/10" : "border-slate-800 bg-slate-900 hover:border-slate-700 hover:bg-slate-800/50"}`}>
+            {ACTIVE_EVALUATION_STATUSES.has(task.status) && <div className="pointer-events-none absolute inset-y-0 right-0 w-2/3 bg-[radial-gradient(ellipse_at_right,rgba(34,211,238,.10),transparent_65%)]" />}
             <div className="relative z-10 flex min-w-0 flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
                 <div className="min-w-0 max-w-full flex-[1.35] overflow-hidden">
                     <div className="flex flex-wrap items-center gap-2"><h3 className="min-w-0 flex-1 truncate text-sm font-semibold text-slate-100">{task.name || task.model || (isWorkflow ? `Evaluation ${task.id.slice(0, 8)}` : "Endpoint benchmark")}</h3><span className={`rounded-full border px-2 py-0.5 text-[9px] font-semibold uppercase tracking-wide ${tone(task.status)}`}>{task.status}</span><span className="whitespace-nowrap text-[10px] text-slate-500"><span className="text-slate-600">Created</span> · {formatTime(task.created_at)}</span></div>
@@ -322,8 +320,8 @@ function TaskCard({ task, onOpen, onAction }) {
                     {isWorkflow && <button type="button" onClick={onOpen} className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950/50 px-2.5 text-[10px] text-slate-300 hover:border-cyan-500/40 hover:text-cyan-200">Details <ChevronRight className="h-3.5 w-3.5" /></button>}
                     <div className="flex gap-1">
                     {isWorkflow && ["failed", "cancelled"].includes(task.status) && <button title="Retry" onClick={() => onAction(task, "retry")} className="rounded-lg border border-slate-700 p-1.5 text-slate-400 hover:text-emerald-300"><RotateCcw className="h-3.5 w-3.5" /></button>}
-                    {!terminalStatuses.has(task.status) && <button title="Cancel" onClick={() => onAction(task, "cancel")} className="rounded-lg border border-slate-700 p-1.5 text-slate-400 hover:text-amber-300"><Square className="h-3.5 w-3.5" /></button>}
-                    {terminalStatuses.has(task.status) && <button title="Delete" onClick={() => onAction(task, "delete")} className="rounded-lg border border-slate-700 p-1.5 text-slate-400 hover:text-rose-300"><Trash2 className="h-3.5 w-3.5" /></button>}
+                    {!TERMINAL_EVALUATION_STATUSES.has(task.status) && <button title="Cancel" onClick={() => onAction(task, "cancel")} className="rounded-lg border border-slate-700 p-1.5 text-slate-400 hover:text-amber-300"><Square className="h-3.5 w-3.5" /></button>}
+                    {TERMINAL_EVALUATION_STATUSES.has(task.status) && <button title="Delete" onClick={() => onAction(task, "delete")} className="rounded-lg border border-slate-700 p-1.5 text-slate-400 hover:text-rose-300"><Trash2 className="h-3.5 w-3.5" /></button>}
                 </div>
                 </div>
             </div>
@@ -345,7 +343,7 @@ function ComparisonPlan({ guides, selectedGuides, selectedArtifacts, parameters,
                 const editing = editingGuide === guide.id;
                 const isPd = guide.id === "pd-disaggregation";
                 return <div key={guide.id} className={`rounded border p-2.5 ${selected ? "border-cyan-500/40 bg-cyan-500/10" : "border-slate-800"}`}>
-                    <div className="flex items-start gap-2"><input type="checkbox" disabled={selectedArtifacts.length !== 1} checked={selected} onChange={() => onToggleGuide(guide.id)} className="mt-0.5 accent-cyan-400" /><button type="button" disabled={selectedArtifacts.length !== 1} onClick={() => onToggleGuide(guide.id)} className="min-w-0 flex-1 text-left disabled:opacity-50"><span className="block text-[11px] font-semibold text-slate-200">{guide.label || guide.id}</span><span className="mt-0.5 block text-[9px] text-slate-500">Official Guide deployment; customize topology and key vLLM limits.</span></button><button type="button" title={editing ? "Close common parameters" : "Edit common parameters"} aria-label={`${editing ? "Close" : "Edit"} ${guide.label || guide.id} common parameters`} disabled={selectedArtifacts.length !== 1} onClick={() => onEditGuide(editing ? "" : guide.id)} className={`shrink-0 rounded border p-1.5 disabled:opacity-40 ${editing ? "border-cyan-400 bg-cyan-500/15 text-cyan-200" : "border-slate-700 text-slate-400 hover:border-cyan-500/40 hover:text-cyan-300"}`}><SlidersHorizontal className="h-3.5 w-3.5" /></button></div>
+                    <div className="flex items-start gap-2"><input type="checkbox" disabled={selectedArtifacts.length !== 1} checked={selected} onChange={() => onToggleGuide(guide.id)} className="mt-0.5 accent-cyan-400" /><button type="button" disabled={selectedArtifacts.length !== 1} onClick={() => onToggleGuide(guide.id)} className="min-w-0 flex-1 text-left disabled:opacity-50"><span className="block text-[11px] font-semibold text-slate-200">{guide.label || guide.id}</span><span className="mt-0.5 block text-[9px] text-slate-500">Official Guide deployment; customize topology and key vLLM limits.</span></button><button type="button" disabled={selectedArtifacts.length !== 1} onClick={() => onEditGuide(editing ? "" : guide.id)} className="shrink-0 border border-slate-700 px-2 py-1 text-[9px] text-cyan-300 disabled:opacity-40">{editing ? "Done" : "Edit parameters"}</button></div>
                     {editing && <div className="mt-3 grid gap-2 border-t border-slate-800 pt-3 sm:grid-cols-2">
                         {isPd && <>{field(guide.id, "prefillReplicas", prefill.replicaCount || 1, "Prefill replicas")}{field(guide.id, "prefillTensorParallelSize", prefill.tensorParallelSize || decode.tensorParallelSize || 1, "Prefill TP")}</>}
                         {field(guide.id, "replicas", decode.replicaCount || 1, isPd ? "Decode replicas" : "Replicas")}
@@ -379,10 +377,10 @@ export default function EvaluationDashboard({ onNavigate }) {
     const wizardNextRef = useRef(null);
     const [mode, setMode] = useState("deploy");
     const [name, setName] = useState("Evaluation");
-    const [benchmark, setBenchmark] = useState({ harness: "inference-perf", workload: "sanity_random.yaml", parallelism: 1, wait_timeout_seconds: 7200 });
+    const [benchmark, setBenchmark] = useState({ harness: "inference-perf", workload: "sanity_random.yaml", parallelism: 1, wait_timeout_seconds: 1800 });
     const [suiteProfileId, setSuiteProfileId] = useState("custom");
     const [suiteScenarioIds, setSuiteScenarioIds] = useState([]);
-    const [suiteDefaults, setSuiteDefaults] = useState({ isl: 256, osl: 128, concurrency: 1, requests: 32 });
+    const [suiteDefaults, setSuiteDefaults] = useState({ isl: 256, osl: 128, concurrency: 1, requests: 16 });
     const [comparisonCatalog, setComparisonCatalog] = useState(null);
     const [comparisonGuides, setComparisonGuides] = useState([]);
     const [comparisonParameters, setComparisonParameters] = useState({});
@@ -416,15 +414,8 @@ export default function EvaluationDashboard({ onNavigate }) {
     const selectedClusterSessions = [...new Set(selectedArtifactObjects.map((artifact) => artifact.deployable_configuration?.provenance?.cluster_ref?.session_id).filter(Boolean))];
     const selectedClusterNames = [...new Set(selectedArtifactObjects.map((artifact) => artifactDetails(artifact).cluster).filter(Boolean))];
     const selectedGuides = [...new Set(selectedArtifactObjects.map((artifact) => artifact.deployable_configuration?.provider_ref).filter(Boolean))];
-    // Driven by the provider's `supports_kubernetes_service_baseline` flag from the shared
-    // backend capability registry rather than a hardcoded guide id, so any provider that
-    // exposes a same-pod baseline endpoint gets this automatically.
-    const supportsKubernetesServiceBaseline = (providerRef) => Boolean(
-        (comparisonCatalog?.guides || []).find((guide) => guide.id === providerRef)
-            ?.deploymentCapability?.supports_kubernetes_service_baseline
-    );
     const needsKubernetesServiceComparison = selectedGuides.length === 1
-        && supportsKubernetesServiceBaseline(selectedGuides[0]);
+        && selectedGuides[0] === 'precise-prefix-cache-routing';
     const comparisonGuideOptions = (comparisonCatalog?.guides || []).filter((guide) => (
         guide.deploymentCapability && !selectedGuides.includes(guide.id)
     ));
@@ -458,18 +449,7 @@ export default function EvaluationDashboard({ onNavigate }) {
     };
 
     useEffect(() => {
-        Promise.all([loadGuideCatalog(), loadConfigurationCapabilities()])
-            .then(([catalog, capabilities]) => {
-                const providers = new Map((capabilities.providers || []).map((provider) => [provider.id, provider]));
-                setComparisonCatalog({
-                    ...catalog,
-                    guides: (catalog.guides || []).map((guide) => ({
-                        ...guide,
-                        deploymentCapability: providers.get(guide.id) || null,
-                    })),
-                });
-            })
-            .catch((nextError) => setError(nextError.message));
+        loadGuideCatalog().then(setComparisonCatalog).catch((nextError) => setError(nextError.message));
     }, []);
 
     // Configuration publishes immutable artifacts, then returns here so the user can review
@@ -516,7 +496,7 @@ export default function EvaluationDashboard({ onNavigate }) {
         loadAll({ quiet: true });
     }, []);
     useEffect(() => {
-        if (![...runs, ...benchmarkRuns].some((run) => !terminalStatuses.has(run.status))) return undefined;
+        if (![...runs, ...benchmarkRuns].some((run) => !TERMINAL_EVALUATION_STATUSES.has(run.status))) return undefined;
         const timer = window.setInterval(() => loadAll({ quiet: true }), 5000);
         return () => window.clearInterval(timer);
     }, [runs, benchmarkRuns]);
@@ -532,13 +512,13 @@ export default function EvaluationDashboard({ onNavigate }) {
     }, [runs, benchmarkRuns, readyDeployments]);
     const summary = useMemo(() => ({
         total: tasks.length,
-        active: tasks.filter((task) => activeStatuses.has(task.status)).length,
+        active: tasks.filter((task) => ACTIVE_EVALUATION_STATUSES.has(task.status)).length,
         succeeded: tasks.filter((task) => task.status === "succeeded").length,
         comparisons: runs.filter((task) => Object.keys(task.configuration_artifacts || {}).length > 1).length,
     }), [tasks, runs]);
     const statusCounts = useMemo(() => ({
         succeeded: tasks.filter((task) => task.status === "succeeded").length,
-        running: tasks.filter((task) => activeStatuses.has(task.status) && task.status !== "queued").length,
+        running: tasks.filter((task) => ACTIVE_EVALUATION_STATUSES.has(task.status) && task.status !== "queued").length,
         queued: tasks.filter((task) => task.status === "queued").length,
         failed: tasks.filter((task) => task.status === "failed").length,
         cancelled: tasks.filter((task) => task.status === "cancelled").length,
@@ -551,7 +531,7 @@ export default function EvaluationDashboard({ onNavigate }) {
     const filteredTasks = useMemo(() => {
         const query = searchInput.trim().toLowerCase();
         return tasks.filter((task) => {
-            const normalizedStatus = activeStatuses.has(task.status) ? "running" : task.status;
+            const normalizedStatus = ACTIVE_EVALUATION_STATUSES.has(task.status) ? "running" : task.status;
             const taskMode = task.kind === "workflow" ? "Deploy + benchmark" : "Existing endpoint";
             if (statusFilter && normalizedStatus !== statusFilter) return false;
             if (modeFilters.size && !modeFilters.has(taskMode)) return false;
@@ -781,7 +761,7 @@ export default function EvaluationDashboard({ onNavigate }) {
                     setArtifacts((current) => [...comparisonArtifacts, ...current]);
                     setSelectedArtifacts(evaluationArtifactIds);
                 }
-                const createdWorkflow = await api("/api/v1/evaluate/evaluations", {
+                await api("/api/v1/evaluate/evaluations", {
                     method: "POST",
                     body: JSON.stringify({
                         name,
@@ -789,7 +769,7 @@ export default function EvaluationDashboard({ onNavigate }) {
                         runtime: defaultRuntime,
                         compare_configurations: true,
                         benchmark_plans: evaluationArtifactIds.map((artifactId, index) => {
-                            const requiresKubernetesService = supportsKubernetesServiceBaseline(evaluationArtifacts[index]?.deployable_configuration?.provider_ref);
+                            const requiresKubernetesService = evaluationArtifacts[index]?.deployable_configuration?.provider_ref === "precise-prefix-cache-routing";
                             const baselineTypes = [
                                 ...(requiresKubernetesService ? ["kubernetes-service"] : []),
                                 ...(includeRawVllm ? ["direct-vllm"] : []),
@@ -821,7 +801,6 @@ export default function EvaluationDashboard({ onNavigate }) {
                         }); }),
                     }),
                 });
-                setRuns((current) => [createdWorkflow, ...current.filter((item) => item.id !== createdWorkflow.id)]);
             } else {
                 let resolvedTargetId = targetId;
                 if (endpointSource === "url") {
@@ -837,7 +816,7 @@ export default function EvaluationDashboard({ onNavigate }) {
                     resolvedTargetId = match.execution_id;
                 }
                 if (!resolvedTargetId) throw new Error("Select an available endpoint or enter its URL.");
-                const createdBenchmark = await api("/api/v1/evaluate/runs", {
+                await api("/api/v1/evaluate/runs", {
                     method: "POST",
                     body: JSON.stringify({
                         deployment_execution_id: resolvedTargetId,
@@ -851,12 +830,10 @@ export default function EvaluationDashboard({ onNavigate }) {
                         workload_yaml: !matrixPoints.length && !sharedPrefixPayload ? normalizedWorkloadYaml : null,
                     }),
                 });
-                setBenchmarkRuns((current) => [createdBenchmark, ...current.filter((item) => item.id !== createdBenchmark.id)]);
             }
             setIsNewTaskOpen(false);
             setSelectedArtifacts([]);
-            setTaskPage(1);
-            loadAll({ quiet: true });
+            await loadAll();
         } catch (nextError) {
             setError(nextError.message);
         } finally {
@@ -914,7 +891,6 @@ export default function EvaluationDashboard({ onNavigate }) {
                     {mode === "deploy" ? <section className="space-y-3">
                         <div className="flex items-center justify-between border-b border-slate-800"><div className="flex gap-1"><button onClick={() => setConfigurationTab("select")} className={`border-b-2 px-3 py-2 text-[10px] font-semibold uppercase tracking-wide ${configurationTab === "select" ? "border-cyan-400 text-cyan-200" : "border-transparent text-slate-500"}`}>Select</button><button onClick={() => setConfigurationTab("yaml")} disabled={!inspectedArtifactId} className={`border-b-2 px-3 py-2 text-[10px] font-semibold uppercase tracking-wide disabled:opacity-30 ${configurationTab === "yaml" ? "border-cyan-400 text-cyan-200" : "border-transparent text-slate-500"}`}>YAML</button></div><button onClick={goToConfiguration} className="inline-flex items-center gap-1 rounded-lg border border-cyan-500/30 px-3 py-1.5 text-[10px] text-cyan-200"><Plus className="h-3 w-3" />Create configuration</button></div>
                         {configurationTab === "select" ? <><div><h3 className="text-sm font-semibold">Deployment configurations</h3><p className="mt-1 text-[10px] text-slate-500">Each card identifies the artifact, deployment variant, topology, and cluster without opening the YAML.</p></div><div className="max-h-64 space-y-2 overflow-y-auto pr-1">{visibleArtifacts.length ? visibleArtifacts.map((artifact) => { const details = artifactDetails(artifact); const selected = selectedArtifacts.includes(artifact.artifact_id); return <div key={artifact.artifact_id} className={`flex items-center gap-2 rounded-xl border p-2.5 ${selected ? "border-cyan-400/50 bg-cyan-400/[0.08]" : "border-slate-800 bg-slate-900/30"}`}><button type="button" onClick={() => toggleArtifact(artifact.artifact_id)} className="flex min-w-0 flex-1 items-center gap-3 text-left"><span className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-md border ${selected ? "border-cyan-400 bg-cyan-400 text-slate-950" : "border-slate-600"}`}>{selected && <CheckCircle2 className="h-3.5 w-3.5" />}</span><span className="min-w-0 flex-1"><span className="block truncate font-mono text-[10px] font-semibold text-cyan-200" title={details.name}>{details.name}</span><span className="mt-1 flex flex-wrap items-center gap-1.5 text-[9px]"><span className="rounded border border-slate-700 px-1.5 py-0.5 text-slate-300">{details.guide}</span>{details.variant && <span className="rounded border border-violet-500/30 bg-violet-500/10 px-1.5 py-0.5 font-mono text-violet-200">{details.variant}</span>}<span className="rounded border border-slate-800 px-1.5 py-0.5 text-slate-400">{details.topology}</span></span><span className="mt-1 block truncate text-[9px] text-slate-600">{details.model} · cluster {details.cluster}</span></span></button><button onClick={() => inspectArtifact(artifact.artifact_id)} className="inline-flex items-center gap-1 rounded-lg border border-slate-700 px-2 py-1.5 text-[9px] text-slate-400 hover:text-cyan-200"><Code2 className="h-3 w-3" />View YAML</button><button title="Delete saved YAML" onClick={() => deleteArtifact(artifact.artifact_id)} className="rounded-lg border border-red-500/25 p-1.5 text-red-300 hover:bg-red-500/10"><Trash2 className="h-3 w-3" /></button></div>; }) : <div className="rounded-xl border border-dashed border-slate-700 p-6 text-center text-xs text-slate-500">No selected or successfully deployed configurations. Create one to continue.</div>}</div>{selectedArtifacts.length > 0 && <div className={`flex items-center gap-2 rounded-lg border px-3 py-2 text-[10px] ${selectedClusterSessions.length === 1 ? "border-emerald-500/25 bg-emerald-500/[0.06] text-emerald-200" : "border-amber-500/25 bg-amber-500/[0.06] text-amber-200"}`}><Server className="h-3.5 w-3.5" />Deploy target: {selectedClusterNames.join(", ") || "No bound cluster"}{selectedClusterSessions.length > 1 && " · configurations must use the same cluster"}</div>}</> : <div className="space-y-3"><div className="flex flex-wrap items-center justify-between gap-2"><div><h3 className="text-sm font-semibold">Configuration manifest</h3><p className="mt-1 text-[10px] text-slate-500">Edit the manifest and save it as a new immutable Configuration. The original remains unchanged.</p></div><div className="flex gap-2"><label className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-slate-700 px-2 py-1.5 text-[9px] text-slate-400"><Upload className="h-3 w-3" />Load YAML<input type="file" accept=".yaml,.yml,text/yaml" className="hidden" onChange={(event) => { const file = event.target.files?.[0]; if (file) file.text().then(setYamlText); }} /></label><button onClick={saveYamlVariant} disabled={yamlSaving || yamlLoading || !yamlText.trim()} className="rounded-lg bg-cyan-400 px-3 py-1.5 text-[9px] font-semibold text-slate-950 disabled:opacity-40">{yamlSaving ? "Saving…" : "Save as new configuration"}</button></div></div>{yamlLoading ? <div className="h-56 animate-pulse rounded-xl bg-slate-900/60" /> : <textarea value={yamlText} onChange={(event) => setYamlText(event.target.value)} spellCheck={false} className="h-64 w-full resize-y rounded-xl border border-slate-700 bg-black/30 p-3 font-mono text-[10px] leading-5 text-slate-300 outline-none focus:border-cyan-500" />}</div>}
-                        <ComparisonPlan guides={comparisonGuideOptions} selectedGuides={comparisonGuides} selectedArtifacts={selectedArtifactObjects} parameters={comparisonParameters} editingGuide={editingComparisonGuide} includeRawVllm={includeRawVllm} needsKubernetesServiceComparison={needsKubernetesServiceComparison} onToggleGuide={toggleComparisonGuide} onEditGuide={setEditingComparisonGuide} onUpdateParameter={updateComparisonParameter} onToggleRawVllm={() => setIncludeRawVllm((current) => !current)} />
                     </section> : <section className="space-y-3"><div className="flex gap-1 rounded-lg border border-slate-800 bg-slate-900/40 p-1"><button onClick={() => setEndpointSource("discovered")} className={`flex-1 rounded-md px-3 py-2 text-[10px] ${endpointSource === "discovered" ? "bg-slate-700 text-slate-100" : "text-slate-500"}`}>Deployed services</button><button onClick={() => setEndpointSource("url")} className={`flex-1 rounded-md px-3 py-2 text-[10px] ${endpointSource === "url" ? "bg-slate-700 text-slate-100" : "text-slate-500"}`}>Enter URL</button></div>{endpointSource === "discovered" ? <label className="text-[11px] font-medium uppercase tracking-wide text-slate-400">Ready endpoint<select className={inputClass} value={targetId} onChange={(event) => setTargetId(event.target.value)}><option value="">Select an existing service</option>{readyDeployments.map((item) => <option key={item.execution_id} value={item.execution_id}>{item.model} · {item.namespace || "default"} · {item.forwarded_endpoint || item.endpoint}</option>)}</select></label> : <div><label className="text-[11px] font-medium uppercase tracking-wide text-slate-400">Endpoint URL<input type="url" placeholder="http://model-service.example:8000" className={inputClass} value={customEndpoint} onChange={(event) => setCustomEndpoint(event.target.value)} /></label><p className="mt-2 flex items-start gap-1.5 text-[10px] leading-4 text-amber-300"><Info className="mt-0.5 h-3 w-3 shrink-0" />The current API can run URLs already linked to a discovered deployment. Arbitrary external URLs require later backend approval; this UI will validate and explain instead of silently failing.</p></div>}</section>}
                     </>}
 
@@ -996,6 +972,7 @@ export default function EvaluationDashboard({ onNavigate }) {
                                 </div>
                             </div>}
                         </div>
+                        {mode === "deploy" && <ComparisonPlan guides={comparisonGuideOptions} selectedGuides={comparisonGuides} selectedArtifacts={selectedArtifactObjects} parameters={comparisonParameters} editingGuide={editingComparisonGuide} includeRawVllm={includeRawVllm} needsKubernetesServiceComparison={needsKubernetesServiceComparison} onToggleGuide={toggleComparisonGuide} onEditGuide={setEditingComparisonGuide} onUpdateParameter={updateComparisonParameter} onToggleRawVllm={() => setIncludeRawVllm((current) => !current)} />}
                         {mode === "deploy" && <label className={`mt-3 flex cursor-pointer items-start gap-3 rounded-xl border p-3 ${preserveDeployment ? "border-cyan-400/40 bg-cyan-400/[0.07]" : "border-slate-800 bg-slate-950/40"}`}><input type="checkbox" checked={preserveDeployment} onChange={(event) => setPreserveDeployment(event.target.checked)} className="mt-0.5 accent-cyan-400" /><span><span className="block text-xs font-semibold text-slate-200">Keep deployment namespace after evaluation</span><span className="mt-1 block text-[10px] leading-4 text-slate-500">Preserve the generated namespace and ready endpoint for Monitoring. Cleanup must be performed manually later.</span></span></label>}
                     </section>}
 

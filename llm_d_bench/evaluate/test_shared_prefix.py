@@ -120,12 +120,107 @@ def test_rate_stage_comparison_computes_geometric_mean_and_suite_normalized_thro
     assert statistics["geometric_mean_ratio_p99"]["ttft_ms"] == pytest.approx(0.5)
     assert statistics["suite_normalized_throughput_ratio"] == pytest.approx(2.0)
     assert statistics["rows"][0]["rate"] == 1.0
+    assert statistics["rows"][0]["guide"]["throughput_tps"] == 200.0
+    assert statistics["rows"][0]["baseline"]["throughput_tps"] == 100.0
+    assert statistics["rows"][0]["guide"]["ttft_ms"] == 500.0
+    assert statistics["rows"][0]["baseline"]["ttft_ms"] == 1000.0
+    assert statistics["rows"][0]["guide_p90"]["ttft_ms"] == 550.0
+    assert statistics["rows"][0]["baseline_p90"]["ttft_ms"] == 1100.0
+    assert statistics["rows"][0]["guide_p90"]["request_latency_ms"] == 1650.0
+    assert statistics["rows"][0]["baseline_p90"]["request_latency_ms"] == 1650.0
     assert statistics["rows"][1]["rate"] == 2.0
 
 
 def test_rate_stage_comparison_returns_none_without_both_sides():
     assert router._rate_stage_comparison([], [{"rate": 1.0, "metrics": {}}]) is None
     assert router._rate_stage_comparison([{"rate": 1.0, "metrics": {}}], []) is None
+
+
+def test_capacity_metrics_find_stable_goodput_violation_and_saturation():
+    record = {
+        "sla_targets": {"ttft_ms": 500, "ttft_percentile": "p99", "success_rate_min_percent": 99},
+        "metrics": {},
+        "rate_stage_results": [
+            {"rate": 10, "metrics": {"throughput_rps": 9.8, "success_rate": 100, "latency_distributions": {"ttft": {"p99_ms": 400}}}},
+            {"rate": 20, "metrics": {"throughput_rps": 19.4, "success_rate": 99.5, "latency_distributions": {"ttft": {"p99_ms": 450}}}},
+            {"rate": 30, "metrics": {"throughput_rps": 24, "success_rate": 96, "latency_distributions": {"ttft": {"p99_ms": 900}}}},
+        ],
+    }
+
+    assert router._apply_capacity_metrics(record) is True
+    assert record["metrics"]["maximum_stable_qps"] == 20
+    assert record["metrics"]["slo_goodput_rps"] == 19.4
+    assert record["metrics"]["slo_violation_point"] == 30
+    assert record["metrics"]["saturation_point"] == 30
+
+
+def test_rate_stage_observability_is_aligned_and_added_to_stage_metrics():
+    record = {"rate_stage_results": [
+        {"rate": 10, "duration": 10, "metrics": {}},
+        {"rate": 20, "duration": 10, "metrics": {}},
+    ]}
+    observability = {
+        "window": {"start": "2026-09-02T00:00:00Z", "end": "2026-09-02T00:00:20Z"},
+        "series": [
+            {"timestamp": "2026-09-02T00:00:05Z", "queue_depth": 0, "running_requests": 2},
+            {"timestamp": "2026-09-02T00:00:15Z", "queue_depth": 4, "running_requests": 6},
+        ],
+    }
+    router._attach_rate_stage_observability(record, observability)
+    assert record["rate_stage_results"][0]["metrics"]["queue_depth"] == 0
+    assert record["rate_stage_results"][1]["metrics"]["queue_depth"] == 4
+    assert record["rate_stage_results"][1]["observability"]["summary"]["running_requests"]["p99"] == 6
+
+
+def test_legacy_rate_stage_report_requires_refresh():
+    legacy = {
+        "comparisons": [{
+            "rate_stage_statistics": {"rows": [{"rate": 1.0, "ratio": {"ttft_ms": 0.5}}]},
+        }],
+    }
+    current = {
+        "comparisons": [{
+            "guide_configuration": {"guide": "tiered-prefix-cache"},
+            "baseline_configuration": {"guide_variant": "base"},
+            "parity": {"valid": True, "checks": {}},
+            "mechanism_delta_percent": {},
+            "rate_stage_statistics": {"rows": [{"rate": 1.0, "guide": {}, "baseline": {}}]},
+        }],
+    }
+
+    assert router._comparison_report_needs_refresh(legacy) is True
+    assert router._comparison_report_needs_refresh(current) is False
+
+
+def test_comparison_parity_requires_same_workload_runtime_and_accelerator_budget():
+    common = {
+        "model": "Qwen/Qwen3-32B", "runtime": "vllm", "accelerator": "xpu",
+        "replicas": 2, "tensor_parallel_size": 4, "benchmark": {"workload": "shared-prefix"},
+    }
+    assert router._comparison_parity(common, dict(common))["valid"] is True
+
+    unequal = {**common, "replicas": 1}
+    result = router._comparison_parity(common, unequal)
+    assert result["valid"] is False
+    assert result["checks"]["accelerator_count"] is False
+
+
+def test_tiered_mechanism_uses_runtime_cache_capacity_for_working_set_ratios():
+    record = {
+        "configuration": {"guide": "tiered-prefix-cache", "guideVariant": "native-cpu"},
+        "benchmark": {"shared_prefix": {"num_groups": 4, "system_prompt_len": 1000}},
+        "metrics": {"observability": {"cache_config": {
+            "hbm_capacity_tokens": 2000,
+            "effective_capacity_tokens": 5000,
+        }}},
+    }
+
+    assert router._apply_guide_mechanism_metrics(record) is True
+    mechanism = record["metrics"]["mechanism_metrics"]
+    assert mechanism["working_set_hbm_ratio"] == 2.0
+    assert mechanism["working_set_effective_capacity_ratio"] == 0.8
+    assert mechanism["hbm_capacity"]["status"] == "runtime reported"
+    assert record["metrics"]["evidence_contract"]["hbm_capacity"]["value"]["value"] == 2000
 
 
 def test_evaluate_run_request_defaults_to_no_shared_prefix():

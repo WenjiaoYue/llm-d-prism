@@ -44,6 +44,8 @@ class OptimizedBaselineGuidePolicy:
     model_deployment_name: str
     endpoint_service_name: str
     endpoint_service_port: int
+    baseline_service_name: str
+    baseline_service_port: int
     model_token_file: Path | None = None
     rendered_overlay_root: Path = Path()
     proxy_environment: dict[str, str] = field(default_factory=dict)
@@ -151,11 +153,7 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
         """Install the routed data plane before an exact published manifest is applied."""
         namespace = self._namespace(execution_context)
         profile = artifact.deployment_contract.get("routerProfile", "optimized-baseline")
-        values = (
-            self._policy.neutral_router_values_path
-            if profile in {"router-neutral", "router-round-robin"}
-            else self._policy.router_values_path
-        )
+        values = self._router_values_for_profile(profile, Path(artifact.manifest_ref or "").resolve())
         command = [
             "helm", "upgrade", "--install", self._policy.router_release_name,
             self._policy.router_chart, "--namespace", namespace,
@@ -210,7 +208,10 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
                 "--values",
                 str(self._policy.router_base_values_path),
                 "--values",
-                str(self._policy.router_values_path),
+                str(self._router_values_for_profile(
+                    artifact.deployment_contract.get("routerProfile", "optimized-baseline"),
+                    rendered_overlay,
+                )),
             ],
             ["kubectl", "apply", "--namespace", namespace, "--kustomize", str(rendered_overlay)],
         ]
@@ -223,6 +224,46 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
         if callable(take_evidence_refs):
             execution["evidence_refs"] = take_evidence_refs()
         return execution
+
+    def _router_values_for_profile(self, profile: str, rendered_overlay: Path) -> Path:
+        """Resolve full/neutral/ablation EPP policy values without mutating the upstream Guide."""
+        if profile in {"router-neutral", "router-round-robin"}:
+            return self._policy.neutral_router_values_path
+        if profile == "optimized-baseline":
+            return self._policy.router_values_path
+        if profile not in {"load-only", "affinity-only"}:
+            raise ValueError(f"unsupported optimized-baseline router profile: {profile}")
+        if not rendered_overlay.is_dir() or not rendered_overlay.is_relative_to(self._policy.rendered_overlay_root.resolve()):
+            raise ValueError("router ablation values must be generated inside the rendered deployment overlay")
+        values = yaml.safe_load(self._policy.router_values_path.read_text(encoding="utf-8"))
+        epp = ((values or {}).get("router") or {}).get("epp") or {}
+        custom = epp.get("pluginsCustomConfig") or {}
+        config_name = epp.get("pluginsConfigFile")
+        if not config_name or not isinstance(custom.get(config_name), str):
+            raise ValueError("optimized-baseline router values do not contain the configured EPP plugin document")
+        plugin_document = yaml.safe_load(custom[config_name])
+        plugins = plugin_document.get("plugins") or []
+        profiles = plugin_document.get("schedulingProfiles") or []
+        keep_types = (
+            {"inflight-load-producer", "token-load-scorer"}
+            if profile == "load-only"
+            else {"approx-prefix-cache-producer", "inflight-load-producer", "prefix-cache-affinity-filter"}
+        )
+        plugin_document["plugins"] = [item for item in plugins if item.get("type") in keep_types]
+        kept_names = {item.get("name") or item.get("type") for item in plugin_document["plugins"]}
+        for scheduling_profile in profiles:
+            scheduling_profile["plugins"] = [
+                item for item in scheduling_profile.get("plugins") or []
+                if item.get("pluginRef") in kept_names
+            ]
+        generated_name = f"optimized-baseline-{profile}-plugins.yaml"
+        epp["pluginsConfigFile"] = generated_name
+        epp["pluginsCustomConfig"] = {
+            generated_name: yaml.safe_dump(plugin_document, sort_keys=False)
+        }
+        target = rendered_overlay / f"router-{profile}.values.yaml"
+        target.write_text(yaml.safe_dump(values, sort_keys=False), encoding="utf-8")
+        return target
 
     @staticmethod
     def _deployment_parameters_from_artifact(artifact: GuideDeploymentArtifact) -> dict[str, Any]:
@@ -264,6 +305,10 @@ class OptimizedBaselineGuideAdapter(GuideAdapter):
         if smoke_result is not None:
             return ValidationResult(accepted=False, reasons=[str(smoke_result)])
         execution["endpoint_url"] = endpoint_url
+        execution["baseline_endpoint_url"] = (
+            f"http://{self._policy.baseline_service_name}.{namespace}.svc:"
+            f"{self._policy.baseline_service_port}"
+        )
         execution["endpoint_classification"] = "routed_guide_endpoint"
         return ValidationResult(accepted=True)
 
