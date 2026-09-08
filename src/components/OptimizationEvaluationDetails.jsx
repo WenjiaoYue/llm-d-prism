@@ -96,7 +96,9 @@ function extractBenchmarks(details) {
                 replicas: spec.decode_replicas || spec.replicas,
                 tp: spec.decode_tensor_parallel_size || spec.tensor_parallel_size,
                 prefillReplicas: spec.prefill_replicas,
+                prefillTp: spec.prefill_tensor_parallel_size,
                 decodeReplicas: spec.decode_replicas,
+                decodeTp: spec.decode_tensor_parallel_size,
                 parallelism: benchmark.parallelism,
                 workload: benchmark.workload,
                 endpointKind: entry.case.endpoint_kind || (isBaseline && entry.case.baseline_type === "direct-vllm" ? "direct" : "routed"),
@@ -267,7 +269,7 @@ function BenchmarkRadar({ benchmarks }) {
         { dimension: "Reliability", score: Math.round(metrics.success_rate ?? 100) },
         ...(telemetry ? [{ dimension: "Resource efficiency", score: Math.round(Math.min(100, utilization / 0.7)) }] : []),
     ];
-    return <section className="rounded-xl border border-slate-800/80 bg-gradient-to-br from-[#090e18] to-cyan-950/10 p-4"><div className="flex flex-wrap items-center justify-between gap-2"><h2 className="flex items-center gap-2 text-sm font-semibold"><Gauge className="h-4 w-4 text-cyan-300" />Benchmark performance radar</h2>{!telemetry && <span className="rounded-full border border-amber-500/25 bg-amber-500/5 px-2 py-1 text-[9px] text-amber-200">Resource efficiency · N/A</span>}</div><p className="mt-1 text-[10px] text-slate-500">Normalized measured dimensions. {!telemetry ? "This historical run did not persist GPU telemetry, so resource efficiency is excluded rather than scored as zero." : "Resource efficiency uses measured GPU utilization."}</p><div className="mt-2 h-48"><ResponsiveContainer width="100%" height="100%"><RadarChart data={data} outerRadius="66%"><defs><radialGradient id="benchmarkRadarFill"><stop offset="0%" stopColor="#22d3ee" stopOpacity="0.32" /><stop offset="100%" stopColor="#8b5cf6" stopOpacity="0.08" /></radialGradient></defs><PolarGrid stroke="#263449" /><PolarAngleAxis dataKey="dimension" tick={{ fill: "#94a3b8", fontSize: 9 }} /><Radar dataKey="score" stroke="#22d3ee" strokeWidth={2} fill="url(#benchmarkRadarFill)" fillOpacity={1} dot={{ r: 3, fill: "#67e8f9" }} /><RechartsTooltip cursor={false} contentStyle={chartTooltipStyle} /></RadarChart></ResponsiveContainer></div></section>;
+    return <section className="rounded-xl border border-slate-800/80 bg-gradient-to-br from-[#090e18] to-cyan-950/10 p-4"><div className="flex flex-wrap items-center justify-between gap-2"><h2 className="flex items-center gap-2 text-sm font-semibold"><Gauge className="h-4 w-4 text-cyan-300" />Benchmark performance radar</h2>{!telemetry && <span className="rounded-full border border-amber-500/25 bg-amber-500/5 px-2 py-1 text-[9px] text-amber-200">Resource efficiency unavailable</span>}</div><p className="mt-1 text-[10px] text-slate-500">Normalized measured dimensions. {!telemetry ? "This historical run did not persist GPU telemetry, so resource efficiency is excluded rather than scored as zero." : "Resource efficiency uses measured GPU utilization."}</p><div className="mt-2 h-48"><ResponsiveContainer width="100%" height="100%"><RadarChart data={data} outerRadius="66%"><defs><radialGradient id="benchmarkRadarFill"><stop offset="0%" stopColor="#22d3ee" stopOpacity="0.32" /><stop offset="100%" stopColor="#8b5cf6" stopOpacity="0.08" /></radialGradient></defs><PolarGrid stroke="#263449" /><PolarAngleAxis dataKey="dimension" tick={{ fill: "#94a3b8", fontSize: 9 }} /><Radar dataKey="score" stroke="#22d3ee" strokeWidth={2} fill="url(#benchmarkRadarFill)" fillOpacity={1} dot={{ r: 3, fill: "#67e8f9" }} /><RechartsTooltip cursor={false} contentStyle={chartTooltipStyle} /></RadarChart></ResponsiveContainer></div></section>;
 }
 
 function TokenDistribution({ benchmarks }) {
@@ -336,7 +338,7 @@ function ScalingCharts({ benchmarks }) {
     const deployments = [...new Set(data.map((item) => item.deployment))];
     const colors = ["#22d3ee", "#f59e0b", "#a78bfa", "#34d399"];
     const chart = (title, metric, unit) => <div className="border border-slate-800 bg-slate-950/40 p-4"><h3 className="mb-3 text-xs font-semibold text-slate-300">{title}</h3><div className="h-64"><ResponsiveContainer width="100%" height="100%"><ScatterChart margin={{ top: 8, right: 12, left: -8, bottom: 36 }}><CartesianGrid stroke="#1e293b" /><XAxis type="number" dataKey="load" name="Parallelism" allowDecimals={false} stroke="#64748b" tick={{ fontSize: 9 }} label={{ value: "Offered load", position: "bottom", fill: "#64748b", fontSize: 10 }} /><YAxis type="number" dataKey={metric} stroke="#64748b" tick={{ fontSize: 10 }} unit={unit} /><RechartsTooltip cursor={{ strokeDasharray: "3 3" }} contentStyle={{ background: "#0f172a", borderColor: "#334155", color: "#e2e8f0", fontSize: 11 }} />{deployments.map((deployment, index) => <Scatter key={deployment} name={deployment} data={data.filter((item) => item.deployment === deployment)} fill={colors[index % colors.length]} line shape="circle" />)}</ScatterChart></ResponsiveContainer></div></div>;
-    return <section className="space-y-3"><h2 className="flex items-center gap-2 text-sm font-semibold"><Activity className="h-4 w-4 text-cyan-300" />Performance &amp; capacity under load</h2><p className="text-[11px] text-slate-500">X is offered request rate for rate sweeps and configured parallelism for closed-loop runs. Axes and chart styles are shared by every Guide.</p>{loadLevels.size < 2 && <div className="flex flex-wrap items-center justify-between gap-3 border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-100"><span>Only one load level was tested. This is a comparison point, not a saturation curve.</span><span className="text-amber-300">Run a multi-stage sweep for stable-capacity analysis.</span></div>}<div className="grid gap-3 xl:grid-cols-3">{chart("Offered rate vs achieved requests/s", "achieved", " req/s")}{chart("Offered rate vs output tokens/s", "throughput", " tok/s")}{chart("Offered rate vs TTFT P95", "ttft", "ms")}{chart("Offered rate vs success rate", "success", "%")}{chart("Offered rate vs queue depth", "queue", "")}{chart("Offered rate vs E2E P95", "e2e", "ms")}{chart("ITL P95 vs offered rate", "itl", "ms")}{chart("TPOT P95 vs offered rate", "tpot", "ms")}</div></section>;
+    return <section className="space-y-3"><h2 className="flex items-center gap-2 text-sm font-semibold"><Activity className="h-4 w-4 text-cyan-300" />Performance &amp; capacity under load</h2><p className="text-[11px] text-slate-500">X is offered request rate for rate sweeps and configured parallelism for closed-loop runs. Axes and chart styles are shared by every Guide.</p>{loadLevels.size < 2 && <div className="flex flex-wrap items-center justify-between gap-3 border border-slate-800 bg-slate-950/40 p-3 text-xs text-slate-400"><span>One load level was tested, so this is a comparison point rather than a saturation curve.</span><span className="text-slate-600">A multi-stage sweep adds stable-capacity analysis.</span></div>}<div className="grid gap-3 xl:grid-cols-3">{chart("Offered rate vs achieved requests/s", "achieved", " req/s")}{chart("Offered rate vs output tokens/s", "throughput", " tok/s")}{chart("Offered rate vs TTFT P95", "ttft", "ms")}{chart("Offered rate vs success rate", "success", "%")}{chart("Offered rate vs queue depth", "queue", "")}{chart("Offered rate vs E2E P95", "e2e", "ms")}{chart("ITL P95 vs offered rate", "itl", "ms")}{chart("TPOT P95 vs offered rate", "tpot", "ms")}</div></section>;
 }
 
 function LatencyDistribution({ benchmarks }) {
@@ -361,7 +363,7 @@ function BenchmarkObservability({ benchmarks }) {
     const unavailable = benchmarks.find((entry) => entry.metrics?.observability || entry.metrics);
     if (!item) {
         const reason = unavailable?.metrics?.observability?.reason;
-        return <section className="overflow-hidden rounded-2xl border border-amber-500/20 bg-gradient-to-br from-[#090e18] to-amber-950/10 p-5"><div className="flex items-start gap-3"><AlertTriangle className="mt-0.5 h-4 w-4 text-amber-300" /><div><h2 className="text-sm font-semibold text-slate-200">Runtime observability unavailable</h2><p className="mt-1 text-xs leading-5 text-slate-500">{reason || "This run predates automatic Prometheus collection. New evaluations enable deployment monitoring before benchmark traffic starts."}</p></div></div></section>;
+        return <details className="overflow-hidden rounded-2xl border border-slate-800 bg-slate-950/35 p-5"><summary className="cursor-pointer text-sm font-semibold text-slate-400">Runtime observability not stored</summary><p className="mt-2 text-xs leading-5 text-slate-500">{reason || "This run predates automatic Prometheus collection. New evaluations enable deployment monitoring before benchmark traffic starts."}</p></details>;
     }
     const observability = item.metrics.observability;
     const summary = observability.summary || {};
@@ -576,8 +578,9 @@ function RateStageStatisticsPanel({ statistics, guideLabel, baselineLabel }) {
 function ComparisonTable({ report }) {
     const comparisons = report?.comparisons || [];
     if (!comparisons.length) return null;
-    return <section className="space-y-3">
-        <div><h2 className="flex items-center gap-2 text-sm font-semibold"><FileText className="h-4 w-4 text-emerald-300" />Baseline comparison</h2></div>
+    return <details className="rounded-xl border border-slate-800 bg-slate-950/30 p-4">
+        <summary className="cursor-pointer text-xs font-semibold text-slate-300">Raw baseline measurements and matched matrices</summary>
+        <div className="mt-3"><p className="text-[10px] text-slate-500">Detailed values are retained for audit and export; use the summary deltas and charts above for the primary decision.</p></div>
         <div className="overflow-auto border border-slate-800 bg-slate-950/40">
             <table className="w-full min-w-[720px] border-collapse text-xs">
                 <thead>
@@ -619,7 +622,7 @@ function ComparisonTable({ report }) {
                 </tbody>
             </table>
         </div>
-    </section>;
+    </details>;
 }
 
 function topologyLabel(configuration) {
@@ -664,7 +667,7 @@ function PerformanceRanking({ benchmarks }) {
 
 function ComparisonEmptyState({ benchmarks }) {
     if (benchmarks.length > 1) return null;
-    return <div className="rounded-2xl border border-amber-500/20 bg-amber-500/5 p-5"><p className="text-sm font-semibold text-amber-200">Comparison is incomplete</p><p className="mt-2 text-xs leading-5 text-slate-400">Only {benchmarks.length} case has benchmark metrics. Queued or failed cases are not ranked, and baseline-versus-Guide deltas appear only after both linked cases succeed.</p></div>;
+    return <div className="rounded-2xl border border-slate-800 bg-slate-950/40 p-5"><p className="text-sm font-semibold text-slate-300">Comparison data pending</p><p className="mt-2 text-xs leading-5 text-slate-500">Only {benchmarks.length} case has benchmark metrics. Rankings and deltas appear after both linked cases complete.</p></div>;
 }
 
 function RequestPathSummary({ benchmarks }) {
@@ -673,7 +676,7 @@ function RequestPathSummary({ benchmarks }) {
         <h2 className="flex items-center gap-2 text-sm font-semibold"><Network className="h-4 w-4 text-cyan-300" />Benchmark request path</h2>
         <div className="mt-3 grid gap-2 md:grid-cols-2 xl:grid-cols-3">
             {benchmarks.map((item) => <div key={item.id} className="rounded-lg border border-slate-800 bg-slate-950/60 p-3">
-                <div className="flex items-center justify-between gap-2"><span className="truncate text-xs text-slate-200">{item.guide || item.name}</span><span className={`rounded border px-2 py-0.5 text-[9px] ${item.endpointKind === "routed" ? "border-cyan-500/30 bg-cyan-500/10 text-cyan-200" : "border-amber-500/30 bg-amber-500/10 text-amber-200"}`}>{item.endpointKind === "routed" ? "EPP / Envoy routed" : "Direct model server"}</span></div>
+                <div className="flex items-center justify-between gap-2"><span className="truncate text-xs text-slate-200">{item.guide || item.name}</span><span className={`rounded border px-2 py-0.5 text-[9px] ${item.endpointKind === "routed" ? "border-cyan-500/30 bg-cyan-500/10 text-cyan-200" : "border-slate-700 bg-slate-900 text-slate-400"}`}>{item.endpointKind === "routed" ? "EPP / Envoy routed" : "Direct model server"}</span></div>
                 <p className="mt-2 text-[10px] text-slate-500">{item.endpointKind === "routed" ? "Benchmark traffic enters through the llm-d Router." : "Benchmark traffic bypasses Router and targets vLLM directly."}</p>
             </div>)}
         </div>
@@ -697,13 +700,13 @@ function ResourceDiagnosis({ benchmarks }) {
     const kvCache = runtime.kv_cache_usage_percent?.p99;
     const queue = runtime.queue_depth?.p99;
     const findings = [
-        telemetry ? { label: gpu > 90 ? "GPU compute near saturation" : "GPU compute headroom detected", warn: gpu > 90, value: `${formatMetric(gpu)}% peak` } : { label: "GPU utilization sample unavailable", warn: true },
-        devices.length ? { label: peakMemory > 90 ? "Memory pressure detected" : "Device memory headroom available", warn: peakMemory > 90, value: `${formatMetric(peakMemory)}% peak` } : { label: "Memory telemetry unavailable", warn: true },
+        telemetry ? { label: gpu > 90 ? "GPU compute near saturation" : "GPU compute headroom detected", warn: gpu > 90, value: `${formatMetric(gpu)}% peak` } : { label: "GPU utilization sample unavailable", unavailable: true },
+        devices.length ? { label: peakMemory > 90 ? "Memory pressure detected" : "Device memory headroom available", warn: peakMemory > 90, value: `${formatMetric(peakMemory)}% peak` } : { label: "Memory telemetry unavailable", unavailable: true },
         typeof kvCache === "number" || typeof queue === "number"
             ? { label: (queue || 0) > 0 ? "Runtime queue pressure observed" : "Runtime queue remained clear", warn: (queue || 0) > 0, value: `KV P99 ${formatMetric(kvCache)}% · queue P99 ${formatMetric(queue)}` }
-            : { label: "KV-cache and queue telemetry not captured", warn: true, value: "runtime metrics required" },
+            : { label: "KV-cache and queue telemetry unavailable", unavailable: true, value: "No persisted runtime sample" },
     ];
-    return <section className="rounded-xl border border-slate-800/80 bg-[#090e18] p-4"><div className="flex flex-wrap items-center justify-between gap-2"><h2 className="flex items-center gap-2 text-sm font-semibold"><BrainCircuit className="h-4 w-4 text-violet-300" />Resource evidence</h2><span className="text-[9px] text-slate-500">Measured telemetry only</span></div><div className="mt-3 grid gap-2 lg:grid-cols-3">{findings.map((finding) => <div key={finding.label} className="flex min-h-14 items-start gap-2 rounded-lg border border-slate-800 bg-slate-950/50 p-2.5">{finding.warn ? <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-300" /> : <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-300" />}<span className="min-w-0 flex-1 text-[11px] leading-4 text-slate-300">{finding.label}<small className="mt-0.5 block text-[9px] text-slate-500">{finding.value}</small></span></div>)}</div></section>;
+    return <section className="rounded-xl border border-slate-800/80 bg-[#090e18] p-4"><div className="flex flex-wrap items-center justify-between gap-2"><h2 className="flex items-center gap-2 text-sm font-semibold"><BrainCircuit className="h-4 w-4 text-violet-300" />Resource evidence</h2><span className="text-[9px] text-slate-500">Measured telemetry only</span></div><div className="mt-3 grid gap-2 lg:grid-cols-3">{findings.map((finding) => <div key={finding.label} className="flex min-h-14 items-start gap-2 rounded-lg border border-slate-800 bg-slate-950/50 p-2.5">{finding.warn ? <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-300" /> : finding.unavailable ? <Database className="mt-0.5 h-3.5 w-3.5 shrink-0 text-slate-600" /> : <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-300" />}<span className="min-w-0 flex-1 text-[11px] leading-4 text-slate-300">{finding.label}<small className="mt-0.5 block text-[9px] text-slate-500">{finding.value}</small></span></div>)}</div></section>;
 }
 
 function ResourceSnapshotCharts({ benchmarks }) {
@@ -734,7 +737,7 @@ function DiagnosisPanel({ benchmarks, report }) {
     else if (decodeShare >= 70) { bottleneck = "Decode bound"; confidence = gpu == null ? 72 : Math.round(Math.min(95, 65 + gpu * 0.25)); recommendation = "Test a larger batch limit at the next load point; validate TPOT P99 and memory headroom before promotion."; expected = "Potential throughput gain; must be measured"; }
     else if (ttft > decode) { bottleneck = "Prefill / first-token bound"; confidence = 78; recommendation = "Test prefix caching or prefill/decode disaggregation with the same token distribution."; expected = "Lower TTFT for repeated or long prompts"; }
     const bestGain = Math.max(...(report?.comparisons || []).map((row) => row.delta_percent?.throughput_tps).filter(Number.isFinite), 0);
-    return <div className="grid gap-3 xl:grid-cols-2"><section className="rounded-xl border border-violet-500/25 bg-gradient-to-br from-[#090e18] to-violet-950/20 p-4"><p className="text-[9px] font-semibold uppercase tracking-[.18em] text-violet-300">Bottleneck detection</p><div className="mt-3 flex items-end justify-between gap-3"><div><p className="text-[10px] text-slate-500">Detected</p><p className="mt-1 text-lg font-semibold text-slate-100">{bottleneck}</p></div><div className="text-right"><p className="text-[10px] text-slate-500">Confidence</p><p className="mt-1 text-lg font-semibold text-violet-200">{confidence}%</p></div></div><div className="mt-3 grid grid-cols-2 gap-x-5 gap-y-2 border-t border-slate-800 pt-3">{[["Decode latency share", `${formatMetric(decodeShare)}%`], ["GPU peak", gpu == null ? "Not captured" : `${formatMetric(gpu)}%`], ["Queue delay P50", `${formatMetric(queue)} ms`], ["Observed Guide gain", bestGain ? `+${formatMetric(bestGain)}%` : "No paired result"]].map(([label, value]) => <div key={label} className="flex justify-between gap-2 text-[10px]"><span className="text-slate-500">{label}</span><span className="text-slate-200">{value}</span></div>)}</div></section><section className="rounded-xl border border-cyan-500/25 bg-gradient-to-br from-[#090e18] to-cyan-950/20 p-4"><p className="text-[9px] font-semibold uppercase tracking-[.18em] text-cyan-300">Performance recommendation</p><p className="mt-3 text-sm leading-5 text-slate-200">{recommendation}</p><div className="mt-3 rounded-lg border border-slate-800 bg-slate-950/60 p-3"><p className="text-[9px] uppercase tracking-wide text-slate-500">Expected outcome</p><p className="mt-1 text-xs text-emerald-200">{expected}</p></div><p className="mt-2 text-[9px] leading-4 text-slate-500">Rule-based diagnosis from persisted measurements; no unmeasured improvement is claimed.</p></section></div>;
+    return <div className="grid gap-3 xl:grid-cols-2"><section className="rounded-xl border border-violet-500/25 bg-gradient-to-br from-[#090e18] to-violet-950/20 p-4"><p className="text-[9px] font-semibold uppercase tracking-[.18em] text-violet-300">Bottleneck detection</p><div className="mt-3 flex items-end justify-between gap-3"><div><p className="text-[10px] text-slate-500">Detected</p><p className="mt-1 text-lg font-semibold text-slate-100">{bottleneck}</p></div><div className="text-right"><p className="text-[10px] text-slate-500">Confidence</p><p className="mt-1 text-lg font-semibold text-violet-200">{confidence}%</p></div></div><div className="mt-3 grid grid-cols-2 gap-x-5 gap-y-2 border-t border-slate-800 pt-3">{[["Decode latency share", `${formatMetric(decodeShare)}%`], ["GPU peak", gpu == null ? "Unavailable · enable device telemetry" : `${formatMetric(gpu)}%`], ["Queue delay P50", `${formatMetric(queue)} ms`], ["Observed Guide gain", bestGain ? `+${formatMetric(bestGain)}%` : "No paired result"]].map(([label, value]) => <div key={label} className="flex justify-between gap-2 text-[10px]"><span className="text-slate-500">{label}</span><span className="text-slate-200">{value}</span></div>)}</div></section><section className="rounded-xl border border-cyan-500/25 bg-gradient-to-br from-[#090e18] to-cyan-950/20 p-4"><p className="text-[9px] font-semibold uppercase tracking-[.18em] text-cyan-300">Performance recommendation</p><p className="mt-3 text-sm leading-5 text-slate-200">{recommendation}</p><div className="mt-3 rounded-lg border border-slate-800 bg-slate-950/60 p-3"><p className="text-[9px] uppercase tracking-wide text-slate-500">Expected outcome</p><p className="mt-1 text-xs text-emerald-200">{expected}</p></div><p className="mt-2 text-[9px] leading-4 text-slate-500">Rule-based diagnosis from persisted measurements; no unmeasured improvement is claimed.</p></section></div>;
 }
 
 function firstNumber(...values) {
@@ -766,7 +769,9 @@ function metricSummary(benchmarks) {
 }
 
 function MetricCards({ items }) {
-    return <div className="grid gap-px overflow-hidden rounded-xl border border-slate-800 bg-slate-800 sm:grid-cols-2 xl:grid-cols-4">{items.map(({ label, value, unit, tone = "text-slate-100", note }) => <div key={label} className="min-h-24 bg-gradient-to-br from-slate-950 to-[#0b1220] p-4"><p className="text-[9px] uppercase tracking-wide text-slate-500">{label}</p><p className={`mt-2 text-xl font-semibold ${tone}`}>{typeof value === "number" ? formatMetric(value) : displayEvidenceValue(value)} {typeof value === "number" && unit ? <span className="text-[10px] font-normal text-slate-500">{unit}</span> : null}</p>{note && <p className="mt-1 text-[9px] leading-4 text-slate-600">{note}</p>}</div>)}</div>;
+    const visible = measuredMetricItems(items);
+    if (!visible.length) return null;
+    return <div className="grid gap-px overflow-hidden rounded-xl border border-slate-800 bg-slate-800 sm:grid-cols-2 xl:grid-cols-4">{visible.map(({ label, value, unit, tone = "text-slate-100", note }) => <div key={label} className="min-h-24 bg-gradient-to-br from-slate-950 to-[#0b1220] p-4"><p className="text-[9px] uppercase tracking-wide text-slate-500">{label}</p><p className={`mt-2 text-xl font-semibold ${tone}`}>{typeof value === "number" ? formatMetric(value) : displayEvidenceValue(value)} {typeof value === "number" && unit ? <span className="text-[10px] font-normal text-slate-500">{unit}</span> : null}</p>{note && <p className="mt-1 text-[9px] leading-4 text-slate-600">{note}</p>}</div>)}</div>;
 }
 
 function DeploymentSummary({ cases, benchmarks }) {
@@ -779,13 +784,13 @@ function DeploymentSummary({ cases, benchmarks }) {
     const routerExpected = benchmark?.endpointKind === "routed" || benchmarks.some((item) => item.endpointKind === "routed");
     return <MetricCards items={[
         { label: "Deployment Status", value: selected?.status || "Not deployed", tone: ["ready", "succeeded"].includes(selected?.status) ? "text-emerald-200" : "text-amber-200" },
-        { label: "Model / Runtime", value: [spec.model || benchmark?.model, spec.model_server || spec.runtime].filter(Boolean).join(" · ") || "N/A" },
-        { label: "Accelerator", value: spec.accelerator || selected?.resource_snapshot?.accelerator || "N/A" },
-        { label: "Replicas / TP", value: `${spec.decode_replicas || spec.replicas || benchmark?.replicas || "N/A"} / ${spec.decode_tensor_parallel_size || spec.tensor_parallel_size || benchmark?.tp || "N/A"}` },
+        { label: "Model / Runtime", value: [spec.model || benchmark?.model, spec.model_server || spec.runtime].filter(Boolean).join(" · ") || null },
+        { label: "Accelerator", value: spec.accelerator || selected?.resource_snapshot?.accelerator || null },
+        { label: "Replicas / TP", value: (spec.decode_replicas || spec.replicas || benchmark?.replicas) && (spec.decode_tensor_parallel_size || spec.tensor_parallel_size || benchmark?.tp) ? `${spec.decode_replicas || spec.replicas || benchmark?.replicas} / ${spec.decode_tensor_parallel_size || spec.tensor_parallel_size || benchmark?.tp}` : null },
         { label: "Router / EPP Status", value: routerExpected ? (selected?.endpoint ? "Ready" : "Configured") : "Not used", tone: routerExpected ? "text-cyan-200" : "text-slate-400" },
-        { label: "Endpoint Status", value: selected?.endpoint ? "Available" : "N/A", note: selected?.endpoint },
-        { label: "Model Server Pods", value: modelPods.length || pods.length || "N/A", unit: "pods" },
-        { label: "Monitoring / Calibration", value: `${monitoring ? "Monitoring ready" : "Monitoring N/A"} · ${selected?.evaluationCase?.calibration ? "Calibrated" : "Calibration N/A"}` },
+        { label: "Endpoint Status", value: selected?.endpoint ? "Available" : null, note: selected?.endpoint },
+        { label: "Model Server Pods", value: modelPods.length || pods.length || null, unit: "pods" },
+        { label: "Monitoring / Calibration", value: monitoring || selected?.evaluationCase?.calibration ? `${monitoring ? "Monitoring ready" : "Monitoring unavailable"} · ${selected?.evaluationCase?.calibration ? "Calibrated" : "Calibration unavailable"}` : null },
     ]} />;
 }
 
@@ -826,6 +831,26 @@ const EVIDENCE_ALIASES = {
     effective_cached_prompt_fraction: ["cached_prompt_fraction", "observability.derived.avoided_prefill_ratio"],
     prefill_recomputation_avoided: ["avoided_prefill_ratio"],
     itl_tpot_p95_p99: ["mechanism_metrics.itl_tpot_p95_p99"],
+    kv_transfer_success_failure: ["mechanism_metrics.kv_transfer_success_failure"],
+    kv_transfer_success_rate: ["mechanism_metrics.kv_transfer_success_rate", "evidence_contract.kv_transfer_success_rate.value"],
+    transfer_latency_p50_p95_p99: ["mechanism_metrics.transfer_latency_p50_p95_p99"],
+    transfer_bandwidth: ["mechanism_metrics.transfer_bandwidth", "system_metrics.transfer_bandwidth", "evidence_contract.transfer_bandwidth.value"],
+    kv_event_subscriber_coverage: ["mechanism_metrics.kv_event_subscriber_coverage"],
+    matched_blocks_lookup: ["mechanism_metrics.matched_blocks_lookup"],
+    index_lookup_latency: ["mechanism_metrics.index_lookup_latency", "evidence_contract.index_lookup_latency.value"],
+    hbm_hit_rate: ["mechanism_metrics.hbm_hit_rate"],
+    miss_rate: ["mechanism_metrics.miss_rate"],
+    offloaded_bytes: ["mechanism_metrics.offloaded_bytes", "evidence_contract.offloaded_bytes.value"],
+    restored_bytes: ["mechanism_metrics.restored_bytes", "evidence_contract.restored_bytes.value"],
+    offload_bandwidth: ["mechanism_metrics.offload_bandwidth", "evidence_contract.offload_bandwidth.value"],
+    restore_bandwidth: ["mechanism_metrics.restore_bandwidth", "evidence_contract.restore_bandwidth.value"],
+    hbm_cache_utilization: ["mechanism_metrics.hbm_cache_utilization", "evidence_contract.hbm_cache_utilization.value"],
+    cpu_cache_utilization: ["mechanism_metrics.cpu_cache_utilization", "evidence_contract.cpu_cache_utilization.value"],
+    hbm_capacity: ["mechanism_metrics.hbm_capacity", "evidence_contract.hbm_capacity.value", "observability.cache_config.hbm_capacity_tokens"],
+    effective_cache_capacity: ["mechanism_metrics.effective_cache_capacity", "evidence_contract.effective_cache_capacity.value", "observability.cache_config.effective_capacity_tokens"],
+    working_set_hbm_capacity: ["mechanism_metrics.working_set_hbm_ratio"],
+    working_set_hbm_ratio: ["mechanism_metrics.working_set_hbm_ratio"],
+    working_set_effective_capacity_ratio: ["mechanism_metrics.working_set_effective_capacity_ratio"],
     epp_scheduler_latency: ["observability.router.scheduler_latency_p95_ms.p95", "observability.router.scheduler_latency_p95_ms.mean"],
     router_overhead: ["observability.router.scheduler_latency_p95_ms.p95", "observability.router.scheduler_latency_p95_ms.mean"],
     plugin_latency: ["observability.router.plugin_latency_p95_ms.p95", "observability.router.plugin_latency_p95_ms.mean"],
@@ -835,11 +860,30 @@ const EVIDENCE_ALIASES = {
     queue_depth: ["observability.summary.queue_depth.mean"],
     prompt_tokens_s: ["observability.summary.input_token_rate_tps.mean"],
     cached_tokens_s: ["observability.router.cached_token_rate_tps.mean"],
+    recomputed_tokens_s: ["system_metrics.recomputed_tokens_s", "observability.derived.recomputed_token_rate_tps"],
     output_tokens_s: ["throughput_tps"],
     kv_utilization: ["observability.summary.kv_cache_usage_percent.mean"],
+    gpu_xpu_utilization: ["system_metrics.accelerator_utilization", "observability.summary.gpu_utilization_percent.mean"],
+    accelerator_utilization: ["system_metrics.accelerator_utilization", "observability.summary.gpu_utilization_percent.mean"],
+    hbm_usage: ["system_metrics.hbm_usage"],
+    cpu_cache_usage: ["system_metrics.cpu_cache_usage"],
+    restore_traffic: ["system_metrics.restore_traffic"],
     cpu_utilization: ["per_pod"],
     cpu_memory_usage: ["per_pod"],
     filesystem_read_write_latency: ["per_pod"],
+};
+
+const AVAILABILITY_ALIASES = {
+    prefix_group_x_pod_heatmap: "prefix_group_pod_heatmap",
+    affinity_relaxation_spillover: "spillover_routing_evidence",
+    affinity_load_gate_behavior: "affinity_load_gate_behavior",
+    kv_event_publisher_coverage: "kv_event_publisher_coverage",
+    kv_event_subscriber_coverage: "kv_event_subscriber_health",
+    cache_warm_route_share: "cache_warm_route_share",
+    kv_peer_connectivity: "kv_peer_connectivity",
+    cpu_hit_rate: "cpu_hit_rate",
+    fs_hit_rate: "fs_hit_rate",
+    fs_cache_utilization: "fs_cache_utilization",
 };
 
 function evidenceValue(metrics, label) {
@@ -847,6 +891,7 @@ function evidenceValue(metrics, label) {
     const paths = [
         `mechanism_metrics.${key}`,
         `system_metrics.${key}`,
+        `evidence_contract.${key}.value`,
         ...(EVIDENCE_ALIASES[key] || []),
     ];
     return paths.map((path) => nestedValue(metrics, path)).find((value) => value != null);
@@ -855,30 +900,117 @@ function evidenceValue(metrics, label) {
 function displayEvidenceValue(value) {
     if (typeof value === "number") return formatMetric(value);
     if (typeof value === "string") return value.replaceAll("_", " ");
-    if (Array.isArray(value)) return `${value.length} records`;
-    if (value && typeof value === "object") return "Captured";
-    return "Not captured";
+    if (Array.isArray(value)) return `${value.length} measured record${value.length === 1 ? "" : "s"}`;
+    if (value && typeof value === "object") {
+        if (["number", "string", "boolean"].includes(typeof value.value)) return `${displayEvidenceValue(value.value)}${value.unit ? ` ${value.unit}` : ""}`;
+        const preferred = ["verdict", "health", "rate", "ratio", "mean", "p95", "count", "status"];
+        const key = preferred.find((candidate) => ["number", "string", "boolean"].includes(typeof value[candidate]));
+        if (key) return `${key.replaceAll("_", " ")} · ${displayEvidenceValue(value[key])}`;
+        const scalarEntries = Object.entries(value).filter(([, item]) => ["number", "string", "boolean"].includes(typeof item)).slice(0, 2);
+        if (scalarEntries.length) return scalarEntries.map(([name, item]) => `${name.replaceAll("_", " ")} ${displayEvidenceValue(item)}`).join(" · ");
+        const recordCount = Object.values(value).reduce((total, item) => total + (Array.isArray(item) ? item.length : 0), 0);
+        return recordCount ? `${recordCount} measured samples` : `${Object.keys(value).length} evidence fields`;
+    }
+    return "Unavailable";
 }
 
 function GuideEvidenceGrid({ title, labels, metrics }) {
-    return <section className="rounded-xl border border-slate-800 bg-[#090e18] p-4"><h2 className="text-sm font-semibold">{title}</h2><div className="mt-3 grid gap-2 sm:grid-cols-2 xl:grid-cols-3">{labels.map((label) => ({ label, value: evidenceValue(metrics, label) })).filter((item) => item.value != null).map(({ label, value }) => <div key={label} className="rounded-lg border border-slate-800 bg-slate-950/55 p-3"><div className="flex items-start justify-between gap-3"><span className="text-[11px] leading-4 text-slate-300">{label}</span><span className={`shrink-0 rounded-full border px-2 py-0.5 text-[9px] ${value != null ? "border-emerald-500/25 bg-emerald-500/10 text-emerald-200" : "border-slate-700 text-slate-500"}`}>{displayEvidenceValue(value)}</span></div>{value == null && <p className="mt-2 text-[9px] leading-4 text-slate-600">The collector records this as unavailable when the runtime does not expose a compatible metric.</p>}</div>)}</div></section>;
+    const evidence = labels.map((label) => {
+        const key = metricKey(label);
+        return { label, value: evidenceValue(metrics, label), metadata: metrics?.evidence_contract?.[key] };
+    }).filter((item) => item.value != null);
+    if (!evidence.length) return <section className="rounded-xl border border-slate-800 bg-slate-950/35 p-4"><h2 className="text-sm font-semibold text-slate-300">{title}</h2><p className="mt-2 text-xs leading-5 text-slate-500">No compatible measurements were persisted for this section.</p></section>;
+    return <section className="rounded-xl border border-slate-800 bg-[#090e18] p-4"><div className="flex flex-wrap items-center justify-between gap-2"><h2 className="text-sm font-semibold">{title}</h2><span className="text-[9px] text-slate-500">{evidence.length} available signal{evidence.length === 1 ? "" : "s"}</span></div><div className="mt-3 grid gap-2 sm:grid-cols-2 xl:grid-cols-3">{evidence.map(({ label, value, metadata }) => <div key={label} className="rounded-lg border border-slate-800 bg-slate-950/55 p-3"><p className="text-[10px] uppercase tracking-wide text-slate-500">{label}</p><p className="mt-2 break-words text-sm font-semibold text-slate-200">{displayEvidenceValue(value)}{metadata?.unit && typeof value === "number" ? ` ${metadata.unit}` : ""}</p><p className={`mt-1 text-[9px] ${metadata?.status === "configured" ? "text-cyan-300/70" : "text-emerald-300/70"}`}>{metadata?.status || "measured evidence"}{metadata?.source ? ` · ${metadata.source}` : ""}</p></div>)}</div></section>;
+}
+
+function EvidenceGap({ labels, title = "Additional data availability", description, action }) {
+    if (!labels.length) return null;
+    return <details className="rounded-xl border border-slate-800 bg-slate-950/35 p-4"><summary className="cursor-pointer text-xs font-semibold text-slate-400">{title} · {labels.length} item{labels.length === 1 ? "" : "s"}</summary><p className="mt-2 text-[10px] leading-5 text-slate-500">Missing: {labels.join(" · ")}. {description || "The runtime or collector did not persist compatible values; they are not inferred from performance."}</p><p className="mt-1 text-[10px] text-slate-600">{action || "Enable the relevant telemetry before a future run if these signals are required."}</p></details>;
+}
+
+function EvidenceAvailability({ labels, metrics }) {
+    const missing = labels.filter((label) => evidenceValue(metrics, label) == null);
+    if (!missing.length) return null;
+    const availability = metrics?.observability?.availability || {};
+    return <details className="rounded-xl border border-slate-800 bg-slate-950/35 p-4"><summary className="cursor-pointer text-xs font-semibold text-slate-300">Unavailable evidence · {missing.length}</summary><p className="mt-2 text-[10px] leading-5 text-slate-500">These signals were requested by this Guide but were not returned by the deployed runtime, Router, or monitoring stack. They are not treated as zero.</p><div className="mt-3 grid gap-2 sm:grid-cols-2">{missing.map((label) => { const key = metricKey(label); const availabilityKey = AVAILABILITY_ALIASES[key] || key; const reason = metrics?.evidence_contract?.[key]?.reason || availability[availabilityKey] || availability.metrics?.[availabilityKey] || "No compatible persisted metric or derived value"; return <div key={label} className="rounded-lg border border-slate-800 p-2.5"><p className="text-[10px] text-slate-300">{label}</p><p className="mt-1 text-[9px] text-slate-600">{String(reason).replaceAll("_", " ")}</p></div>; })}</div></details>;
+}
+
+function measuredMetricItems(items) {
+    return items.filter(({ value }) => value != null && value !== "" && value !== "N/A" && !String(value).includes("N/A"));
+}
+
+function configuredAccelerators(configuration = {}) {
+    if (configuration.prefill_replicas != null || configuration.decode_replicas != null) {
+        return (configuration.prefill_replicas || 0) * (configuration.prefill_tensor_parallel_size || 1)
+            + (configuration.decode_replicas || 0) * (configuration.decode_tensor_parallel_size || 1);
+    }
+    const replicas = configuration.replicas ?? configuration.decode_replicas;
+    const tp = configuration.tensor_parallel_size ?? configuration.decode_tensor_parallel_size;
+    return replicas != null && tp != null ? replicas * tp : null;
+}
+
+function comparisonParity(comparison) {
+    const explicit = comparison?.parity?.valid ?? comparison?.resource_parity;
+    if (typeof explicit === "boolean") return explicit;
+    const candidate = comparison?.guide_configuration;
+    const baseline = comparison?.baseline_configuration;
+    if (!candidate || !baseline) return false;
+    const candidateModel = candidate.model;
+    const baselineModel = baseline.model;
+    const candidateRuntime = candidate.runtime || candidate.model_server;
+    const baselineRuntime = baseline.runtime || baseline.model_server;
+    const candidateAccelerators = configuredAccelerators(candidate);
+    const baselineAccelerators = configuredAccelerators(baseline);
+    return Boolean(candidateModel && baselineModel && candidateModel === baselineModel
+        && candidateRuntime && baselineRuntime && candidateRuntime === baselineRuntime
+        && candidateAccelerators != null && candidateAccelerators === baselineAccelerators);
 }
 
 function OverviewTab({ benchmarks, workflow, report, profile }) {
     const summary = metricSummary(benchmarks);
     const comparison = (report?.comparisons || [])[0];
     const improvement = firstNumber(comparison?.delta_percent?.maximum_stable_qps, comparison?.delta_percent?.throughput_tps);
-    const valid = workflow.status === "succeeded" && Boolean(summary.item) && (summary.metrics.error_rate || 0) < 1;
-    const primary = profile.primaryMetrics.map((label) => ({ label, value: evidenceValue(summary.metrics, label), tone: "text-violet-200" }));
-    return <div className="space-y-5"><section className="rounded-xl border border-slate-800 bg-[#090e18] p-4"><div className="flex flex-wrap items-start justify-between gap-4"><div><p className="text-[9px] uppercase tracking-[.18em] text-cyan-300">{profile.label}</p><h2 className="mt-1 text-lg font-semibold">{summary.item?.model || workflow.model || "Model unavailable"}</h2><p className="mt-1 text-[10px] text-slate-500">{summary.item?.runtime || "Runtime unavailable"} · {summary.item?.accelerator || "Accelerator unavailable"} · {summary.item?.replicas || "—"} replicas / TP {summary.item?.tp || "—"}</p><p className="mt-1 text-[10px] text-slate-500">Workload: {summary.item?.workload || "Unavailable"} · Benchmark: {workflow.status}</p></div><span className={`rounded-full border px-3 py-1 text-xs font-semibold ${valid ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-200" : "border-amber-500/30 bg-amber-500/10 text-amber-200"}`}>{valid ? "VALID" : "NEEDS REVIEW"}</span></div></section><MetricCards items={[
-        { label: "Maximum Stable Request Rate", value: summary.maximumStableQps, unit: "req/s", tone: "text-cyan-200" },
-        { label: "Output Throughput", value: summary.outputTps, unit: "tok/s" },
-        { label: "TTFT P95 / P99", value: `${formatMetric(firstNumber(percentile(summary.metrics, "ttft", "p95_ms"), summary.metrics.ttft_p95_ms))} / ${formatMetric(summary.ttftP99)} ms`, tone: "text-amber-200" },
-        { label: "Success Rate", value: summary.successRate, unit: "%", tone: "text-emerald-200" },
-        { label: "SLO Goodput", value: summary.goodput, unit: "req/s", tone: "text-emerald-200" },
-        ...primary,
-        { label: "Candidate vs Baseline", value: improvement == null ? "N/A" : `${improvement > 0 ? "+" : ""}${formatMetric(improvement)}%`, tone: improvement >= 0 ? "text-emerald-200" : "text-red-200" },
-    ]} /><div className="grid gap-5 2xl:grid-cols-2"><ThroughputProfile benchmarks={benchmarks} /><ScalingCharts benchmarks={benchmarks} /></div></div>;
+    const ttftDelta = firstNumber(comparison?.delta_percent?.ttft_p99_ms, comparison?.delta_percent?.ttft_ms);
+    const successDelta = comparison?.delta_percent?.success_rate;
+    const primary = profile.primaryMetrics.map((label) => { const metadata = summary.metrics?.evidence_contract?.[metricKey(label)]; return { label, value: evidenceValue(summary.metrics, label), unit: metadata?.unit, tone: "text-violet-200" }; });
+    const missingPrimary = primary.filter((item) => item.value == null).map((item) => item.label);
+    const runComplete = workflow.status === "succeeded" && Boolean(summary.item);
+    const reliable = typeof summary.metrics.error_rate === "number" ? summary.metrics.error_rate < 1 : typeof summary.successRate === "number" && summary.successRate >= 99;
+    const hasComparison = Boolean(comparison);
+    const parityVerified = comparisonParity(comparison);
+    const mechanismComplete = missingPrimary.length === 0;
+    const confidence = runComplete && reliable && parityVerified && mechanismComplete ? "High" : runComplete && (hasComparison || mechanismComplete) ? "Medium" : "Low";
+    let verdict = "Inconclusive";
+    let verdictReason = "A matched baseline and the required Guide evidence are needed before recommending this configuration.";
+    if (!runComplete) {
+        verdict = "Incomplete";
+        verdictReason = "The benchmark has not completed with usable candidate measurements.";
+    } else if (typeof improvement === "number") {
+        const latencyAcceptable = typeof ttftDelta !== "number" || ttftDelta <= 5;
+        const reliabilityAcceptable = typeof successDelta !== "number" || successDelta >= -0.5;
+        verdict = improvement > 0 && latencyAcceptable && reliabilityAcceptable && parityVerified && mechanismComplete ? "Positive" : improvement <= 0 ? "Negative" : improvement > 0 && (!parityVerified || !mechanismComplete) ? "Inconclusive" : "Mixed";
+        verdictReason = `${improvement >= 0 ? "Stable capacity / throughput improved" : "Stable capacity / throughput regressed"} ${Math.abs(improvement).toFixed(1)}% versus the linked baseline${typeof ttftDelta === "number" ? `; TTFT changed ${ttftDelta > 0 ? "+" : ""}${ttftDelta.toFixed(1)}%` : ""}.`;
+        if (improvement > 0 && (!parityVerified || !mechanismComplete)) verdictReason += " The observed gain is not yet promotable because comparison parity or required mechanism evidence is incomplete.";
+    }
+    const verdictTone = verdict === "Positive" ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-100" : verdict === "Negative" ? "border-red-500/35 bg-red-500/10 text-red-100" : "border-slate-700 bg-slate-900/60 text-slate-100";
+    const causalSteps = [...primary.filter((item) => item.value != null).slice(0, 2), ...(typeof improvement === "number" ? [{ label: "Observed performance outcome", value: `${improvement > 0 ? "+" : ""}${formatMetric(improvement)}%` }] : [])];
+    const ttftP95 = firstNumber(percentile(summary.metrics, "ttft", "p95_ms"), summary.metrics.ttft_p95_ms);
+    return <div className="space-y-5">
+        <section className={`rounded-2xl border p-5 ${verdictTone}`}><div className="flex flex-wrap items-start justify-between gap-5"><div className="max-w-3xl"><p className="text-[9px] font-semibold uppercase tracking-[.2em] opacity-70">Benchmark verdict</p><h2 className="mt-2 text-2xl font-semibold">{verdict}</h2><p className="mt-2 text-sm leading-6 text-slate-300">{verdictReason}</p></div><div className="text-right"><p className="text-[9px] uppercase tracking-wide opacity-60">Confidence</p><p className="mt-1 text-lg font-semibold">{confidence}</p></div></div></section>
+        <section className="rounded-xl border border-slate-800 bg-[#090e18] p-4"><div className="flex flex-wrap items-start justify-between gap-4"><div><p className="text-[9px] uppercase tracking-[.18em] text-cyan-300">{profile.label}</p><h2 className="mt-1 text-lg font-semibold">{summary.item?.model || workflow.model || "Model unavailable"}</h2><p className="mt-1 text-[10px] text-slate-500">{[summary.item?.runtime, summary.item?.accelerator, summary.item?.replicas ? `${summary.item.replicas} replicas` : null, summary.item?.tp ? `TP ${summary.item.tp}` : null].filter(Boolean).join(" · ")}</p><p className="mt-1 text-[10px] text-slate-500">{summary.item?.workload ? `Workload: ${summary.item.workload} · ` : ""}Benchmark: {workflow.status}</p></div><div className="grid grid-cols-2 gap-2 text-[9px] sm:grid-cols-4">{[["Run", runComplete], ["Reliability", reliable], ["Parity", parityVerified], ["Mechanism", mechanismComplete]].map(([label, valid]) => <span key={label} className={`rounded-lg border px-2.5 py-2 text-center ${valid ? "border-emerald-500/25 bg-emerald-500/5 text-emerald-200" : "border-slate-800 bg-slate-950/70 text-slate-500"}`}>{label}<b className="mt-1 block">{valid ? "Verified" : "Not verified"}</b></span>)}</div></div></section>
+        <MetricCards items={[
+            { label: "Maximum Stable Request Rate", value: summary.maximumStableQps, unit: "req/s", tone: "text-cyan-200" },
+            { label: "Output Throughput", value: summary.outputTps, unit: "tok/s" },
+            { label: "TTFT P95 / P99", value: ttftP95 != null || summary.ttftP99 != null ? `${formatMetric(ttftP95)} / ${formatMetric(summary.ttftP99)} ms` : null, tone: "text-amber-200" },
+            { label: "Success Rate", value: summary.successRate, unit: "%", tone: "text-emerald-200" },
+            { label: "SLO Goodput", value: summary.goodput, unit: "req/s", tone: "text-emerald-200" },
+            ...primary,
+            { label: "Candidate vs Baseline", value: improvement == null ? null : `${improvement > 0 ? "+" : ""}${formatMetric(improvement)}%`, tone: improvement >= 0 ? "text-emerald-200" : "text-red-200" },
+        ]} />
+        {causalSteps.length > 1 && <section className="rounded-xl border border-violet-500/20 bg-gradient-to-r from-violet-950/20 to-cyan-950/10 p-4"><h2 className="text-sm font-semibold">Evidence → performance</h2><p className="mt-1 text-[10px] text-slate-500">Measured signals are shown as a causal hypothesis; correlation does not replace missing mechanism telemetry.</p><div className="mt-4 flex flex-col gap-2 md:flex-row md:items-stretch">{causalSteps.map((step, index) => <div key={step.label} className="contents"><div className="min-w-0 flex-1 rounded-lg border border-slate-800 bg-slate-950/60 p-3"><p className="text-[9px] uppercase text-slate-500">{step.label}</p><p className="mt-1 text-sm font-semibold text-violet-200">{displayEvidenceValue(step.value)}</p></div>{index < causalSteps.length - 1 && <div className="self-center text-slate-600">→</div>}</div>)}</div></section>}
+        <EvidenceGap labels={missingPrimary} />
+        <div className="grid gap-5 2xl:grid-cols-2"><ThroughputProfile benchmarks={benchmarks} /><ScalingCharts benchmarks={benchmarks} /></div>
+    </div>;
 }
 
 function ComparisonTab({ benchmarks, report, profile }) {
@@ -895,21 +1027,127 @@ function ComparisonTab({ benchmarks, report, profile }) {
         if (normalized.includes("tiered cache")) return measured.find((item) => item.policyId === "tiered-prefix-cache" && item.guideVariant !== "base");
         if (normalized.includes("aggregated")) return measured.find((item) => item.kind === "baseline" || !item.prefillReplicas);
         const pdCandidates = measured.filter((item) => item.policyId === "pd-disaggregation" && item.kind === "guide");
-        if (normalized.includes("symmetric")) return pdCandidates[0];
-        if (normalized.includes("tuned")) return pdCandidates.at(-1);
+        if (normalized.includes("symmetric")) return pdCandidates.find((item) => item.prefillReplicas * (item.prefillTp || 1) === item.decodeReplicas * (item.decodeTp || item.tp || 1)) || pdCandidates[0];
+        if (normalized.includes("tuned")) return pdCandidates.find((item) => item.prefillReplicas * (item.prefillTp || 1) !== item.decodeReplicas * (item.decodeTp || item.tp || 1)) || pdCandidates.at(-1);
         return measured[index];
     };
-    return <div className="space-y-5"><MetricCards items={profile.benefits.map((label, index) => { const comparison = (report?.comparisons || [])[index] || (report?.topology_comparisons || [])[index]; const value = firstNumber(comparison?.delta_percent?.maximum_stable_qps, comparison?.delta_percent?.throughput_tps, comparison?.ratio?.throughput_tps != null ? (comparison.ratio.throughput_tps - 1) * 100 : null); return { label, value: value == null ? "N/A" : `${value > 0 ? "+" : ""}${formatMetric(value)}%` }; })} /><section className="overflow-hidden rounded-xl border border-slate-800 bg-[#090e18]"><div className="border-b border-slate-800 p-4"><h2 className="text-sm font-semibold">Configuration comparison</h2><p className="mt-1 text-[10px] text-slate-500">One shared comparison format is used for every Guide.</p></div><div className="overflow-x-auto"><table className="w-full min-w-[900px] text-left text-[11px]"><thead className="bg-slate-950 text-[9px] uppercase text-slate-500"><tr>{["Experiment Arm", "Configuration Difference", "Resources", "Stable Rate", "Throughput", "TTFT", "Success Rate", "Guide KPI", "Improvement"].map((label) => <th key={label} className="px-4 py-3">{label}</th>)}</tr></thead><tbody className="divide-y divide-slate-800">{profile.arms.map((arm, index) => { const item = armBenchmark(arm, index); const metrics = item?.metrics || {}; return <tr key={arm}><td className="px-4 py-3 font-semibold text-slate-200">{arm}</td><td className="px-4 py-3 text-slate-500">{item?.guide || "Not run"}</td><td className="px-4 py-3 text-slate-400">{item ? `${item.replicas || "—"} replicas / TP ${item.tp || "—"}` : "—"}</td><td className="px-4 py-3">{formatMetric(metrics.maximum_stable_qps)}</td><td className="px-4 py-3">{formatMetric(metrics.throughput_tps)}</td><td className="px-4 py-3">{formatMetric(firstNumber(percentile(metrics, "ttft", "p95_ms"), metrics.ttft_ms))}</td><td className="px-4 py-3">{formatMetric(metrics.success_rate)}</td><td className="px-4 py-3">{displayEvidenceValue(evidenceValue(metrics, profile.primaryMetrics[0]))}</td><td className="px-4 py-3">{index ? "See derived benefit" : "Baseline"}</td></tr>; })}</tbody></table></div></section><div className="grid gap-5 2xl:grid-cols-2"><PerformanceRanking benchmarks={benchmarks} /><FrontierChart benchmarks={benchmarks} /></div><ComparisonTable report={report} /></div>;
+    const arms = profile.arms.map((arm, index) => ({ arm, item: armBenchmark(arm, index), index }));
+    const measuredArms = arms.filter(({ item }) => item?.metrics);
+    const missingArms = arms.filter(({ item }) => !item?.metrics).map(({ arm }) => arm);
+    const performanceValue = (item) => firstNumber(item?.metrics?.maximum_stable_qps, item?.metrics?.throughput_tps);
+    const improvement = (candidate, baseline) => {
+        const candidateValue = performanceValue(candidate);
+        const baselineValue = performanceValue(baseline);
+        return typeof candidateValue === "number" && typeof baselineValue === "number" && baselineValue ? (candidateValue - baselineValue) / baselineValue * 100 : null;
+    };
+    const byArm = Object.fromEntries(arms.map(({ arm, item }) => [arm, item]));
+    const pairs = profile.label === "Optimized Baseline" ? [["Full Optimized Baseline", "Kubernetes RR"], ["Full Optimized Baseline", "Load-only"], ["Full Optimized Baseline", "Affinity Policy Only"]]
+        : profile.label === "P/D Disaggregation" ? [["Symmetric P/D", "Aggregated Baseline"], ["Tuned Heterogeneous P/D", "Symmetric P/D"], ["Tuned Heterogeneous P/D", "Aggregated Baseline"]]
+            : profile.label === "Precise Prefix Cache Routing" ? [["Approx Prefix", "Round Robin"], ["Precise Prefix", "Approx Prefix"], ["Precise Prefix", "Round Robin"]]
+                : [["Tiered Cache Candidate", "HBM-only Baseline"]];
+    const benefits = profile.benefits.map((label, index) => { const pair = pairs[index] || []; const value = improvement(byArm[pair[0]], byArm[pair[1]]); return { label, value: value == null ? null : `${value > 0 ? "+" : ""}${formatMetric(value)}%`, tone: value >= 0 ? "text-emerald-200" : "text-red-200" }; });
+    return <div className="space-y-5">
+        <ComparisonEmptyState benchmarks={measuredArms.map(({ item }) => item)} />
+        <MetricCards items={benefits} />
+        {missingArms.length > 0 && <EvidenceGap title="Comparison is not yet complete" labels={missingArms} description="These experiment arms have no completed benchmark result, so attribution deltas are intentionally withheld." action="Run the missing arms with the same model, runtime, workload, offered load, and accelerator budget." />}
+        {measuredArms.length > 0 && <details className="overflow-hidden rounded-xl border border-slate-800 bg-[#090e18]"><summary className="cursor-pointer p-4"><span className="text-sm font-semibold">Configuration and measured values</span><span className="ml-2 text-[10px] text-slate-500">{measuredArms.length} completed arm{measuredArms.length === 1 ? "" : "s"} · expand details</span></summary><div className="overflow-x-auto border-t border-slate-800"><table className="w-full min-w-[780px] text-left text-[11px]"><thead className="bg-slate-950 text-[9px] uppercase text-slate-500"><tr>{["Experiment Arm", "Configuration", "Resources", "Stable Rate", "Throughput", "TTFT P95", "Success", profile.primaryMetrics[0]].map((label) => <th key={label} className="px-4 py-3">{label}</th>)}</tr></thead><tbody className="divide-y divide-slate-800">{measuredArms.map(({ arm, item }) => { const metrics = item.metrics; return <tr key={arm}><td className="px-4 py-3 font-semibold text-slate-200">{arm}</td><td className="px-4 py-3 text-slate-500">{item.guide}</td><td className="px-4 py-3 text-slate-400">{[item.replicas ? `${item.replicas} replicas` : null, item.tp ? `TP ${item.tp}` : null].filter(Boolean).join(" · ") || "Not specified"}</td><td className="px-4 py-3">{formatMetric(metrics.maximum_stable_qps)}</td><td className="px-4 py-3">{formatMetric(metrics.throughput_tps)}</td><td className="px-4 py-3">{formatMetric(firstNumber(percentile(metrics, "ttft", "p95_ms"), metrics.ttft_ms))}</td><td className="px-4 py-3">{formatMetric(metrics.success_rate)}</td><td className="px-4 py-3">{displayEvidenceValue(evidenceValue(metrics, profile.primaryMetrics[0]))}</td></tr>; })}</tbody></table></div></details>}
+        <div className="grid gap-5 2xl:grid-cols-2"><PerformanceRanking benchmarks={benchmarks} /><FrontierChart benchmarks={benchmarks} /></div>
+        <ComparisonTable report={report} />
+    </div>;
 }
 
 function PerformanceCapacityTab({ benchmarks }) {
     const summary = metricSummary(benchmarks);
-    return <div className="space-y-5"><MetricCards items={[{ label: "Maximum Stable Request Rate", value: summary.maximumStableQps, unit: "req/s" }, { label: "SLO Violation Point", value: summary.violation, unit: "req/s" }, { label: "Saturation Point", value: summary.saturation, unit: "req/s" }, { label: "Running / Waiting Requests", value: summary.running == null && summary.waiting == null ? "N/A" : `${formatMetric(summary.running)} / ${formatMetric(summary.waiting)}` }]} /><ScalingCharts benchmarks={benchmarks} /><BenchmarkObservability benchmarks={benchmarks} /><div className="grid gap-5 2xl:grid-cols-2"><ThroughputProfile benchmarks={benchmarks} /><LatencyDistribution benchmarks={benchmarks} /><LatencyBreakdown benchmarks={benchmarks} /><TokenEfficiency benchmarks={benchmarks} /></div></div>;
+    return <div className="space-y-5"><BenchmarkTrafficReplay benchmarks={benchmarks} /><MetricCards items={[{ label: "Maximum Stable Request Rate", value: summary.maximumStableQps, unit: "req/s" }, { label: "SLO Violation Point", value: summary.violation, unit: "req/s" }, { label: "Saturation Point", value: summary.saturation, unit: "req/s" }, { label: "Running / Waiting Requests", value: summary.running == null && summary.waiting == null ? null : `${formatMetric(summary.running)} / ${formatMetric(summary.waiting)}` }]} /><ScalingCharts benchmarks={benchmarks} /><BenchmarkObservability benchmarks={benchmarks} /><div className="grid gap-5 2xl:grid-cols-2"><ThroughputProfile benchmarks={benchmarks} /><LatencyDistribution benchmarks={benchmarks} /><LatencyBreakdown benchmarks={benchmarks} /><TokenEfficiency benchmarks={benchmarks} /></div></div>;
+}
+
+function BenchmarkTrafficReplay({ benchmarks }) {
+    const [mode, setMode] = useState("request");
+    const item = primaryBenchmark(benchmarks);
+    const observability = item?.metrics?.observability || {};
+    const summary = observability.summary || {};
+    const router = observability.router || {};
+    const roles = observability.derived?.role_summary || {};
+    const roleSeries = observability.role_series || observability.derived?.role_series || [];
+    const commonSeries = observability.series || [];
+    const byTimestamp = new Map();
+    commonSeries.forEach((point) => byTimestamp.set(point.timestamp, { ...point }));
+    roleSeries.forEach((point) => byTimestamp.set(point.timestamp, { ...(byTimestamp.get(point.timestamp) || {}), ...point }));
+    const timeline = [...byTimestamp.values()].sort((a, b) => String(a.timestamp).localeCompare(String(b.timestamp))).map((point, index) => ({ ...point, sample: index + 1 }));
+    const mean = (source, key) => source?.[key]?.mean;
+    const stages = [
+        { name: "EPP / Router", tone: "border-cyan-500/25 bg-cyan-500/5", request: mean(router, "request_rate_rps"), token: mean(router, "input_token_rate_tps"), rows: [["In flight", mean(summary, "epp_inflight_requests")], ["Cached tok/s", mean(router, "cached_token_rate_tps")]] },
+        ...(roles.prefill ? [{ name: "Prefill", tone: "border-violet-500/25 bg-violet-500/5", request: roles.prefill.request_rate_rps, token: roles.prefill.input_token_rate_tps, rows: [["Running", roles.prefill.running_requests], ["Waiting", roles.prefill.waiting_requests], ["KV cache", roles.prefill.kv_cache_usage_percent, "%"]] }] : []),
+        ...(roles.decode ? [{ name: "Decode", tone: "border-emerald-500/25 bg-emerald-500/5", request: roles.decode.request_rate_rps, token: roles.decode.output_token_rate_tps, rows: [["Running", roles.decode.running_requests], ["Waiting", roles.decode.waiting_requests], ["KV cache", roles.decode.kv_cache_usage_percent, "%"]] }] : []),
+        { name: "Model output", tone: "border-pink-500/25 bg-pink-500/5", request: mean(summary, "request_rate_rps"), token: mean(summary, "output_token_rate_tps"), rows: [["Failures/s", mean(summary, "failed_request_rate_rps")]] },
+    ];
+    const lines = mode === "request" ? [
+        ["router_request_rate_rps", "EPP", "#22d3ee"], ["prefill_request_rate_rps", "Prefill", "#a78bfa"], ["decode_request_rate_rps", "Decode", "#34d399"], ["request_rate_rps", "Completed", "#f472b6"],
+    ] : [
+        ["router_input_token_rate_tps", "Input", "#22d3ee"], ["router_cached_token_rate_tps", "Cached", "#f59e0b"], ["prefill_input_token_rate_tps", "Prefill input", "#a78bfa"], ["decode_output_token_rate_tps", "Decode output", "#34d399"], ["output_token_rate_tps", "Model output", "#f472b6"],
+    ];
+    const activeLines = lines.filter(([key]) => timeline.some((point) => typeof point[key] === "number"));
+    if (!timeline.length && !stages.some((stage) => typeof stage.request === "number" || typeof stage.token === "number")) return null;
+    const unit = mode === "request" ? "req/s" : "tok/s";
+    const windowLabel = observability.window?.start && observability.window?.end ? `${observability.window.start} → ${observability.window.end}` : "Persisted benchmark window";
+    return <section className="rounded-2xl border border-cyan-500/20 bg-[#090e18] p-5 shadow-xl">
+        <div className="flex flex-wrap items-start justify-between gap-3"><div><h2 className="flex items-center gap-2 text-sm font-semibold"><Network className="h-4 w-4 text-cyan-300" />Benchmark traffic replay</h2><p className="mt-1 text-[10px] text-slate-500">Historical replay of the exact benchmark window · {windowLabel}</p></div><div className="flex rounded-lg border border-slate-800 bg-slate-950 p-1">{[["request", "Requests"], ["token", "Tokens"]].map(([key, label]) => <button key={key} onClick={() => setMode(key)} className={`rounded-md px-3 py-1.5 text-[10px] font-semibold ${mode === key ? "bg-cyan-500/15 text-cyan-200" : "text-slate-500"}`}>{label}</button>)}</div></div>
+        <div className="mt-5 flex min-w-0 items-stretch gap-2 overflow-x-auto pb-2">{stages.map((stage, index) => <div key={stage.name} className="contents"><article className={`min-w-44 flex-1 rounded-xl border p-3 ${stage.tone}`}><p className="text-[9px] font-semibold uppercase tracking-wide text-slate-500">{stage.name}</p><p className="mt-2 text-xl font-semibold text-slate-100">{typeof stage[mode] === "number" ? formatMetric(stage[mode]) : "—"}<span className="ml-1 text-[10px] font-normal text-slate-500">{unit}</span></p><div className="mt-3 space-y-1 border-t border-slate-800/70 pt-2">{stage.rows.filter(([, value]) => typeof value === "number").map(([label, value, suffix]) => <div key={label} className="flex justify-between gap-2 text-[9px]"><span className="text-slate-600">{label}</span><span className="text-slate-300">{formatMetric(value)}{suffix || ""}</span></div>)}</div></article>{index < stages.length - 1 && <div className="flex min-w-16 flex-col items-center justify-center text-cyan-500/60"><span className="text-lg">→</span><span className="text-[8px] text-slate-600">{typeof stages[index + 1][mode] === "number" ? `${formatMetric(stages[index + 1][mode])} ${unit}` : "no sample"}</span></div>}</div>)}</div>
+        {activeLines.length > 0 && <div className="mt-4 h-64 rounded-xl border border-slate-800 bg-slate-950/45 p-2"><ResponsiveContainer width="100%" height="100%"><LineChart data={timeline} margin={{ top: 8, right: 20, left: -8, bottom: 4 }}><CartesianGrid stroke="#1e293b" strokeDasharray="3 3" vertical={false} /><XAxis dataKey="sample" stroke="#64748b" tick={{ fontSize: 9 }} /><YAxis stroke="#64748b" tick={{ fontSize: 9 }} unit={mode === "request" ? " r/s" : " t/s"} /><RechartsTooltip contentStyle={chartTooltipStyle} /><Legend wrapperStyle={{ fontSize: 10 }} />{activeLines.map(([key, name, color]) => <Line key={key} type="monotone" dataKey={key} name={name} stroke={color} strokeWidth={2} dot={false} connectNulls />)}</LineChart></ResponsiveContainer></div>}
+        <p className="mt-3 text-[9px] leading-4 text-slate-600">Unlike Deployment Profiling's live polling, this view uses immutable Prometheus samples saved with the benchmark, so it remains available after the deployment is cleaned up.</p>
+    </section>;
+}
+
+function MechanismChartCard({ title, description, data, children }) {
+    if (!data?.length) return null;
+    return <section className="rounded-xl border border-slate-800 bg-[#090e18] p-4"><h2 className="text-sm font-semibold">{title}</h2><p className="mt-1 text-[10px] text-slate-500">{description}</p><div className="mt-3 h-56"><ResponsiveContainer width="100%" height="100%">{children}</ResponsiveContainer></div></section>;
+}
+
+function GuideMechanismCharts({ benchmarks, profile }) {
+    const item = primaryBenchmark(benchmarks);
+    const metrics = item?.metrics || {};
+    const observability = metrics.observability || {};
+    const timeline = (observability.series || []).map((point, index) => ({ ...point, sample: index + 1 }));
+    const perPod = (metrics.per_pod || observability.per_pod || []).map((pod) => ({
+        pod: String(pod.pod || "pod").replace(/^.*-/, "…"), role: pod.role,
+        requests: pod.request_rate_rps?.mean, output: pod.output_token_rate_tps?.mean,
+        running: pod.running_requests?.mean, waiting: pod.waiting_requests?.mean,
+        kv: pod.kv_cache_usage_percent?.mean, cpu: pod.cpu_usage_cores?.mean,
+    }));
+    const perEndpoint = (metrics.per_endpoint || observability.per_endpoint || []).map((endpoint) => ({
+        endpoint: String(endpoint.endpoint || "endpoint").replace(/^.*-/, "…"),
+        tokens: endpoint.inflight_token_load?.mean, waiting: endpoint.waiting_requests?.mean,
+    }));
+    const common = { stroke: "#64748b", tick: { fontSize: 9 } };
+    const withSignals = (data, keys) => data.some((point) => keys.some((key) => typeof point[key] === "number")) ? data : [];
+    const lineChart = (data, lines, rightAxis = false) => <LineChart data={data} margin={{ top: 8, right: 18, left: -10, bottom: 4 }}><CartesianGrid stroke="#1e293b" strokeDasharray="3 3" vertical={false} /><XAxis dataKey="sample" {...common} /><YAxis yAxisId="left" {...common} /><YAxis yAxisId="right" orientation="right" hide={!rightAxis} {...common} /><RechartsTooltip contentStyle={chartTooltipStyle} /><Legend wrapperStyle={{ fontSize: 10 }} />{lines.map(([key, name, color, axis = "left"]) => <Line key={key} type="monotone" dataKey={key} name={name} stroke={color} strokeWidth={2} dot={false} connectNulls yAxisId={axis} />)}</LineChart>;
+    const barChart = (data, key, name, color) => <BarChart data={data} margin={{ top: 8, right: 10, left: -8, bottom: 20 }}><CartesianGrid stroke="#1e293b" strokeDasharray="3 3" vertical={false} /><XAxis dataKey={data === perEndpoint ? "endpoint" : "pod"} {...common} angle={-20} textAnchor="end" /><YAxis {...common} /><RechartsTooltip contentStyle={chartTooltipStyle} cursor={chartTooltipCursor} /><Bar dataKey={key} name={name} fill={color} radius={[4, 4, 0, 0]} /></BarChart>;
+    if (profile.label === "Optimized Baseline") return <div className="grid gap-5 2xl:grid-cols-2">
+        <MechanismChartCard title="Per-endpoint token load" description="Mean EPP in-flight token load during the exact benchmark window." data={withSignals(perEndpoint, ["tokens"])}>{barChart(perEndpoint, "tokens", "In-flight tokens", "#a78bfa")}</MechanismChartCard>
+        <MechanismChartCard title="Request destination distribution" description="Measured completed-request rate by model-server pod." data={withSignals(perPod, ["requests"])}>{barChart(perPod, "requests", "Requests/s", "#22d3ee")}</MechanismChartCard>
+    </div>;
+    if (profile.label === "P/D Disaggregation") return <div className="grid gap-5 2xl:grid-cols-2">
+        <MechanismChartCard title="Prefill / Decode pressure" description="Running and waiting requests by role-labelled pod." data={withSignals(perPod, ["running", "waiting"])}>{<BarChart data={perPod} margin={{ top: 8, right: 10, left: -8, bottom: 20 }}><CartesianGrid stroke="#1e293b" strokeDasharray="3 3" vertical={false} /><XAxis dataKey="pod" {...common} angle={-20} textAnchor="end" /><YAxis {...common} /><RechartsTooltip contentStyle={chartTooltipStyle} /><Legend wrapperStyle={{ fontSize: 10 }} /><Bar dataKey="running" name="Running" fill="#22d3ee" stackId="requests" /><Bar dataKey="waiting" name="Waiting" fill="#f59e0b" stackId="requests" /></BarChart>}</MechanismChartCard>
+        <MechanismChartCard title="KV transfer health timeline" description="Successful NIXL transfers, failures, and effective transfer bandwidth." data={withSignals(timeline, ["nixl_transfer_rate_rps", "nixl_failed_transfer_rate_rps", "nixl_transfer_bytes_per_second"])}>{lineChart(timeline, [["nixl_transfer_rate_rps", "Successful transfers/s", "#34d399"], ["nixl_failed_transfer_rate_rps", "Failed transfers/s", "#fb7185"], ["nixl_transfer_bytes_per_second", "Bytes/s", "#a78bfa", "right"]], true)}</MechanismChartCard>
+    </div>;
+    if (profile.label === "Precise Prefix Cache Routing") return <div className="grid gap-5 2xl:grid-cols-2">
+        <MechanismChartCard title="Precise index activity" description="Real KV-index lookup, admission, and eviction rates from EPP." data={withSignals(timeline, ["router_index_lookups_per_second", "router_index_admissions_per_second", "router_index_evictions_per_second"])}>{lineChart(timeline, [["router_index_lookups_per_second", "Lookups/s", "#22d3ee"], ["router_index_admissions_per_second", "Admissions/s", "#34d399"], ["router_index_evictions_per_second", "Evictions/s", "#fb7185"]])}</MechanismChartCard>
+        <MechanismChartCard title="Index lookup latency" description="P95 and P99 KV-index lookup latency during the benchmark window." data={withSignals(timeline, ["router_index_lookup_latency_p95_ms", "router_index_lookup_latency_p99_ms"])}>{lineChart(timeline, [["router_index_lookup_latency_p95_ms", "P95 ms", "#f59e0b"], ["router_index_lookup_latency_p99_ms", "P99 ms", "#fb7185"]])}</MechanismChartCard>
+    </div>;
+    if (profile.label === "Tiered Prefix Cache") {
+        const hit = [{ tier: "HBM prefix", value: metrics.mechanism_metrics?.hbm_hit_rate }, { tier: "Lower tier", value: metrics.mechanism_metrics?.lower_tier_hit_rate }, { tier: "Miss", value: metrics.mechanism_metrics?.miss_rate }].filter((entry) => typeof entry.value === "number");
+        return <div className="grid gap-5 2xl:grid-cols-2">
+            <MechanismChartCard title="Offload / restore timeline" description="Measured vLLM transfer bytes per second, separated by transfer_type direction." data={withSignals(timeline, ["kv_offload_bytes_per_second", "kv_restore_bytes_per_second"])}>{lineChart(timeline, [["kv_offload_bytes_per_second", "Offload bytes/s", "#a78bfa"], ["kv_restore_bytes_per_second", "Restore bytes/s", "#22d3ee"]])}</MechanismChartCard>
+            <MechanismChartCard title="Observed cache hit behavior" description="HBM prefix hit, external lower-tier hit, and effective miss indicators are kept separate." data={hit}>{<BarChart data={hit} margin={{ top: 8, right: 10, left: -8, bottom: 4 }}><CartesianGrid stroke="#1e293b" strokeDasharray="3 3" vertical={false} /><XAxis dataKey="tier" {...common} /><YAxis domain={[0, 100]} unit="%" {...common} /><RechartsTooltip contentStyle={chartTooltipStyle} /><Bar dataKey="value" name="Rate" fill="#34d399" radius={[4, 4, 0, 0]} /></BarChart>}</MechanismChartCard>
+        </div>;
+    }
+    return null;
 }
 
 function MechanismEvidenceTab({ benchmarks, profile }) {
     const { metrics } = metricSummary(benchmarks);
-    return <div className="space-y-5"><section className="rounded-xl border border-cyan-500/20 bg-cyan-500/5 p-4"><p className="text-[9px] uppercase tracking-[.18em] text-cyan-300">Core mechanism question</p><p className="mt-2 text-sm text-slate-200">{profile.mechanismQuestion}</p></section><MetricCards items={profile.primaryMetrics.map((label) => ({ label, value: evidenceValue(metrics, label), tone: "text-violet-200" })).filter((item) => item.value != null)} /><GuideEvidenceGrid title="Mechanism Health & Evidence" labels={profile.mechanism} metrics={metrics} /><BenchmarkObservability benchmarks={benchmarks} /></div>;
+    const primary = profile.primaryMetrics.map((label) => { const metadata = metrics?.evidence_contract?.[metricKey(label)]; return { label, value: evidenceValue(metrics, label), unit: metadata?.unit, tone: "text-violet-200" }; });
+    return <div className="space-y-5"><section className="rounded-xl border border-cyan-500/20 bg-cyan-500/5 p-4"><p className="text-[9px] uppercase tracking-[.18em] text-cyan-300">Core mechanism question</p><p className="mt-2 text-sm text-slate-200">{profile.mechanismQuestion}</p></section><MetricCards items={primary} /><GuideMechanismCharts benchmarks={benchmarks} profile={profile} /><GuideEvidenceGrid title="Mechanism Health & Evidence" labels={profile.mechanism} metrics={metrics} /><EvidenceAvailability labels={profile.mechanism} metrics={metrics} /><BenchmarkObservability benchmarks={benchmarks} /></div>;
 }
 
 function SystemAnalysisTab({ benchmarks, profile }) {
@@ -917,11 +1155,15 @@ function SystemAnalysisTab({ benchmarks, profile }) {
     return <div className="space-y-5"><GuideEvidenceGrid title={`${profile.label} system analysis`} labels={profile.system} metrics={metrics} /><ResourceSnapshotCharts benchmarks={benchmarks} /><SystemIntelligence benchmarks={benchmarks} /></div>;
 }
 
-function UnifiedDiagnosisTab({ benchmarks, report, profile }) {
+function UnifiedDiagnosisTab({ benchmarks, report }) {
     const { metrics } = metricSummary(benchmarks);
-    const missing = profile.primaryMetrics.filter((label) => evidenceValue(metrics, label) == null).length;
     const findings = metrics.diagnoses || [];
-    return <div className="space-y-5"><section className="grid gap-3 lg:grid-cols-2">{profile.diagnosis.map((label) => { const finding = findings.find((item) => item.category === label); const severity = finding?.severity || (label === "Metrics Missing" && missing ? "warning" : "info"); const warning = ["warning", "critical"].includes(severity); return <article key={label} className={`rounded-xl border p-4 ${warning ? "border-amber-500/30 bg-amber-500/5" : "border-slate-800 bg-[#090e18]"}`}><div className="flex items-center justify-between gap-3"><h3 className="text-xs font-semibold text-slate-200">{label}</h3><span className={`rounded-full border px-2 py-0.5 text-[9px] uppercase ${warning ? "border-amber-500/30 text-amber-200" : "border-slate-700 text-slate-500"}`}>{severity}</span></div><dl className="mt-3 grid gap-2 text-[10px]"><div><dt className="text-slate-600">Diagnosis Summary</dt><dd className="mt-0.5 text-slate-400">{finding?.diagnosis_summary || (severity === "warning" ? `${missing} primary mechanism metric(s) are unavailable.` : "No rule-triggered issue in the persisted evidence.")}</dd></div><div><dt className="text-slate-600">Evidence</dt><dd className="mt-0.5 break-all text-slate-400">{finding?.evidence ? JSON.stringify(finding.evidence) : "Benchmark, routing, per-pod, deployment, and resource measurements."}</dd></div><div><dt className="text-slate-600">Possible Cause</dt><dd className="mt-0.5 text-slate-400">{finding?.possible_cause || "Evaluated only when the required signals are present."}</dd></div><div><dt className="text-slate-600">Recommended Action</dt><dd className="mt-0.5 text-slate-400">{finding?.recommended_action || "Collect missing evidence or inspect the detailed charts before tuning."}</dd></div></dl></article>; })}</section><ResourceDiagnosis benchmarks={benchmarks} /><DiagnosisPanel benchmarks={benchmarks} report={report} /></div>;
+    const ordered = [...findings].sort((a, b) => ({ critical: 0, warning: 1, info: 2 }[a.severity] ?? 3) - ({ critical: 0, warning: 1, info: 2 }[b.severity] ?? 3));
+    return <div className="space-y-5">
+        {ordered.length ? <section className="grid gap-3 lg:grid-cols-2">{ordered.map((finding, index) => { const severity = finding.severity || "info"; const warning = ["warning", "critical"].includes(severity); return <article key={`${finding.category || "finding"}-${index}`} className={`rounded-xl border p-4 ${warning ? "border-amber-500/30 bg-amber-500/5" : "border-slate-800 bg-[#090e18]"}`}><div className="flex items-center justify-between gap-3"><h3 className="text-xs font-semibold text-slate-200">{finding.category || "Benchmark finding"}</h3><span className={`rounded-full border px-2 py-0.5 text-[9px] uppercase ${warning ? "border-amber-500/30 text-amber-200" : "border-slate-700 text-slate-500"}`}>{severity}</span></div><dl className="mt-3 grid gap-2 text-[10px]"><div><dt className="text-slate-600">Diagnosis Summary</dt><dd className="mt-0.5 text-slate-400">{finding.diagnosis_summary || "A persisted diagnostic rule was triggered."}</dd></div>{finding.evidence && <div><dt className="text-slate-600">Evidence</dt><dd className="mt-0.5 break-all text-slate-400">{displayEvidenceValue(finding.evidence)}</dd></div>}{finding.possible_cause && <div><dt className="text-slate-600">Possible Cause</dt><dd className="mt-0.5 text-slate-400">{finding.possible_cause}</dd></div>}{finding.recommended_action && <div><dt className="text-slate-600">Recommended Action</dt><dd className="mt-0.5 text-slate-300">{finding.recommended_action}</dd></div>}</dl></article>; })}</section> : <section className="rounded-xl border border-emerald-500/25 bg-emerald-500/5 p-4"><div className="flex items-center gap-3"><CheckCircle2 className="h-5 w-5 text-emerald-300" /><div><h2 className="text-sm font-semibold text-emerald-100">No actionable issue was triggered</h2><p className="mt-1 text-[10px] text-slate-400">This means persisted diagnostic rules did not find a problem; it does not override evidence gaps below.</p></div></div></section>}
+        <ResourceDiagnosis benchmarks={benchmarks} />
+        <DiagnosisPanel benchmarks={benchmarks} report={report} />
+    </div>;
 }
 
 export default function OptimizationEvaluationDetails({ onNavigate }) {
@@ -1142,7 +1384,7 @@ export default function OptimizationEvaluationDetails({ onNavigate }) {
                 }) : <p className="rounded-xl border border-slate-800 bg-slate-950/40 p-8 text-center text-sm text-slate-500">{cases.length ? "No deployment cases match this filter." : "No deployment cases are available for this evaluation."}</p>}
                 {visibleCases.length > casePageSize && <div className="flex items-center justify-between border-t border-slate-800/60 pt-3"><span className="text-[10px] text-slate-500">Showing {(casePage - 1) * casePageSize + 1}–{Math.min(casePage * casePageSize, visibleCases.length)} of {visibleCases.length}</span><div className="flex items-center gap-1"><button disabled={casePage === 1} onClick={() => setCasePage((page) => page - 1)} className="inline-flex h-8 items-center gap-1 rounded-lg border border-slate-800 px-2.5 text-[10px] text-slate-300 disabled:opacity-30"><ChevronLeft className="h-3.5 w-3.5" />Previous</button><span className="min-w-16 text-center text-[10px] text-slate-400">{casePage} / {casePageCount}</span><button disabled={casePage === casePageCount} onClick={() => setCasePage((page) => page + 1)} className="inline-flex h-8 items-center gap-1 rounded-lg border border-slate-800 px-2.5 text-[10px] text-slate-300 disabled:opacity-30">Next<ChevronRight className="h-3.5 w-3.5" /></button></div></div>}
             </section>}
-            {activeSection === "diagnosis" && <UnifiedDiagnosisTab benchmarks={benchmarks} report={details.report} profile={guideProfile} />}
+            {activeSection === "diagnosis" && <UnifiedDiagnosisTab benchmarks={benchmarks} report={details.report} />}
         </>}
     </section>;
 }

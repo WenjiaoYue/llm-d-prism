@@ -23,6 +23,13 @@ function escapeCell(input) {
     return String(input ?? "—").replaceAll("|", "\\|").replaceAll("\n", " ");
 }
 
+function evidenceValue(input, unit = "") {
+    if (typeof input === "number") return `${value(input)}${unit ? ` ${unit}` : ""}`;
+    if (typeof input === "string" || typeof input === "boolean") return String(input).replaceAll("_", " ");
+    if (input && typeof input === "object" && (typeof input.value === "number" || typeof input.value === "string")) return evidenceValue(input.value, input.unit || unit);
+    return input && typeof input === "object" ? escapeCell(JSON.stringify(input)) : "—";
+}
+
 function caseName(item) {
     const spec = item.configuration || item.spec || {};
     if (item.kind === "baseline") return item.baseline_type || "baseline";
@@ -110,7 +117,7 @@ export function buildEvaluationMarkdown(details, reportUrl = "") {
         "",
         "### Calibration",
         "",
-        cases.some((item) => item.calibration) ? "Calibration records are included in the resolved case data below." : "Calibration data was not captured for this run.",
+        cases.some((item) => item.calibration) ? "Calibration records are included in the resolved case data below." : "Calibration evidence is unavailable. Repeat the run with calibration enabled before using calibration-dependent conclusions.",
         "",
         "## Benchmark Methodology & Workload",
         "",
@@ -136,6 +143,12 @@ export function buildEvaluationMarkdown(details, reportUrl = "") {
             `|---|${comparisons.map(() => "---|").join("")}`,
             ...METRICS.map(([key, label]) => `| ${label} | ${comparisons.map((item) => `${value(item.guide_metrics?.[key])} vs ${value(item.baseline_metrics?.[key])} (${delta(item.delta_percent?.[key])})`).join(" | ")} |`),
         );
+        lines.push("", "### Comparison validity", "", "| Comparison | Model | Runtime | Accelerator type | Accelerator count | Workload | Valid |", "|---|---|---|---|---|---|---|");
+        comparisons.forEach((item) => {
+            const checks = item.parity?.checks || {};
+            const mark = (key) => checks[key] === true ? "Yes" : checks[key] === false ? "No" : "Unknown";
+            lines.push(`| ${escapeCell(`${item.guide || "Guide"} vs ${item.baseline_type || "baseline"}`)} | ${mark("model")} | ${mark("runtime")} | ${mark("accelerator_type")} | ${mark("accelerator_count")} | ${mark("workload")} | ${item.parity?.valid ? "Yes" : "No"} |`);
+        });
     } else {
         lines.push("", "## Policy Comparison", "", "The required RR, load-only, affinity-only, and full optimized-baseline comparison matrix is incomplete.");
     }
@@ -175,6 +188,10 @@ export function buildEvaluationMarkdown(details, reportUrl = "") {
         const guideCases = cases.filter((item) => (item.configuration || item.spec || {}).guide === guideId);
         const scenarios = [...new Set(guideCases.map((item) => item.scenario_name).filter(Boolean))];
         const configuration = guideCases[0]?.configuration || guideCases[0]?.spec || {};
+        const guideMetrics = guideCases.find((item) => item.metrics)?.metrics || {};
+        const mechanismMetrics = guideMetrics.mechanism_metrics || {};
+        const evidenceContract = guideMetrics.evidence_contract || {};
+        const measuredEvidence = Object.entries(evidenceContract).filter(([, item]) => item?.status === "measured" && item.value != null);
         lines.push(
             "", `## ${section.title}`, "",
             `**Causal path:** ${section.architecture}`, "",
@@ -183,6 +200,14 @@ export function buildEvaluationMarkdown(details, reportUrl = "") {
             `- **Benchmark phases:** ${scenarios.length ? scenarios.join(", ") : benchmark.shared_prefix ? "shared-prefix rate sweep" : benchmark.matrix?.length ? "ISL/OSL/load matrix" : benchmark.workload || "—"}`,
             "", "### Required mechanism evidence", "",
             ...section.evidence.map((item) => `- ${item}`),
+            "", "### Measured mechanism evidence", "",
+            ...(measuredEvidence.length ? [
+                "| Signal | Value | Source |",
+                "|---|---:|---|",
+                ...measuredEvidence.map(([key, item]) => `| ${escapeCell(key.replaceAll("_", " "))} | ${escapeCell(evidenceValue(item.value, item.unit))} | ${escapeCell(item.source)} |`),
+            ] : ["No normalized mechanism evidence was measured for this Guide run."]),
+            "", "### Derived and configured evidence", "",
+            ...(Object.keys(mechanismMetrics).length ? Object.entries(mechanismMetrics).map(([key, item]) => `- **${key.replaceAll("_", " ")}:** ${evidenceValue(item)}`) : ["No derived Guide evidence is available."]),
             "", "### Trade-offs and limitations", "",
             section.tradeoffs,
             "",
@@ -191,7 +216,7 @@ export function buildEvaluationMarkdown(details, reportUrl = "") {
     });
 
     if (!comparisons.some((item) => item.rate_stage_statistics?.rows?.length)) {
-        lines.push("", "## Performance & Capacity Results", "", "A multi-rate capacity sweep was not captured for this run.");
+        lines.push("", "## Performance & Capacity Results", "", "A multi-rate capacity sweep is unavailable. Maximum stable rate and saturation cannot be established from a single load point.");
     }
     const primaryMetrics = completed.find((item) => item.metrics)?.metrics || {};
     lines.push(
@@ -204,7 +229,7 @@ export function buildEvaluationMarkdown(details, reportUrl = "") {
         "", "### Routing & Cache Analysis", "",
         `Prefix cache hit rate: ${value(primaryMetrics.prefix_cache_hit_rate)}. Prefix-group and spillover evidence are reported as unavailable when not present in the immutable result.`,
         "", "### Load Balance Analysis", "",
-        `Token load CV: ${value(primaryMetrics.token_load_cv)}. Per-pod load evidence remains available in the interactive report when captured.`,
+        `Token load CV: ${value(primaryMetrics.token_load_cv)}. Measured per-pod load evidence is included in the interactive report when available.`,
         "", "## Diagnosis & Recommended Actions", "",
         failed.length ? `${failed.length} case(s) failed or were cancelled. Inspect deployment and benchmark logs before interpreting performance deltas.` : "No failed benchmark cases were recorded. Review routing, queue, and resource evidence before promoting the result.",
         "", "## Benchmark Validity & Limitations", "",

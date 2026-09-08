@@ -182,12 +182,45 @@ def test_legacy_rate_stage_report_requires_refresh():
         "comparisons": [{
             "guide_configuration": {"guide": "tiered-prefix-cache"},
             "baseline_configuration": {"guide_variant": "base"},
+            "parity": {"valid": True, "checks": {}},
+            "mechanism_delta_percent": {},
             "rate_stage_statistics": {"rows": [{"rate": 1.0, "guide": {}, "baseline": {}}]},
         }],
     }
 
     assert router._comparison_report_needs_refresh(legacy) is True
     assert router._comparison_report_needs_refresh(current) is False
+
+
+def test_comparison_parity_requires_same_workload_runtime_and_accelerator_budget():
+    common = {
+        "model": "Qwen/Qwen3-32B", "runtime": "vllm", "accelerator": "xpu",
+        "replicas": 2, "tensor_parallel_size": 4, "benchmark": {"workload": "shared-prefix"},
+    }
+    assert router._comparison_parity(common, dict(common))["valid"] is True
+
+    unequal = {**common, "replicas": 1}
+    result = router._comparison_parity(common, unequal)
+    assert result["valid"] is False
+    assert result["checks"]["accelerator_count"] is False
+
+
+def test_tiered_mechanism_uses_runtime_cache_capacity_for_working_set_ratios():
+    record = {
+        "configuration": {"guide": "tiered-prefix-cache", "guideVariant": "native-cpu"},
+        "benchmark": {"shared_prefix": {"num_groups": 4, "system_prompt_len": 1000}},
+        "metrics": {"observability": {"cache_config": {
+            "hbm_capacity_tokens": 2000,
+            "effective_capacity_tokens": 5000,
+        }}},
+    }
+
+    assert router._apply_guide_mechanism_metrics(record) is True
+    mechanism = record["metrics"]["mechanism_metrics"]
+    assert mechanism["working_set_hbm_ratio"] == 2.0
+    assert mechanism["working_set_effective_capacity_ratio"] == 0.8
+    assert mechanism["hbm_capacity"]["status"] == "runtime reported"
+    assert record["metrics"]["evidence_contract"]["hbm_capacity"]["value"]["value"] == 2000
 
 
 def test_evaluate_run_request_defaults_to_no_shared_prefix():

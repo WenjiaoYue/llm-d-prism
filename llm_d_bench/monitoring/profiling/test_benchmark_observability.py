@@ -25,6 +25,17 @@ def test_range_points_sum_series_and_summary_percentiles():
     }
 
 
+def test_cache_config_snapshot_extracts_runtime_token_capacity():
+    snapshot = service._cache_config_snapshot([
+        {"metric": {"pod": "vllm-0", "engine": "0", "block_size": "16", "num_gpu_blocks": "100", "num_cpu_blocks": "25", "kv_cache_size_tokens": "1600"}, "values": [[1, "1"]]},
+        {"metric": {"pod": "vllm-1", "engine": "0", "block_size": "16", "num_gpu_blocks": "100", "num_cpu_blocks": "None", "kv_cache_size_tokens": "1600"}, "values": [[1, "1"]]},
+    ])
+
+    assert snapshot["hbm_capacity_tokens"] == 3200
+    assert snapshot["cpu_capacity_tokens"] == 400
+    assert snapshot["effective_capacity_tokens"] == 3600
+
+
 @pytest.mark.asyncio
 async def test_collect_benchmark_observability_builds_aligned_series(monkeypatch):
     monkeypatch.setattr(
@@ -43,10 +54,15 @@ async def test_collect_benchmark_observability_builds_aligned_series(monkeypatch
             value = "80"
         else:
             value = "75" if "kv_cache_usage" in promql else "4"
-        return [{"metric": {}, "values": [[1000, value], [1005, value]]}]
+        metric = {"endpoint_name": "prefill-0"} if "by (endpoint_name" in promql else {"pod": "prefill-0"}
+        return [{"metric": metric, "values": [[1000, value], [1005, value]]}]
+
+    async def fake_components(_namespace, _cluster_id):
+        return {"epp": ["epp-0"], "prefill": ["prefill-0"], "decode": [], "model-server": []}
 
     monkeypatch.setattr(service, "_prometheus_local_port", fake_port)
     monkeypatch.setattr(service, "_query_range", fake_query_range)
+    monkeypatch.setattr(service, "_discover_components", fake_components)
 
     result = await service.collect_benchmark_observability(
         "execution-1",
@@ -67,6 +83,13 @@ async def test_collect_benchmark_observability_builds_aligned_series(monkeypatch
     assert result["derived"]["token_load_cv"] == 0.0
     assert result["derived"]["request_destination_distribution"][0]["percent"] == 100.0
     assert result["derived"]["avoided_prefill_ratio"] == 100.0
+    assert result["derived"]["kv_transfer_success_rate"] == 50.0
+    assert result["derived"]["matched_blocks_per_lookup"] == 1.0
+    assert result["role_series"][0]["prefill_request_rate_rps"] == 4.0
+    assert result["evidence"]["kv_transfer_success_rate"]["status"] == "measured"
+    assert result["evidence"]["transfer_bandwidth"]["source"] == "vLLM NIXL bytes-transferred histogram"
+    assert result["evidence"]["hbm_capacity"]["status"] == "unavailable"
+    assert "no finite sample" in result["evidence"]["hbm_capacity"]["reason"]
     assert result["router"]["scheduler_latency_p95_ms"]["mean"] == 4.0
     assert datetime.fromisoformat(
         result["series"][0]["timestamp"].replace("Z", "+00:00")

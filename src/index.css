@@ -108,6 +108,7 @@ main details.group:has(summary span:first-child) {
   box-shadow: 0 0 22px rgb(34 211 238 / 0.08);
 }
 
+
 main details.group > summary {
   min-height: 4.25rem;
   padding: 1rem !important;

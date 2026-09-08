@@ -82,9 +82,14 @@ function timestampSuffix() {
     return new Date().toISOString().replace(/\D/g, "").slice(0, 14);
 }
 
+function defaultDeploymentName() {
+    return `evaluation-serving-${timestampSuffix()}`;
+}
+
 function deploymentServiceName(base, artifact, index, suffix) {
     const guide = artifact?.deployable_configuration?.provider_ref || `config-${index + 1}`;
-    return `${base}-${guide}-${index + 1}-${suffix}`
+    const timestampedBase = /-\d{14}$/.test(base) ? base : `${base}-${suffix}`;
+    return `${timestampedBase}-${guide}-${index + 1}`
         .toLowerCase()
         .replace(/[^a-z0-9-]+/g, "-")
         .replace(/^-+|-+$/g, "")
@@ -162,7 +167,7 @@ export default function EvaluationTaskWizard({ onNavigate }) {
     const modelPath = "";
     const [storageVolumes, setStorageVolumes] = useState([]);
     const [sharedRuntime] = useState("vllm");
-    const [deploymentName, setDeploymentName] = useState(returningIntent?.deployment_name || "evaluation-serving");
+    const [deploymentName, setDeploymentName] = useState(returningIntent?.deployment_name || defaultDeploymentName);
     const [imageMode] = useState("use-upstream-image");
     const [runtimeImage] = useState("ghcr.io/llm-d/llm-d-xpu:v0.9.0");
     const [buildSourceUrl] = useState("");
