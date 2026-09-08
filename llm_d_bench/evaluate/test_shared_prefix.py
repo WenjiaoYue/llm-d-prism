@@ -136,6 +136,42 @@ def test_rate_stage_comparison_returns_none_without_both_sides():
     assert router._rate_stage_comparison([{"rate": 1.0, "metrics": {}}], []) is None
 
 
+def test_capacity_metrics_find_stable_goodput_violation_and_saturation():
+    record = {
+        "sla_targets": {"ttft_ms": 500, "ttft_percentile": "p99", "success_rate_min_percent": 99},
+        "metrics": {},
+        "rate_stage_results": [
+            {"rate": 10, "metrics": {"throughput_rps": 9.8, "success_rate": 100, "latency_distributions": {"ttft": {"p99_ms": 400}}}},
+            {"rate": 20, "metrics": {"throughput_rps": 19.4, "success_rate": 99.5, "latency_distributions": {"ttft": {"p99_ms": 450}}}},
+            {"rate": 30, "metrics": {"throughput_rps": 24, "success_rate": 96, "latency_distributions": {"ttft": {"p99_ms": 900}}}},
+        ],
+    }
+
+    assert router._apply_capacity_metrics(record) is True
+    assert record["metrics"]["maximum_stable_qps"] == 20
+    assert record["metrics"]["slo_goodput_rps"] == 19.4
+    assert record["metrics"]["slo_violation_point"] == 30
+    assert record["metrics"]["saturation_point"] == 30
+
+
+def test_rate_stage_observability_is_aligned_and_added_to_stage_metrics():
+    record = {"rate_stage_results": [
+        {"rate": 10, "duration": 10, "metrics": {}},
+        {"rate": 20, "duration": 10, "metrics": {}},
+    ]}
+    observability = {
+        "window": {"start": "2026-09-02T00:00:00Z", "end": "2026-09-02T00:00:20Z"},
+        "series": [
+            {"timestamp": "2026-09-02T00:00:05Z", "queue_depth": 0, "running_requests": 2},
+            {"timestamp": "2026-09-02T00:00:15Z", "queue_depth": 4, "running_requests": 6},
+        ],
+    }
+    router._attach_rate_stage_observability(record, observability)
+    assert record["rate_stage_results"][0]["metrics"]["queue_depth"] == 0
+    assert record["rate_stage_results"][1]["metrics"]["queue_depth"] == 4
+    assert record["rate_stage_results"][1]["observability"]["summary"]["running_requests"]["p99"] == 6
+
+
 def test_legacy_rate_stage_report_requires_refresh():
     legacy = {
         "comparisons": [{

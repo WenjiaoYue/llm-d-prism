@@ -12,20 +12,20 @@ _PROVIDER_CAPABILITIES = {
         "accelerators": ["xpu"],
         "model_servers": ["vllm"],
         "supports_pd": False,
-        "supports_kubernetes_service_baseline": False,
+        "supports_kubernetes_service_baseline": True,
         "evaluation": {
             "default_variant": "",
-            "required_baselines": ["direct-vllm", "router-neutral"],
+            "required_baselines": ["kubernetes-service", "load-only", "affinity-only"],
             "experiment_variable": "routing policy",
             "default_goal": "full-evaluation",
             "goals": [
                 {
                     "id": "full-evaluation", "label": "Full routing evaluation", "recommended": True,
-                    "description": "Blind and neutral routing controls, shared-prefix saturation, and a low-reuse control.",
+                    "description": "Kubernetes RR, load-only, affinity-only, and full routing arms under a shared-prefix saturation sweep.",
                     "scenarios": [
                         {
-                            "id": "shared-prefix", "name": "Guide shared-prefix saturation",
-                            "description": "Measures locality and load-aware routing under reusable long prompts.",
+                            "id": "shared-prefix", "name": "Shared-prefix routing performance",
+                            "description": "Increase request rate for repeated long prompts and measure throughput, TTFT, and prefix locality against the selected references.",
                             "benchmark": {"shared_prefix": {
                                 "num_groups": 150, "num_prompts_per_group": 5,
                                 "system_prompt_len": 6000, "question_len": 1200, "output_len": 1000,
@@ -33,21 +33,11 @@ _PROVIDER_CAPABILITIES = {
                                 "stages": [{"rate": rate, "duration": 60} for rate in (3, 10, 20, 30, 40, 49, 55, 60)],
                             }},
                         },
-                        {
-                            "id": "low-reuse-control", "name": "Low-reuse negative control",
-                            "description": "Checks that affinity does not regress traffic with little reusable prefix state.",
-                            "benchmark": {"shared_prefix": {
-                                "num_groups": 120, "num_prompts_per_group": 1,
-                                "system_prompt_len": 512, "question_len": 1200, "output_len": 1000,
-                                "enable_multi_turn_chat": False, "interval": 60,
-                                "stages": [{"rate": rate, "duration": 60} for rate in (10, 30, 50)],
-                            }},
-                        },
                     ],
                 },
-                {"id": "guide-reproduction", "label": "Guide reproduction", "description": "Run the shared-prefix guide workload against blind, neutral, and optimized routing.", "scenario_ids": ["shared-prefix"]},
+                {"id": "guide-reproduction", "label": "Guide reproduction", "description": "Run the shared-prefix workload across RR, load-only, affinity-only, and full optimized routing.", "scenario_ids": ["shared-prefix"]},
             ],
-            "comparison_arms": ["direct-vllm", "router-neutral", "optimized-baseline"],
+            "comparison_arms": ["kubernetes-service", "load-only", "affinity-only", "optimized-baseline"],
             "evidence": ["Prefix locality", "Per-endpoint token load", "Queue growth", "TTFT and SLO capacity"],
             "validation": ["Expected EPP plugins", "Endpoint discovery", "Prefill calibration", "Router and model metrics"],
             "recommended_workload": {"kind": "shared-prefix", "shared_prefix": {
@@ -76,8 +66,8 @@ _PROVIDER_CAPABILITIES = {
                     "description": "Resource-parity aggregate control plus long-input, negative-control, and geometry workloads.",
                     "scenarios": [
                         {
-                            "id": "long-input", "name": "Guide long-input saturation",
-                            "description": "Exercises Prefill/Decode isolation with a 20:1 ISL:OSL shape.",
+                            "id": "long-input", "name": "P/D long-prompt performance",
+                            "description": "Run long-input requests at increasing concurrency to measure the TTFT and throughput benefit of separating prefill and decode.",
                             "benchmark": {
                                 "matrix": [{"isl": 5000, "osl": 250}],
                                 "concurrency_stages": [
@@ -85,17 +75,6 @@ _PROVIDER_CAPABILITIES = {
                                     {"concurrency": 16, "num_requests": 96},
                                     {"concurrency": 45, "num_requests": 180},
                                 ],
-                            },
-                        },
-                        {
-                            "id": "geometry", "name": "ISL / OSL benefit boundary",
-                            "description": "Shows where transfer and phase isolation help or hurt.",
-                            "benchmark": {
-                                "matrix": [
-                                    {"isl": 200, "osl": 200}, {"isl": 2000, "osl": 200},
-                                    {"isl": 5000, "osl": 250}, {"isl": 10000, "osl": 1000},
-                                ],
-                                "concurrency_stages": [{"concurrency": 8, "num_requests": 64}],
                             },
                         },
                     ],
@@ -198,23 +177,13 @@ _PROVIDER_CAPABILITIES = {
                     "description": "RR, approximate, and precise routing under reuse, load, and a low-reuse control.",
                     "scenarios": [
                         {
-                            "id": "shared-prefix", "name": "Precise locality and saturation",
-                            "description": "Long repeated prefixes exercise exact KV-state lookup and affinity routing.",
+                            "id": "shared-prefix", "name": "Precise prefix-routing performance",
+                            "description": "Increase request rate for repeated long prompts and compare precise KV-aware routing with Kubernetes round-robin.",
                             "benchmark": {"shared_prefix": {
                                 "num_groups": 150, "num_prompts_per_group": 5,
                                 "system_prompt_len": 6000, "question_len": 1200, "output_len": 1000,
                                 "enable_multi_turn_chat": False, "interval": 60,
                                 "stages": [{"rate": rate, "duration": 60} for rate in (3, 10, 20, 30, 40, 49, 55, 60)],
-                            }},
-                        },
-                        {
-                            "id": "low-reuse-control", "name": "Low-reuse negative control",
-                            "description": "Separates load-aware behavior from exact-prefix locality benefit.",
-                            "benchmark": {"shared_prefix": {
-                                "num_groups": 120, "num_prompts_per_group": 1,
-                                "system_prompt_len": 512, "question_len": 1200, "output_len": 1000,
-                                "enable_multi_turn_chat": False, "interval": 60,
-                                "stages": [{"rate": rate, "duration": 60} for rate in (10, 30, 50)],
                             }},
                         },
                     ],

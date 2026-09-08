@@ -19,6 +19,7 @@ def test_unknown_provider_and_capability_are_not_supported() -> None:
     assert provider_capability("unknown") is None
     assert not provider_supports("unknown", "supports_kubernetes_service_baseline")
     assert not provider_supports("optimized-baseline", "unknown_capability")
+    assert provider_supports("optimized-baseline", "supports_kubernetes_service_baseline")
 
 
 def test_deployment_capabilities_expose_provider_ids() -> None:
@@ -40,7 +41,7 @@ def test_evaluation_defaults_are_declarative_and_copy_safe() -> None:
 
 def test_three_additional_guides_expose_complete_evaluation_plans() -> None:
     expected = {
-        "optimized-baseline": (["direct-vllm", "router-neutral"], "shared-prefix"),
+        "optimized-baseline": (["kubernetes-service", "load-only", "affinity-only"], "shared-prefix"),
         "precise-prefix-cache-routing": (["kubernetes-service", "optimized-baseline"], "shared-prefix"),
         "pd-disaggregation": (["direct-vllm"], "matrix"),
     }

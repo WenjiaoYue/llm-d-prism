@@ -153,6 +153,38 @@ def _range_points(results: list[dict]) -> dict[float, float]:
     return points
 
 
+def _range_series(results: list[dict], identity_labels: tuple[str, ...]) -> dict[str, dict[float, float]]:
+    """Preserve labelled range vectors instead of collapsing every pod into one sum."""
+    series: dict[str, dict[float, float]] = {}
+    for index, entry in enumerate(results):
+        labels = entry.get("metric") or {}
+        identity = next((str(labels.get(key)) for key in identity_labels if labels.get(key)), f"series-{index + 1}")
+        points: dict[float, float] = {}
+        for sample in entry.get("values") or []:
+            if len(sample) < 2:
+                continue
+            try:
+                timestamp, number = float(sample[0]), float(sample[1])
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(number):
+                continue
+            points[timestamp] = points.get(timestamp, 0.0) + number
+        if points:
+            target = series.setdefault(identity, {})
+            for timestamp, number in points.items():
+                target[timestamp] = target.get(timestamp, 0.0) + number
+    return series
+
+
+def _coefficient_of_variation(values: list[float]) -> float | None:
+    finite = [value for value in values if math.isfinite(value)]
+    if len(finite) < 2:
+        return 0.0 if finite else None
+    mean = statistics.fmean(finite)
+    return round(statistics.pstdev(finite) / mean, 5) if mean else None
+
+
 def _summary(values: list[float]) -> dict[str, float] | None:
     if not values:
         return None
@@ -525,6 +557,14 @@ async def collect_benchmark_observability(
             "series": [],
             "summary": {},
         }
+    try:
+        components = await _discover_components(namespace, cluster_id)
+    except Exception:
+        logger.warning("Unable to classify benchmark pods by serving role", exc_info=True)
+        components = {role: [] for role in FLOW_ORDER}
+    role_by_pod = {
+        pod: role for role, pods in components.items() for pod in pods
+    }
 
     matcher = f'{{namespace="{namespace}"}}'
     queries = {
@@ -548,11 +588,55 @@ async def collect_benchmark_observability(
             f'finished_reason=~"{FAIL_REASONS}"}}[30s]))'
         ),
     }
+    per_pod_queries = {
+        "request_rate_rps": f'sum(rate(vllm:request_success_total{matcher}[30s])) by (pod)',
+        "running_requests": f'sum(vllm:num_requests_running{matcher}) by (pod)',
+        "waiting_requests": f'sum(vllm:num_requests_waiting{matcher}) by (pod)',
+        "output_token_rate_tps": f'sum(rate(vllm:generation_tokens_total{matcher}[30s])) by (pod)',
+        "kv_cache_usage_percent": f'avg(vllm:kv_cache_usage_perc{matcher}) by (pod) * 100',
+        "prefix_cache_hit_percent": (
+            f'sum(rate(vllm:prefix_cache_hits_total{matcher}[30s])) by (pod)'
+            f' / sum(rate(vllm:prefix_cache_queries_total{matcher}[30s])) by (pod) * 100'
+        ),
+        "cpu_usage_cores": f'sum(rate(container_cpu_usage_seconds_total{{namespace="{namespace}", container!="", image!=""}}[30s])) by (pod)',
+        "memory_working_set_bytes": f'sum(container_memory_working_set_bytes{{namespace="{namespace}", container!="", image!=""}}) by (pod)',
+        "filesystem_read_bytes_per_second": f'sum(rate(container_fs_reads_bytes_total{{namespace="{namespace}", container!="", image!=""}}[30s])) by (pod)',
+        "filesystem_write_bytes_per_second": f'sum(rate(container_fs_writes_bytes_total{{namespace="{namespace}", container!="", image!=""}}[30s])) by (pod)',
+    }
+    router_queries = {
+        "request_rate_rps": f'sum(rate(llm_d_epp_request_total{matcher}[30s]))',
+        "input_token_rate_tps": f'sum(rate(llm_d_epp_request_input_tokens{matcher}[30s]))',
+        "cached_token_rate_tps": f'sum(rate(llm_d_epp_request_cached_tokens{matcher}[30s]))',
+        "scheduler_attempt_rate_rps": f'sum(rate(llm_d_epp_scheduler_attempts_total{matcher}[30s]))',
+        "ready_endpoints": f'avg(llm_d_epp_ready_endpoints{matcher})',
+        "scheduler_latency_p95_ms": (
+            f'histogram_quantile(0.95, sum(rate(llm_d_epp_scheduler_e2e_duration_seconds_bucket{matcher}[30s])) by (le)) * 1000'
+        ),
+        "plugin_latency_p95_ms": (
+            f'histogram_quantile(0.95, sum(rate(llm_d_epp_plugin_duration_seconds_bucket{matcher}[30s])) by (le)) * 1000'
+        ),
+        "pd_decision_rate_rps": f'sum(rate(llm_d_epp_pd_decision_total{matcher}[30s]))',
+        "index_admissions_per_second": f'sum(rate(llm_d_epp_kv_cache_index_admissions_total{matcher}[30s]))',
+        "index_evictions_per_second": f'sum(rate(llm_d_epp_kv_cache_index_evictions_total{matcher}[30s]))',
+        "index_lookups_per_second": f'sum(rate(llm_d_epp_kv_cache_index_lookup_requests_total{matcher}[30s]))',
+        "index_matched_blocks_per_second": f'sum(rate(llm_d_epp_kv_cache_index_lookup_hits_total{matcher}[30s]))',
+        "index_max_pod_hit_blocks_per_second": f'sum(rate(llm_d_epp_kv_cache_index_max_pod_hit_count_total{matcher}[30s]))',
+        "index_lookup_latency_p95_ms": (
+            f'histogram_quantile(0.95, sum(rate(llm_d_epp_kv_cache_index_lookup_latency_seconds_bucket{matcher}[30s])) by (le)) * 1000'
+        ),
+    }
+    per_endpoint_queries = {
+        "inflight_token_load": f'sum(llm_d_epp_inflight_tokens{matcher}) by (pod, endpoint, target_pod, model_server)',
+        "waiting_requests": f'sum(llm_d_epp_per_endpoint_queue_size{matcher}) by (pod, endpoint, target_pod, model_server)',
+    }
     async with httpx.AsyncClient(
         base_url=f"http://127.0.0.1:{local_port}", timeout=10.0
     ) as client:
-        results = await asyncio.gather(
-            *(_query_range(client, query, start, end, step_seconds) for query in queries.values())
+        results, per_pod_results, router_results, per_endpoint_results = await asyncio.gather(
+            asyncio.gather(*(_query_range(client, query, start, end, step_seconds) for query in queries.values())),
+            asyncio.gather(*(_query_range(client, query, start, end, step_seconds) for query in per_pod_queries.values())),
+            asyncio.gather(*(_query_range(client, query, start, end, step_seconds) for query in router_queries.values())),
+            asyncio.gather(*(_query_range(client, query, start, end, step_seconds) for query in per_endpoint_queries.values())),
         )
 
     values_by_metric = {
@@ -575,15 +659,119 @@ async def collect_benchmark_observability(
         for key, points in values_by_metric.items()
         if (stats := _summary(list(points.values()))) is not None
     }
+    per_pod_vectors = {
+        key: _range_series(result, ("pod", "instance"))
+        for key, result in zip(per_pod_queries, per_pod_results)
+    }
+    pod_names = sorted({name for vector in per_pod_vectors.values() for name in vector})
+    per_pod = []
+    for pod_name in pod_names:
+        pod_metrics = {"pod": pod_name, "role": role_by_pod.get(pod_name, "model-server")}
+        for metric_name, vector in per_pod_vectors.items():
+            stats = _summary(list((vector.get(pod_name) or {}).values()))
+            if stats is not None:
+                pod_metrics[metric_name] = stats
+        per_pod.append(pod_metrics)
+
+    router_vectors = {
+        key: _range_points(result) for key, result in zip(router_queries, router_results)
+    }
+    router_summary = {
+        key: stats
+        for key, points in router_vectors.items()
+        if (stats := _summary(list(points.values()))) is not None
+    }
+    metric_availability = {
+        **{key: ("available" if result else "unavailable") for key, result in zip(queries, results)},
+        **{f"per_pod.{key}": ("available" if result else "unavailable") for key, result in zip(per_pod_queries, per_pod_results)},
+        **{f"router.{key}": ("available" if result else "unavailable") for key, result in zip(router_queries, router_results)},
+        **{f"per_endpoint.{key}": ("available" if result else "unavailable") for key, result in zip(per_endpoint_queries, per_endpoint_results)},
+    }
+    per_endpoint_vectors = {
+        key: _range_series(result, ("endpoint", "target_pod", "model_server", "pod"))
+        for key, result in zip(per_endpoint_queries, per_endpoint_results)
+    }
+    endpoint_names = sorted({name for vector in per_endpoint_vectors.values() for name in vector})
+    per_endpoint = []
+    for endpoint_name in endpoint_names:
+        endpoint_metrics = {"endpoint": endpoint_name}
+        for metric_name, vector in per_endpoint_vectors.items():
+            stats = _summary(list((vector.get(endpoint_name) or {}).values()))
+            if stats is not None:
+                endpoint_metrics[metric_name] = stats
+        per_endpoint.append(endpoint_metrics)
+
+    request_means = {
+        item["pod"]: item.get("request_rate_rps", {}).get("mean")
+        for item in per_pod
+        if isinstance(item.get("request_rate_rps", {}).get("mean"), (int, float))
+    }
+    request_total = sum(request_means.values())
+    destination_distribution = [
+        {"pod": pod, "request_rate_rps": rate, "percent": round(rate / request_total * 100, 3) if request_total else None}
+        for pod, rate in request_means.items()
+    ]
+    role_destination_distribution = {
+        role: [item for item in destination_distribution if role_by_pod.get(item["pod"]) == role]
+        for role in ("prefill", "decode")
+    }
+    token_load_means = [
+        item["inflight_token_load"]["mean"] for item in per_endpoint
+        if isinstance(item.get("inflight_token_load", {}).get("mean"), (int, float))
+    ]
+    input_rate = router_summary.get("input_token_rate_tps", {}).get("mean")
+    cached_rate = router_summary.get("cached_token_rate_tps", {}).get("mean")
+    avoided_prefill_ratio = (
+        round(min(100.0, max(0.0, cached_rate / input_rate * 100)), 3)
+        if isinstance(input_rate, (int, float)) and input_rate > 0 and isinstance(cached_rate, (int, float))
+        else None
+    )
+    recomputed_prefill_tokens = (
+        round(max(0.0, input_rate - cached_rate) * duration_seconds)
+        if isinstance(input_rate, (int, float)) and isinstance(cached_rate, (int, float))
+        else None
+    )
+    router_request_rate = router_summary.get("request_rate_rps", {}).get("mean")
+    pd_decision_rate = router_summary.get("pd_decision_rate_rps", {}).get("mean")
+    pd_decision_ratio = (
+        round(min(100.0, max(0.0, pd_decision_rate / router_request_rate * 100)), 3)
+        if isinstance(router_request_rate, (int, float)) and router_request_rate > 0 and isinstance(pd_decision_rate, (int, float))
+        else None
+    )
     return {
         "status": "available" if series else "empty",
         "reason": None if series else "Prometheus returned no samples for the benchmark window",
         "source": "prometheus",
+        "guide_type": getattr(_context, "guide", None),
         "namespace": namespace,
         "window": {"start": start, "end": end},
         "step_seconds": step_seconds,
         "series": series,
         "summary": summary,
+        "per_pod": per_pod,
+        "per_endpoint": per_endpoint,
+        "router": router_summary,
+        "derived": {
+            "token_load_cv": _coefficient_of_variation(token_load_means),
+            "request_destination_distribution": destination_distribution,
+            "prefill_endpoint_distribution": role_destination_distribution["prefill"],
+            "decode_endpoint_distribution": role_destination_distribution["decode"],
+            "avoided_prefill_ratio": avoided_prefill_ratio,
+            "recomputed_prefill_tokens": recomputed_prefill_tokens,
+            "pd_decision_ratio": pd_decision_ratio,
+        },
+        "availability": {
+            "metrics": metric_availability,
+            "prefix_group_stickiness": "not_exposed_by_current_router_metrics",
+            "prefix_group_pod_heatmap": "requires_request_prefix_group_destination_correlation",
+            "affinity_routing_evidence": "not_exposed_by_current_router_metrics",
+            "spillover_routing_evidence": "not_exposed_by_current_router_metrics",
+        },
+        "metric_sources": {
+            "request_destination_distribution": "vLLM completed-request rate grouped by destination pod",
+            "token_load_cv": "llm_d_epp_inflight_tokens grouped by endpoint",
+            "avoided_prefill_ratio": "llm_d_epp_request_cached_tokens / llm_d_epp_request_input_tokens",
+        },
     }
 
 

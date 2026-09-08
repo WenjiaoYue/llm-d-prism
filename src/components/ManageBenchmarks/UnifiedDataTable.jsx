@@ -2525,10 +2525,12 @@ const BenchmarkRow = React.memo(({
                                                              return (
                                                                  <div className="flex-1 flex flex-col min-w-0">
                                                                      {/* Line 1: Model Title on left, Source Tag & Date on right */}
-                                                                     <div className="flex items-center justify-between gap-x-4 gap-y-1 w-full min-w-0">
-                                                                         <div className="flex items-center gap-2 min-w-0 flex-1 overflow-hidden">
-                                                                                     <div className="flex items-center gap-1.5 min-w-0 flex-nowrap overflow-hidden">
-                                                                                         <span className="font-bold text-sm sm:text-base text-slate-800 dark:text-slate-100 truncate block">
+                                                                     <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 w-full min-w-0">
+                                                                         <div className="flex items-center gap-2 min-w-[12rem] flex-1">
+                                                                                     <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                                                                                         <span className="min-w-0 truncate font-bold text-sm sm:text-base text-slate-800 dark:text-slate-100" title={isBrv02
+                                                                                             ? (brv02CustomLabels[runId] || benchmarkData[0]?.runLabel || stat.model_name || stat.model || meta.model_name)
+                                                                                             : (stat.model_name || stat.model || meta.model_name)}>
                                                                                              {isBrv02 
                                                                                                  ? (brv02CustomLabels[runId] || benchmarkData[0]?.runLabel || stat.model_name || stat.model || meta.model_name)
                                                                                                  : (stat.model_name || stat.model || meta.model_name)}

@@ -31,6 +31,15 @@ def test_benchmark_plan_normalizes_multiple_baselines_and_legacy_alias():
     assert plan.baseline_type == "direct-vllm"
 
 
+def test_benchmark_plan_accepts_optimized_baseline_ablation_arms():
+    plan = BenchmarkPlan(
+        id="candidate",
+        configuration_artifact_id="00000000-0000-4000-8000-000000000001",
+        baseline_types=["kubernetes-service", "load-only", "affinity-only"],
+    )
+    assert plan.baseline_types == ["kubernetes-service", "load-only", "affinity-only"]
+
+
 def test_benchmark_plan_disables_all_baselines_when_not_included():
     plan = BenchmarkPlan(
         id="candidate",

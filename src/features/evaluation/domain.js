@@ -31,6 +31,8 @@ const BASELINE_LABELS = Object.freeze({
     "direct-vllm": "Prism plain vLLM reference",
     "router-neutral": "Prism neutral-router reference",
     "router-round-robin": "Prism neutral-router reference",
+    "load-only": "Load-only routing",
+    "affinity-only": "Affinity Policy Only",
     "optimized-baseline": "llm-d optimized-baseline Guide",
     "kubernetes-service": "Kubernetes Service round-robin",
 });

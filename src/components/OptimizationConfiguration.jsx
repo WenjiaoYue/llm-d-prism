@@ -216,6 +216,7 @@ export default function OptimizationConfiguration({ onNavigate, onCancel, onPubl
     const buildSourceUrl = sharedContext?.buildSourceUrl ?? localBuildSourceUrl;
     const [planning, setPlanning] = useState(false);
     const [planResult, setPlanResult] = useState(null);
+    const [generatedYaml, setGeneratedYaml] = useState('');
     const [planError, setPlanError] = useState('');
     const [uploadingConfiguration, setUploadingConfiguration] = useState(false);
     const [uploadError, setUploadError] = useState('');
@@ -1054,7 +1055,7 @@ export default function OptimizationConfiguration({ onNavigate, onCancel, onPubl
                 </div>
             )}
 
-            <section className="border border-slate-800 bg-slate-950/40 p-4">
+            <section id="configuration-cluster" className="border border-slate-800 bg-slate-950/40 p-4">
                 <div className="flex flex-wrap items-start justify-between gap-3">
                     <div>
                         <h2 className="text-sm font-semibold">Target cluster</h2>
@@ -1109,7 +1110,7 @@ export default function OptimizationConfiguration({ onNavigate, onCancel, onPubl
                 )}
             </section>
 
-            <div className="grid gap-3 border border-slate-800 bg-slate-950/40 p-4 sm:grid-cols-2">
+            <div id="configuration-model" className="grid gap-3 border border-slate-800 bg-slate-950/40 p-4 sm:grid-cols-2">
                 <div className="sm:col-span-2">
                     <span className={labelClass}>Model source</span>
                     <select className={inputClass} value={modelSource} onChange={(event) => setModelSource(event.target.value)}>
@@ -1396,23 +1397,30 @@ export default function OptimizationConfiguration({ onNavigate, onCancel, onPubl
                     )}
                 </div>
 
-            {embedded && planResult && <details className="rounded-lg border border-slate-800 p-3" open={validation.status === 'invalid'}>
-                <summary className="cursor-pointer text-xs text-cyan-300">Generated YAML · {validation.status === 'invalid' ? 'needs changes' : 'planning complete'}</summary>
+            {embedded && <footer className="sticky bottom-3 z-30 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-700 bg-slate-950/95 p-3 shadow-xl backdrop-blur">
+                <div className="min-w-0 flex-1" role="status" aria-live="polite">
+                    {operationBusy && <><p className="flex items-center gap-2 text-xs text-cyan-200"><Loader2 className="h-3.5 w-3.5 animate-spin" />{progress || 'Generating deployable YAML…'} <span className="text-slate-500">{elapsedSeconds}s</span></p>{elapsedSeconds >= 15 && <p className="mt-1 text-[10px] text-slate-400">Still working. The Guide source and cluster checks may take a moment.</p>}</>}
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                    <button type="button" disabled={!canGenerate || operationBusy} onClick={generate} className="rounded-lg border border-cyan-500/50 px-3 py-2 text-xs text-cyan-200 hover:bg-cyan-500/10 disabled:opacity-40">Generate YAML</button>
+
+
+                </div>
+            </footer>}
+            {embedded && planResult && <details className="rounded-lg border border-slate-800 p-3" open>
+                <summary className="cursor-pointer text-xs text-cyan-300">Generated YAML</summary>
                 <p className="mt-2 text-[10px] text-slate-500">Deployment and runtime checks happen when you start Evaluation.</p>
                 {(validation.errors || []).map((error) => <p key={error} className="mt-2 text-xs text-rose-300">{error}</p>)}
                 {(validation.warnings || []).map((warning) => <p key={warning} className="mt-2 text-xs text-amber-300">{warning}</p>)}
-                <textarea aria-label="Generated YAML" readOnly value={planResult.plannedDeployment?.content || ''} rows={12} spellCheck={false} className="mt-3 w-full rounded-lg border border-slate-800 bg-slate-950 p-3 font-mono text-[10px] text-slate-300" />
+                <textarea aria-label="Generated YAML" value={generatedYaml || planResult.plannedDeployment?.content || ''} onChange={(event) => setGeneratedYaml(event.target.value)} rows={12} spellCheck={false} className="mt-3 w-full rounded-lg border border-slate-700 bg-slate-950 p-3 font-mono text-[10px] text-slate-300 outline-none focus:border-cyan-500" />
             </details>}
-            {embedded && <footer className="sticky bottom-3 z-30 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-700 bg-slate-950/95 p-3 shadow-xl backdrop-blur">
-                <div className="min-w-0 flex-1" role="status" aria-live="polite">
-                    {operationBusy ? <><p className="flex items-center gap-2 text-xs text-cyan-200"><Loader2 className="h-3.5 w-3.5 animate-spin" />{progress || 'Importing configuration…'} <span className="text-slate-500">{elapsedSeconds}s</span></p><p className="mt-1 text-[10px] text-slate-400">{elapsedSeconds >= 15 ? 'Still working. The Guide source and cluster checks may take a moment.' : 'Your configuration will be saved before the next step.'}</p></> : <><p className="text-xs text-slate-200">Next: choose benchmark traffic</p><p className="mt-1 text-[10px] text-slate-500">YAML is prepared automatically when you save. Deployment starts after Review.</p></>}
-                </div>
-                <div className="flex flex-wrap items-center gap-2">
-                    <button type="button" disabled={!canGenerate || operationBusy} onClick={generate} className="rounded-lg px-3 py-2 text-xs text-slate-400 hover:text-cyan-200 disabled:opacity-40">Preview YAML</button>
-                    <button type="button" disabled={!canGenerate || operationBusy} onClick={() => sendGuideToEvaluate(false)} className="rounded-lg border border-slate-700 px-3 py-2 text-xs text-slate-200 disabled:opacity-40">Save to configurations</button>
-                    <button type="button" disabled={!canGenerate || operationBusy} onClick={() => sendGuideToEvaluate(true)} className="inline-flex items-center gap-1 rounded-lg bg-cyan-400 px-3 py-2 text-xs font-semibold text-slate-950 disabled:opacity-40">Save & continue<ChevronRight className="h-3.5 w-3.5" /></button>
-                </div>
-            </footer>}
+            {embedded && planResult?.plannedDeployment?.content && <div className="flex justify-end gap-2">
+                <button type="button" disabled={validation.status === 'invalid' || publishing} onClick={() => sendGuideToEvaluate(false)} className="inline-flex h-9 items-center rounded-lg border border-slate-700 px-4 text-xs text-slate-200 hover:border-cyan-500/50 disabled:opacity-40">Save &amp; add another</button>
+                <button type="button" disabled={validation.status === 'invalid' || publishing} onClick={() => sendGuideToEvaluate(true)} className="inline-flex h-9 items-center gap-1 rounded-lg bg-cyan-400 px-4 text-xs font-semibold text-slate-950 hover:bg-cyan-300 disabled:opacity-40">
+                    {publishing ? <Loader2 className="h-4 w-4 animate-spin" /> : null}Next<ChevronRight className="h-3.5 w-3.5" />
+                </button>
+            </div>}
+
             <div className="flex justify-end border border-slate-800 bg-slate-900/40 px-4 py-3 text-xs text-slate-500">
                 <button onClick={() => onNavigate('optimization-evaluate')} className="inline-flex items-center gap-1 text-slate-400 hover:text-slate-200">
                     Open Evaluate <ChevronRight className="h-3 w-3" />

@@ -8,6 +8,32 @@ import yaml
 from pydantic import BaseModel, Field, model_validator
 
 
+def validate_inline_workload(content: str) -> dict:
+    """Reject incomplete inline workloads before provisioning benchmark resources."""
+    try:
+        workload = yaml.safe_load(content)
+    except yaml.YAMLError as error:
+        raise ValueError(f"workload_yaml is not valid YAML: {error}") from error
+    if not isinstance(workload, dict):
+        raise ValueError("workload_yaml must contain a YAML mapping")
+    for required in ("load", "api", "data"):
+        if not isinstance(workload.get(required), dict):
+            raise ValueError(f"workload_yaml requires a {required} mapping")
+    load = workload["load"]
+    if load.get("type", "constant") in ("constant", "poisson", "concurrent"):
+        stages = load.get("stages")
+        sweep = load.get("sweep")
+        if stages is not None and (
+            not isinstance(stages, list) or any(not isinstance(stage, dict) or not stage for stage in stages)
+        ):
+            raise ValueError("workload_yaml load.stages must be a list of non-empty stage mappings")
+        if sweep is not None and not isinstance(sweep, dict):
+            raise ValueError("workload_yaml load.sweep must be a mapping")
+        if not stages and not sweep:
+            raise ValueError("workload_yaml requires non-empty load.stages or load.sweep")
+    return workload
+
+
 class RuntimeSpec(BaseModel):
     http_proxy: str = Field(default="", max_length=1000)
     https_proxy: str = Field(default="", max_length=1000)
@@ -101,15 +127,7 @@ class BenchmarkSpec(BaseModel):
         if generators > 1:
             raise ValueError("matrix, shared_prefix, and workload_yaml are mutually exclusive workload generators")
         if self.workload_yaml:
-            try:
-                content = yaml.safe_load(self.workload_yaml)
-            except yaml.YAMLError as error:
-                raise ValueError(f"workload_yaml is not valid YAML: {error}") from error
-            if not isinstance(content, dict):
-                raise ValueError("workload_yaml must contain a YAML mapping")
-            for required in ("load", "api", "data"):
-                if not isinstance(content.get(required), dict):
-                    raise ValueError(f"workload_yaml requires a {required} mapping")
+            validate_inline_workload(self.workload_yaml)
         return self
 
 
@@ -156,10 +174,10 @@ class BenchmarkPlan(BaseModel):
     benchmark: BenchmarkSpec = Field(default_factory=BenchmarkSpec)
     include_baseline: bool = True
     baseline_type: Literal[
-        "direct-vllm", "router-neutral", "router-round-robin", "optimized-baseline", "kubernetes-service",
+        "direct-vllm", "router-neutral", "router-round-robin", "load-only", "affinity-only", "optimized-baseline", "kubernetes-service",
     ] = "direct-vllm"
     baseline_types: list[Literal[
-        "direct-vllm", "router-neutral", "router-round-robin", "optimized-baseline", "kubernetes-service",
+        "direct-vllm", "router-neutral", "router-round-robin", "load-only", "affinity-only", "optimized-baseline", "kubernetes-service",
     ]] = Field(
         default_factory=list, max_length=3
     )

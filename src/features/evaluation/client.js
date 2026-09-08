@@ -1,6 +1,10 @@
 function problemMessage(payload, status) {
     const detail = payload?.detail || payload?.error;
     if (typeof detail === "string") return detail;
+    if (Array.isArray(detail)) return detail.map((item) => {
+        const location = Array.isArray(item?.loc) ? item.loc.filter((part) => part !== "body").join(" → ") : "";
+        return `${location ? `${location}: ` : ""}${item?.msg || "Invalid request"}`;
+    }).join("; ");
     return detail?.message || `Request failed (${status})`;
 }
 

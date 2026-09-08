@@ -62,6 +62,12 @@ async def test_collect_benchmark_observability_builds_aligned_series(monkeypatch
     assert result["series"][0]["external_prefix_cache_hit_percent"] == 25.0
     assert result["summary"]["external_prefix_cache_hit_percent"]["mean"] == 25.0
     assert result["summary"]["queue_depth"]["p99"] == 4.0
+    assert result["per_pod"][0]["request_rate_rps"]["mean"] == 4.0
+    assert result["per_endpoint"][0]["inflight_token_load"]["mean"] == 4.0
+    assert result["derived"]["token_load_cv"] == 0.0
+    assert result["derived"]["request_destination_distribution"][0]["percent"] == 100.0
+    assert result["derived"]["avoided_prefill_ratio"] == 100.0
+    assert result["router"]["scheduler_latency_p95_ms"]["mean"] == 4.0
     assert datetime.fromisoformat(
         result["series"][0]["timestamp"].replace("Z", "+00:00")
     ).tzinfo == timezone.utc

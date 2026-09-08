@@ -20,7 +20,7 @@ import { clearEvaluationIntent, readEvaluationArtifact, readEvaluationIntent, re
 
 const inputClass =
     "mt-1 h-9 w-full border border-slate-700 bg-slate-950 px-2 text-xs text-slate-100 outline-none focus:border-cyan-500";
-const DEFAULT_LOAD_LEVELS = [1, 2, 4, 8];
+const DEFAULT_LOAD_LEVELS = [1, 2, 4, 8, 16];
 const defaultRuntime = {
     http_proxy: "",
     https_proxy: "",

@@ -32,6 +32,7 @@ export function scenariosForGoal(provider, goalId) {
         id: scenario.id,
         name: scenario.name,
         description: scenario.description || "",
+        requirement: scenario.requirement || "optional",
         benchmark: applyRecommendedWorkload({
             harness: "inference-perf", workload: "sanity_random.yaml", parallelism: 1,
             wait_timeout_seconds: 7200, warmup_requests: 2, matrix: [], concurrency_stages: [], shared_prefix: null,
@@ -54,18 +55,26 @@ export function comparisonArms(provider) {
 }
 
 export function applyRecommendedWorkload(current, provider) {
+    const base = current && typeof current === "object" ? current : {};
     const recommended = evaluationCapability(provider).recommended_workload || {};
     return {
-        ...current,
-        matrix: recommended.kind === "matrix" ? recommended.matrix || current.matrix || [] : [],
+        ...base,
+        matrix: recommended.kind === "matrix" ? recommended.matrix || base.matrix || [] : [],
         concurrency_stages: recommended.kind === "matrix"
-            ? recommended.concurrency_stages || current.concurrency_stages || []
+            ? recommended.concurrency_stages || base.concurrency_stages || []
             : [],
         shared_prefix: recommended.kind === "shared-prefix"
-            ? recommended.shared_prefix || current.shared_prefix || null
+            ? recommended.shared_prefix || base.shared_prefix || null
             : null,
         workload_yaml: null,
     };
+}
+
+export function benchmarkWorkloadMode(benchmark) {
+    if (benchmark?.shared_prefix) return "shared-prefix";
+    if (benchmark?.matrix?.length) return "matrix";
+    if (benchmark?.workload_yaml) return "yaml";
+    return "profile";
 }
 
 export function configurationSummary(artifact, provider) {

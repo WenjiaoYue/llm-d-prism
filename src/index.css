@@ -22,11 +22,21 @@
   display: none !important;
 }
 
-/* Compatibility with the legacy editor markup: its first two direct sections
-   are Target cluster and shared Model/runtime inputs. */
-[data-evaluation-configuration-editor] > section > section:nth-of-type(1),
-[data-evaluation-configuration-editor] > section > section:nth-of-type(2) {
+/* The Evaluation wizard already owns the page title and flow guidance. Keep the
+   embedded editor focused on configuration fields and actions only. */
+[data-evaluation-configuration-editor] > section > header,
+[data-evaluation-configuration-editor] > section > footer > div[role="status"] {
   display: none !important;
+}
+
+[data-evaluation-configuration-editor] > section > footer {
+  position: static !important;
+  justify-content: flex-end !important;
+  border: 0 !important;
+  background: transparent !important;
+  padding: 0.5rem 0 !important;
+  box-shadow: none !important;
+  backdrop-filter: none !important;
 }
 
 /* Current standalone editor renders shared model/runtime inputs as the first
@@ -62,6 +72,97 @@
 [data-evaluation-configuration-editor] nav button:nth-child(1),
 [data-evaluation-configuration-editor] nav button:nth-child(2) {
   display: none !important;
+}
+
+[data-evaluation-configuration-editor] details.group {
+  border-color: rgb(34 211 238 / 0.55) !important;
+  background: linear-gradient(135deg, rgb(8 145 178 / 0.14), rgb(2 6 23 / 0.9)) !important;
+  box-shadow: 0 0 24px rgb(34 211 238 / 0.08);
+}
+
+[data-evaluation-configuration-editor] details.group > summary {
+  min-height: 4.25rem;
+  padding: 1rem !important;
+}
+
+[data-evaluation-configuration-editor] details.group > summary span.block:first-child {
+  color: rgb(207 250 254) !important;
+  font-size: 0.875rem !important;
+  font-weight: 700 !important;
+}
+
+[data-evaluation-configuration-editor] > section > footer button:last-child {
+  min-width: 12rem;
+  border-color: rgb(103 232 249) !important;
+  background: rgb(34 211 238) !important;
+  color: rgb(8 15 30) !important;
+  font-weight: 700 !important;
+  box-shadow: 0 8px 24px rgb(8 145 178 / 0.25);
+}
+
+/* Configuration editor hierarchy: keep capacity guidance compact and make the
+   optional tuning path plus final YAML action impossible to overlook. */
+main details.group:has(summary span:first-child) {
+  border-color: rgb(34 211 238 / 0.5) !important;
+  background: linear-gradient(135deg, rgb(8 145 178 / 0.13), rgb(2 6 23 / 0.92)) !important;
+  box-shadow: 0 0 22px rgb(34 211 238 / 0.08);
+}
+
+main details.group > summary {
+  min-height: 4.25rem;
+  padding: 1rem !important;
+}
+
+main details.group > summary span.block:first-child {
+  color: rgb(207 250 254) !important;
+  font-size: 0.875rem !important;
+  font-weight: 700 !important;
+}
+
+main button:has(> svg.lucide-wand-sparkles) {
+  min-width: 10rem;
+  border-color: rgb(103 232 249) !important;
+  background: rgb(34 211 238) !important;
+  color: rgb(8 15 30) !important;
+  font-weight: 700 !important;
+  box-shadow: 0 8px 24px rgb(8 145 178 / 0.25);
+}
+
+/* Evidence views should emphasize measured signals, not repeat a paragraph for
+   every optional metric that the runtime did not expose. */
+main span:has(> :only-child) + p.text-slate-600 {
+  display: none;
+}
+
+/* Keep both Configuration entry paths visually prominent in the Evaluate
+   wizard. The existing-configuration picker follows the setup summary and
+   selected-configuration grid as the first details panel in this step. */
+.compact-evaluation-wizard main > div.min-w-0.space-y-6 > details:first-of-type {
+  border-color: rgb(34 211 238 / 0.55) !important;
+  background: linear-gradient(135deg, rgb(8 145 178 / 0.16), rgb(30 64 175 / 0.09)) !important;
+  box-shadow: 0 0 24px rgb(34 211 238 / 0.08);
+  transition: border-color 150ms ease, box-shadow 150ms ease, transform 150ms ease;
+}
+
+.compact-evaluation-wizard main > div.min-w-0.space-y-6 > details:first-of-type:hover {
+  border-color: rgb(103 232 249 / 0.8) !important;
+  box-shadow: 0 8px 30px rgb(34 211 238 / 0.14);
+  transform: translateY(-2px);
+}
+
+.compact-evaluation-wizard main > div.min-w-0.space-y-6 > details:first-of-type > summary {
+  min-height: 4.5rem;
+  border-radius: 0.75rem;
+  outline: none;
+}
+
+.compact-evaluation-wizard main > div.min-w-0.space-y-6 > details:first-of-type > summary:focus-visible {
+  box-shadow: 0 0 0 2px rgb(103 232 249);
+}
+
+.compact-evaluation-wizard main > div.min-w-0.space-y-6 > details:first-of-type > summary h3 {
+  font-size: 0.875rem;
+  color: rgb(207 250 254);
 }
 
 @source "./**/*.{js,jsx}";

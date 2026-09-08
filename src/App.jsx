@@ -315,7 +315,7 @@ function App() {
             {currentView === 'model-cache' && <ModelCachePage onNavigate={handleNavigate} />}
             {currentView === 'optimization-deployments' && <DeploymentManagementPage onNavigate={handleNavigate} />}
             {currentView === 'model-market' && <ModelMarketPage onNavigate={handleNavigate} />}
-            {currentView === 'optimization-evaluate' && <EvaluationDashboardEntry onNavigate={handleNavigate} />}
+            {['optimization-evaluate', 'optimization-evaluate-new'].includes(currentView) && <div hidden={currentView !== 'optimization-evaluate'}><EvaluationDashboardEntry onNavigate={handleNavigate} /></div>}
             {currentView === 'optimization-evaluate-new' && <EvaluationTaskWizard onNavigate={handleNavigate} />}
             {currentView === 'optimization-evaluation-details' && <OptimizationEvaluationDetails onNavigate={handleNavigate} />}
             {currentView === 'optimization-explore' && <OptimizationConfigurationEntry onNavigate={handleNavigate} />}

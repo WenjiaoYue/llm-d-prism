@@ -4,6 +4,8 @@ import {
     ChevronRight, Code2, Ellipsis, ExternalLink, GitCompareArrows, Pencil, Play, Plus, RefreshCw, Settings2, SlidersHorizontal, Trash2,
 } from "lucide-react";
 import EvaluationConfigurationEditor from "./EvaluationConfigurationEditor";
+import BenchmarkInputs from "./evaluation/BenchmarkInputs";
+import { BUILT_IN_SUITES, suiteScenarioPayload } from "./evaluation/benchmarkSuites";
 import { Badge, Button, Modal } from "./ui";
 import { StorageVolumeSelect } from "./common/StorageVolumeSelect";
 import { listStorageVolumes } from "./StorageManagement/storageManagementBackend";
@@ -14,7 +16,7 @@ import { getDeploymentExecutions } from "./OptimizationWorkspace/remoteDeployBac
 import { loadGuideCatalog, planGuideDeployment } from "./OptimizationWorkspace/guidePlanningBackend";
 import { createBenchmarkRun, createEvaluation } from "../features/evaluation/client";
 import {
-    applyRecommendedWorkload, comparisonArms, configurationSummary, defaultEvaluationGoal,
+    applyRecommendedWorkload, benchmarkWorkloadMode, comparisonArms, configurationSummary, defaultEvaluationGoal,
     evaluationEvidence, evaluationGoals, evaluationValidation, requiredBaselineTypes, scenariosForGoal,
 } from "../features/evaluation/capabilities";
 import { matchesEvaluationSetup, retainCompatibleConfigurations } from "../features/evaluation/setup";
@@ -23,6 +25,7 @@ import { readEvaluationIntent, storeEvaluationIntent } from "../features/evaluat
 import { MODELS } from "../data/modelCatalog";
 
 const STEPS = ["Evaluation Setup", "Configurations", "Benchmark", "Review"];
+const DEFAULT_LOAD_LEVELS = [1, 2, 4, 8, 16];
 const inputClass = "mt-1 h-10 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 text-xs text-slate-100 outline-none focus:border-cyan-400";
 
 function artifactCluster(artifact) {
@@ -58,6 +61,18 @@ function benchmarkLabel(benchmark) {
     return benchmark?.workload || "Guide-recommended traffic";
 }
 
+function expandTestLoadSweep(tests) {
+    return tests.flatMap((test) => {
+        if (benchmarkWorkloadMode(test.benchmark) !== "profile") return [test];
+        return DEFAULT_LOAD_LEVELS.map((parallelism) => ({
+            ...test,
+            id: `${test.id}-load-${parallelism}`,
+            name: `${test.name} · load ${parallelism}`,
+            benchmark: { ...test.benchmark, parallelism },
+        }));
+    });
+}
+
 function defaultTaskName(guide) {
     const label = guide?.label || "Evaluation";
     return `${label} · ${new Date().toLocaleDateString(undefined, { month: "short", day: "2-digit" })}`;
@@ -78,6 +93,20 @@ function deploymentServiceName(base, artifact, index, suffix) {
 
 function SectionLabel({ children }) {
     return <p className="text-[9px] font-bold uppercase tracking-[0.18em] text-slate-500">{children}</p>;
+}
+
+function canonicalize(value) {
+    if (Array.isArray(value)) return value.map(canonicalize);
+    if (value && typeof value === "object") return Object.keys(value).sort().reduce((result, key) => {
+        result[key] = canonicalize(value[key]);
+        return result;
+    }, {});
+    return value;
+}
+
+async function sha256(value) {
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
+    return `sha256:${Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("")}`;
 }
 
 function configurationFacts(artifact, provider) {
@@ -116,12 +145,15 @@ export default function EvaluationTaskWizard({ onNavigate }) {
     const [artifactIds, setArtifactIds] = useState([]);
     const [configurationSources, setConfigurationSources] = useState({});
     const [openMenuId, setOpenMenuId] = useState("");
+    const [cloningArtifactId, setCloningArtifactId] = useState("");
     const [yamlArtifact, setYamlArtifact] = useState(null);
     const [yamlText, setYamlText] = useState("");
     const [yamlLoading, setYamlLoading] = useState(false);
+    const [yamlSaving, setYamlSaving] = useState(false);
     const [comparisonGuides, setComparisonGuides] = useState([]);
     const [comparisonParameters, setComparisonParameters] = useState({});
     const [editingComparisonGuide, setEditingComparisonGuide] = useState("");
+    const [selectedBaselines, setSelectedBaselines] = useState([]);
     const [includeRawVllm, setIncludeRawVllm] = useState(false);
     const [goal, setGoal] = useState("");
     const [sharedModel, setSharedModel] = useState(returningIntent?.workloads?.[0]?.model || "Qwen/Qwen3-0.6B");
@@ -146,9 +178,11 @@ export default function EvaluationTaskWizard({ onNavigate }) {
     const [customizeBenchmark, setCustomizeBenchmark] = useState(false);
     const [customBenchmark, setCustomBenchmark] = useState(null);
     const [workloadMode, setWorkloadMode] = useState("profile");
+    const [suiteProfileId, setSuiteProfileId] = useState("custom");
+    const [suiteScenarioIds, setSuiteScenarioIds] = useState([]);
+    const [suiteDefaults, setSuiteDefaults] = useState({ isl: 256, osl: 128, concurrency: 1, requests: 32 });
     const [selectedTestIds, setSelectedTestIds] = useState([]);
     const [preserveDeployment, setPreserveDeployment] = useState(false);
-    const [executionMode, setExecutionMode] = useState("sequential");
     const [minimumSuccessRate, setMinimumSuccessRate] = useState(99);
     const [configurationEditor, setConfigurationEditor] = useState(null);
     const [targetMode, setTargetMode] = useState("configurations");
@@ -159,6 +193,20 @@ export default function EvaluationTaskWizard({ onNavigate }) {
     const [loading, setLoading] = useState(true);
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState("");
+
+    useEffect(() => {
+        if (!openMenuId) return undefined;
+        const closeMenu = () => setOpenMenuId("");
+        const closeOnEscape = (event) => {
+            if (event.key === "Escape") closeMenu();
+        };
+        window.addEventListener("click", closeMenu);
+        window.addEventListener("keydown", closeOnEscape);
+        return () => {
+            window.removeEventListener("click", closeMenu);
+            window.removeEventListener("keydown", closeOnEscape);
+        };
+    }, [openMenuId]);
 
     useEffect(() => {
         Promise.all([loadGuideCatalog(), loadConfigurationCapabilities(), loadConfigurationArtifacts(), getDeploymentExecutions({ status: "ready" }).catch(() => [])])
@@ -271,6 +319,7 @@ export default function EvaluationTaskWizard({ onNavigate }) {
         : storageVolumeId ? { state: 'ready' }
         : { state: 'no-volume' };
     const sharedContext = { cluster: clusterLoading ? {} : cluster, clusterHardware, model: sharedModel, modelSource, modelPath: modelSource === 'auto-cache' ? storageVolumes.find((item) => item.id === storageVolumeId)?.localDisk?.hostPath || '' : modelPath, storageVolumeId, modelServer: sharedRuntime, deploymentName, imageMode, image: runtimeImage, buildSourceUrl, storageVolume: storageVolumes.find((item) => item.id === storageVolumeId), cacheValidation };
+    const compatibleSavedArtifacts = artifacts.filter((item) => matchesEvaluationSetup(item, sharedContext));
     const modelOptions = [...new Set([...MODELS.map((item) => item.repository), ...cachedModelIds])].filter(Boolean).sort();
     const recommendedBenchmark = benchmarkFor(provider);
     const effectiveBenchmark = customBenchmark || recommendedBenchmark;
@@ -279,14 +328,22 @@ export default function EvaluationTaskWizard({ onNavigate }) {
     const selectedGoal = goals.find((item) => item.id === goal) || goals[0];
     const scenarios = scenariosForGoal(provider, selectedGoal?.id);
     const recommendedTests = scenarios.length ? scenarios : [{ id: "recommended", name: "Recommended benchmark", description: "Guide-recommended performance test.", benchmark: recommendedBenchmark }];
-    const tests = customizeBenchmark && customBenchmark
-        ? [{ id: "custom", name: "Custom benchmark", description: "User-selected benchmark runner and workload controls.", benchmark: customBenchmark }]
-        : recommendedTests.filter((item) => selectedTestIds.includes(item.id));
+    const recommendedTestKey = `${template}:${selectedGoal?.id || ''}:${recommendedTests.map((item) => item.id).join('|')}`;
+    const selectedRecommendedTests = recommendedTests.filter((item) => selectedTestIds.includes(item.id));
+    const suiteProfile = BUILT_IN_SUITES.find((item) => item.id === suiteProfileId);
+    const tests = suiteProfile
+        ? suiteProfile.scenarios
+            .filter((item) => suiteScenarioIds.includes(item.id))
+            .map((item) => suiteScenarioPayload(item, suiteDefaults, effectiveBenchmark))
+        : customizeBenchmark && customBenchmark
+            ? [{ id: "custom", name: "Custom workload", description: "Custom benchmark workload.", benchmark: customBenchmark }]
+            : selectedRecommendedTests;
+    const executionTests = expandTestLoadSweep(tests);
     const evidence = evaluationEvidence(provider);
     const validation = evaluationValidation(provider);
     const arms = comparisonArms(provider);
-    const comparisonTargetCount = comparisonGuides.length + (includeRawVllm ? 1 : 0);
-    const runCount = targetMode === "existing" ? tests.length : (selectedArtifacts.length + baselines.length + comparisonTargetCount) * tests.length;
+    const effectiveBaselines = [...new Set([...selectedBaselines, ...(includeRawVllm ? ["direct-vllm"] : [])])];
+    const runCount = targetMode === "existing" ? executionTests.length : (selectedArtifacts.length + effectiveBaselines.length + comparisonGuides.length) * executionTests.length;
     const artifactSummaries = selectedArtifacts.map((item) => configurationSummary(item, providers.get(item.deployable_configuration?.provider_ref)));
     const parity = artifactSummaries.length < 2 ? { model: true, cluster: true, runtime: true } : {
         model: new Set(artifactSummaries.map((item) => item.model)).size === 1,
@@ -295,13 +352,19 @@ export default function EvaluationTaskWizard({ onNavigate }) {
     };
     const candidateRunMatrix = selectedArtifacts.flatMap((selectedArtifact, artifactIndex) => {
         const itemSummary = artifactSummaries[artifactIndex];
-        return tests.map((test) => ({ configuration: `${String.fromCharCode(65 + artifactIndex)} · ${itemSummary?.guide}`, test: test.name, type: "Common" }));
+        return executionTests.map((test) => ({ configuration: `${String.fromCharCode(65 + artifactIndex)} · ${itemSummary?.guide}`, test: test.name, type: "Common" }));
     });
-    const referenceRunMatrix = baselines.flatMap((baseline) => tests.map((test) => ({ configuration: comparisonName(baseline), test: test.name, type: "Reference" })));
-    const runMatrix = [...candidateRunMatrix, ...referenceRunMatrix];
+    const referenceRunMatrix = effectiveBaselines.flatMap((baseline) => executionTests.map((test) => ({ configuration: comparisonName(baseline), test: test.name, type: "Reference" })));
+    const comparisonRunMatrix = comparisonGuides.flatMap((guideId) => executionTests.map((test) => ({ configuration: providers.get(guideId)?.label || guideId, test: test.name, type: "Comparison" })));
+    const existingRunMatrix = targetMode === "existing" ? executionTests.map((test) => ({ configuration: "Existing deployment", test: test.name, type: "Candidate" })) : [];
+    const runMatrix = [...existingRunMatrix, ...candidateRunMatrix, ...comparisonRunMatrix, ...referenceRunMatrix];
+    const loadLevels = [...new Set(executionTests.flatMap((test) => test.benchmark?.shared_prefix?.stages?.map((stage) => stage.rate)
+        || test.benchmark?.concurrency_stages?.map((stage) => stage.concurrency)
+        || [test.benchmark?.parallelism]).filter((value) => value != null))].sort((a, b) => a - b);
 
     useEffect(() => {
         setGoal(defaultEvaluationGoal(providers.get(template)));
+        setSelectedBaselines([]);
         setCustomizeBenchmark(false);
         setCustomBenchmark(null);
         setWorkloadMode("profile");
@@ -311,7 +374,18 @@ export default function EvaluationTaskWizard({ onNavigate }) {
 
     useEffect(() => {
         setSelectedTestIds(recommendedTests.map((item) => item.id));
-    }, [template, selectedGoal?.id]); // eslint-disable-line react-hooks/exhaustive-deps
+    }, [recommendedTestKey]); // eslint-disable-line react-hooks/exhaustive-deps
+
+    useEffect(() => {
+        if (step !== 2 || customBenchmark) return;
+        const next = structuredClone(recommendedBenchmark || benchmarkFor(provider));
+        if (next.shared_prefix) {
+            next.shared_prefix.stages = [next.shared_prefix.stages?.[0] || { rate: 1, duration: 60 }];
+        }
+        setCustomBenchmark(next);
+        setCustomizeBenchmark(true);
+        setWorkloadMode(benchmarkWorkloadMode(next));
+    }, [step, customBenchmark, recommendedBenchmark, provider]);
 
     const selectedClusters = new Set(selectedArtifacts.map((item) => artifactCluster(item).session_id).filter(Boolean));
     const setupIssues = [
@@ -352,10 +426,14 @@ export default function EvaluationTaskWizard({ onNavigate }) {
         if (nextArtifacts.length && (!selectedArtifacts.length || configurationEditor?.artifact?.artifact_id === selectedArtifacts[0]?.artifact_id)) {
             setTemplate(nextArtifacts[0].deployable_configuration?.provider_ref || template);
         }
-        setConfigurationNotice(`${nextArtifacts.length} deployable YAML configuration${nextArtifacts.length === 1 ? '' : 's'} saved.`);
+        setConfigurationNotice(`${nextArtifacts.length} deployable YAML configuration${nextArtifacts.length === 1 ? '' : 's'} saved and selected.`);
         setEditorBusy(false);
-        setConfigurationEditor(null);
-        if (advance) setStep(2);
+        if (advance === 'another') {
+            setConfigurationEditor({ guideId: configurationEditor?.guideId || template, mode: 'defaults', artifact: null, key: `next-${Date.now()}` });
+        } else {
+            setConfigurationEditor(null);
+            setStep(1);
+        }
     };
 
     const leaveSetupFor = (view) => {
@@ -404,6 +482,44 @@ export default function EvaluationTaskWizard({ onNavigate }) {
         }
     };
 
+    const saveEditedYaml = async () => {
+        if (!yamlArtifact || !yamlText.trim()) return;
+        setYamlSaving(true);
+        try {
+            const source = yamlArtifact.deployable_configuration;
+            const manifestChecksum = await sha256(yamlText);
+            const content = {
+                ...source.content,
+                officialGuide: {
+                    ...(source.content?.officialGuide || {}),
+                    renderedManifest: yamlText,
+                    manifestChecksum,
+                },
+            };
+            const nextConfiguration = {
+                ...source,
+                content,
+                checksum: await sha256(JSON.stringify(canonicalize(content))),
+                provenance: {
+                    ...(source.provenance || {}),
+                    edited_from_artifact_id: yamlArtifact.artifact_id,
+                    edited_at: new Date().toISOString(),
+                },
+            };
+            const saved = await saveConfiguration(nextConfiguration, `evaluation-edited-${Date.now()}.yaml`);
+            const nextArtifact = saved.artifact;
+            setArtifacts((current) => [nextArtifact, ...current]);
+            setArtifactIds((current) => current.map((id) => id === yamlArtifact.artifact_id ? nextArtifact.artifact_id : id));
+            setConfigurationSources((current) => ({ ...current, [nextArtifact.artifact_id]: "YAML edited" }));
+            setConfigurationNotice("Edited YAML saved as a new configuration and kept selected.");
+            setYamlArtifact(null);
+        } catch (nextError) {
+            setError(nextError.message || "Unable to save edited YAML");
+        } finally {
+            setYamlSaving(false);
+        }
+    };
+
     const removeArtifact = async (artifact) => {
         if (!window.confirm("Delete this deployed configuration YAML? Historical Evaluation evidence is retained.")) return;
         try {
@@ -413,6 +529,34 @@ export default function EvaluationTaskWizard({ onNavigate }) {
             if (yamlArtifact?.artifact_id === artifact.artifact_id) setYamlArtifact(null);
         } catch (nextError) {
             setError(nextError.message || "Unable to delete configuration");
+        }
+    };
+
+    const cloneArtifact = async (artifact) => {
+        if (!artifact?.deployable_configuration || cloningArtifactId) return;
+        setCloningArtifactId(artifact.artifact_id);
+        setOpenMenuId("");
+        try {
+            const source = artifact.deployable_configuration;
+            const clonedConfiguration = {
+                ...source,
+                provenance: {
+                    ...(source.provenance || {}),
+                    cloned_from_artifact_id: artifact.artifact_id,
+                    cloned_at: new Date().toISOString(),
+                },
+            };
+            const providerName = source.provider_ref || source.type || "configuration";
+            const saved = await saveConfiguration(clonedConfiguration, `${providerName}-clone-${Date.now()}.yaml`);
+            const clone = saved.artifact;
+            setArtifacts((current) => [clone, ...current]);
+            setArtifactIds((current) => [...current, clone.artifact_id]);
+            setConfigurationSources((current) => ({ ...current, [clone.artifact_id]: "Cloned" }));
+            setConfigurationNotice("Identical configuration cloned and selected. Use Edit only when changes are needed.");
+        } catch (nextError) {
+            setError(nextError.message || "Unable to clone configuration");
+        } finally {
+            setCloningArtifactId("");
         }
     };
 
@@ -434,24 +578,30 @@ export default function EvaluationTaskWizard({ onNavigate }) {
     const enableBenchmarkCustomization = () => {
         setCustomizeBenchmark(true);
         if (customBenchmark) return;
-        const next = structuredClone(recommendedBenchmark);
+        const next = structuredClone(recommendedBenchmark || benchmarkFor(provider));
         setCustomBenchmark(next);
-        setWorkloadMode(next.shared_prefix ? "shared-prefix" : next.matrix?.length ? "matrix" : next.workload_yaml ? "yaml" : "profile");
+        setWorkloadMode(benchmarkWorkloadMode(next));
     };
 
-    const selectWorkloadMode = (mode) => {
+    const selectWorkloadMode = (mode, baseBenchmark = null) => {
         setWorkloadMode(mode);
         setCustomBenchmark((current) => ({
-            ...(current || recommendedBenchmark),
-            matrix: mode === "matrix" ? current?.matrix?.length ? current.matrix : [{ isl: 1024, osl: 128 }] : [],
-            concurrency_stages: mode === "matrix" ? current?.concurrency_stages?.length ? current.concurrency_stages : [{ concurrency: 1, num_requests: 32 }] : [],
-            shared_prefix: mode === "shared-prefix" ? current?.shared_prefix || {
+            ...(current || baseBenchmark || recommendedBenchmark),
+            matrix: mode === "matrix" ? current?.matrix?.length ? current.matrix : baseBenchmark?.matrix?.length ? baseBenchmark.matrix : [{ isl: 1024, osl: 128 }] : [],
+            concurrency_stages: mode === "matrix" ? current?.concurrency_stages?.length ? current.concurrency_stages : baseBenchmark?.concurrency_stages?.length ? baseBenchmark.concurrency_stages : [{ concurrency: 1, num_requests: 32 }] : [],
+            shared_prefix: mode === "shared-prefix" ? current?.shared_prefix || baseBenchmark?.shared_prefix || {
                 num_groups: 60, num_prompts_per_group: 5, system_prompt_len: 3000,
                 question_len: 256, output_len: 256, enable_multi_turn_chat: false,
                 interval: 60, stages: [{ rate: 1, duration: 60 }],
             } : null,
-            workload_yaml: mode === "yaml" ? current?.workload_yaml || "load:\n  type: constant\napi:\n  type: completion\ndata:\n  type: random\n" : null,
+            workload_yaml: mode === "yaml" ? current?.workload_yaml || "load:\n  type: constant\n  stages:\n    - rate: 1\n      duration: 30\napi:\n  type: completion\n  streaming: true\ndata:\n  type: random\n  input_distribution: {min: 1024, max: 1024, mean: 1024, std_dev: 0}\n  output_distribution: {min: 128, max: 128, mean: 128, std_dev: 0}\n" : null,
         }));
+    };
+
+    const selectSuiteProfile = (profileId) => {
+        setSuiteProfileId(profileId);
+        const profile = BUILT_IN_SUITES.find((item) => item.id === profileId);
+        setSuiteScenarioIds(profile ? profile.scenarios.map((scenario) => scenario.id) : []);
     };
 
     const createComparisonArtifacts = async () => {
@@ -472,23 +622,31 @@ export default function EvaluationTaskWizard({ onNavigate }) {
             const parameters = comparisonParameters[guideId] || {};
             const replicas = Number(parameters.replicas || sourceDecode.replicaCount || sourceDecode.replicas || 1);
             const tp = Number(parameters.tensorParallelSize || sourceDecode.tensorParallelSize || sourceDecode.tensor_parallel_size || 1);
+            const maxModelLen = Number(parameters.maxModelLen || sourceDecode.maxModelLen || sourceDecode.max_model_len || 16384);
+            const maxNumSeqs = Number(parameters.maxNumSeqs || sourceDecode.maxNumSeqs || sourceDecode.max_num_seqs || 64);
+            const gpuMemoryUtilization = Number(parameters.gpuMemoryUtilization || 0.9);
+            const guideVariant = parameters.guideVariant || "";
             const plan = await planGuideDeployment({
                 guide: guideId, accelerator: accelerator.id, modelServer: modelServer.id,
                 source: { mode: "official" }, model: sharedModel,
                 modelSource, modelPath, storageVolumeId,
                 replicas, tensorParallelSize: tp, decodeReplicas: replicas, decodeTensorParallelSize: tp,
-                maxModelLen: Number(sourceDecode.maxModelLen || sourceDecode.max_model_len || 16384),
-                maxNumSeqs: Number(sourceDecode.maxNumSeqs || sourceDecode.max_num_seqs || 64),
-                gpuMemoryUtilization: 0.9, runtimeImage, clusterSessionId: clusterRef.session_id,
+                maxModelLen, maxNumSeqs, gpuMemoryUtilization, guideVariant,
+                runtimeImage, clusterSessionId: clusterRef.session_id,
                 environment: { mode: "current", kubernetesMode: "required" },
             });
             if (plan.validation?.status === "invalid" || plan.validation?.errors?.length) throw new Error(`${guideId}: ${(plan.validation.errors || []).join("; ")}`);
             const candidateConfig = {
                 schema_version: "1.0", type: guideId === "pd-disaggregation" ? "pd" : "baseline",
-                candidate_source: { name: "evaluation-comparison" },
+                candidate_source: { name: "manual" },
                 target: { model: sharedModel, cluster_id: clusterRef.id, cluster_name: clusterRef.name },
-                serving: { replicas, tensor_parallel_size: tp, max_model_len: Number(sourceDecode.maxModelLen || 16384) },
-                decode: { replicas, tensor_parallel_size: tp, max_model_len: Number(sourceDecode.maxModelLen || 16384), max_num_seqs: Number(sourceDecode.maxNumSeqs || 64) },
+                serving: { replicas, tensor_parallel_size: tp, max_model_len: maxModelLen },
+                decode: { replicas, tensor_parallel_size: tp, max_model_len: maxModelLen, max_num_seqs: maxNumSeqs },
+                custom_parameters: [
+                    { target: "decode", kind: "argument", name: "max-num-seqs", value: String(maxNumSeqs) },
+                    { target: "decode", kind: "argument", name: "gpu-memory-utilization", value: String(gpuMemoryUtilization) },
+                ],
+                ...(guideVariant ? { guide_variant: guideVariant } : {}),
                 runtime: sourceContent.runtime || { image: runtimeImage, modelSource, mountPath: modelPath, storageVolumeId },
             };
             const rendered = await renderConfiguration(candidateConfig, { guide_ref: guideId, template_ref: plan.source?.files?.[0], guide_source: plan.source, rendered_manifest: plan.plannedDeployment?.content, cluster_ref: clusterRef, deployment: plan.deployment, modelSecret: { mode: "none" } });
@@ -499,6 +657,7 @@ export default function EvaluationTaskWizard({ onNavigate }) {
     };
 
     const create = async () => {
+        if (busy) return;
         setBusy(true);
         setError("");
         try {
@@ -517,7 +676,7 @@ export default function EvaluationTaskWizard({ onNavigate }) {
                     resolvedTargetId = match.execution_id;
                 }
                 if (!resolvedTargetId) throw new Error("Select an available endpoint or enter its URL.");
-                await Promise.all(tests.map((test) => createBenchmarkRun({
+                const createdRuns = await Promise.all(executionTests.map((test) => createBenchmarkRun({
                     deployment_execution_id: resolvedTargetId,
                     harness: test.benchmark?.harness || effectiveBenchmark.harness,
                     workload: test.benchmark?.workload || effectiveBenchmark.workload,
@@ -525,9 +684,10 @@ export default function EvaluationTaskWizard({ onNavigate }) {
                     matrix: test.benchmark?.matrix || effectiveBenchmark.matrix || [],
                     concurrency_stages: test.benchmark?.concurrency_stages || effectiveBenchmark.concurrency_stages || [],
                     warmup_requests: Number(test.benchmark?.warmup_requests ?? effectiveBenchmark.warmup_requests ?? 0),
-                    shared_prefix: test.benchmark?.shared_prefix || effectiveBenchmark.shared_prefix || undefined,
-                    workload_yaml: test.benchmark?.workload_yaml || effectiveBenchmark.workload_yaml || null,
+                    shared_prefix: test.benchmark?.shared_prefix || effectiveBenchmark?.shared_prefix || undefined,
+                    workload_yaml: test.benchmark?.workload_yaml || effectiveBenchmark?.workload_yaml || null,
                 })));
+                window.dispatchEvent(new CustomEvent("prism:evaluation-created", { detail: { benchmarkRuns: createdRuns } }));
                 onNavigate("optimization-evaluate");
                 return;
             }
@@ -545,7 +705,7 @@ export default function EvaluationTaskWizard({ onNavigate }) {
                     },
                 },
             }));
-            await createEvaluation({
+            const createdEvaluation = await createEvaluation({
                 name: name.trim(),
                 cluster_session_id: cluster.session_id,
                 runtime: {
@@ -559,16 +719,18 @@ export default function EvaluationTaskWizard({ onNavigate }) {
                     configuration_artifact_id: selectedArtifact.artifact_id,
                     deployment_name: selectedArtifact.deployable_configuration.provenance.deployment_name,
                     benchmark: effectiveBenchmark,
-                    include_baseline: baselines.length > 0 && index === 0,
-                    baseline_type: baselines[0] || "direct-vllm",
-                    baseline_types: index === 0 ? [...baselines, ...(includeRawVllm ? ["direct-vllm"] : [])] : [],
+                    include_baseline: effectiveBaselines.length > 0 && index === 0,
+                    baseline_type: effectiveBaselines[0] || "direct-vllm",
+                    baseline_types: index === 0 ? effectiveBaselines : [],
                     preserve_deployment: preserveDeployment,
-                    scenarios: tests.map((test) => ({ ...test, sla_targets: { ...(test.sla_targets || {}), success_rate_min_percent: minimumSuccessRate } })),
+                    scenarios: executionTests.map((test) => ({ ...test, sla_targets: { ...(test.sla_targets || {}), success_rate_min_percent: minimumSuccessRate } })),
                 })),
             });
+            window.dispatchEvent(new CustomEvent("prism:evaluation-created", { detail: { workflow: createdEvaluation } }));
             onNavigate("optimization-evaluate");
         } catch (nextError) {
             setError(nextError.message || "Evaluation could not be created");
+            window.requestAnimationFrame(() => window.scrollTo({ top: 0, behavior: "smooth" }));
         } finally {
             setBusy(false);
         }
@@ -590,7 +752,7 @@ export default function EvaluationTaskWizard({ onNavigate }) {
                     <div className="grid items-end gap-3 lg:grid-cols-[1fr_320px]"><div><h2 className="text-lg font-bold">Evaluation Setup</h2><p className="mt-1 text-[11px] text-slate-500">Choose a target and provide only the shared context it needs.</p></div><label className="text-[11px] text-slate-400">Task name<input className={`${inputClass} h-9`} value={name} onChange={(event) => setName(event.target.value)} /></label></div>
                     <section className="rounded-xl border border-slate-800/80 bg-slate-950/25 p-3"><div className="grid gap-2 md:grid-cols-2"><button type="button" onClick={() => setTargetMode("existing")} className={`rounded-lg border px-3 py-2.5 text-left transition ${targetMode === "existing" ? "border-cyan-400/70 bg-cyan-500/10" : "border-slate-800 bg-slate-950/30 hover:border-slate-700"}`}><span className="text-xs font-semibold">Use existing endpoint</span><span className="mt-0.5 block text-[9px] text-slate-500">Skip deployment design and continue to Benchmark.</span></button><button type="button" onClick={() => setTargetMode("configurations")} className={`rounded-lg border px-3 py-2.5 text-left transition ${targetMode === "configurations" ? "border-cyan-400/70 bg-cyan-500/10" : "border-slate-800 bg-slate-950/30 hover:border-slate-700"}`}><span className="text-xs font-semibold">Design configurations</span><span className="mt-0.5 block text-[9px] text-slate-500">Set shared deployment context, then choose configurations.</span></button></div></section>
                     {targetMode === "existing" ? <section className="rounded-xl border border-slate-800 bg-slate-950/35 p-3"><div className="flex gap-1 rounded-lg bg-slate-900/60 p-1"><button onClick={() => setEndpointSource("discovered")} className={`flex-1 rounded-md px-3 py-1.5 text-[10px] ${endpointSource === "discovered" ? "bg-slate-700 text-white" : "text-slate-500"}`}>Deployed services</button><button onClick={() => setEndpointSource("url")} className={`flex-1 rounded-md px-3 py-1.5 text-[10px] ${endpointSource === "url" ? "bg-slate-700 text-white" : "text-slate-500"}`}>Enter URL</button></div>{endpointSource === "discovered" ? <label className="mt-2 block text-[11px] text-slate-400">Ready endpoint<select className={`${inputClass} h-9`} value={targetId} onChange={(event) => setTargetId(event.target.value)}><option value="">Select an existing service</option>{readyDeployments.map((item) => <option key={item.execution_id} value={item.execution_id}>{item.model} · {item.namespace || "default"} · {item.forwarded_endpoint || item.endpoint}</option>)}</select></label> : <label className="mt-2 block text-[11px] text-slate-400">Endpoint URL<input type="url" className={`${inputClass} h-9`} placeholder="http://model-service.example:8000" value={customEndpoint} onChange={(event) => setCustomEndpoint(event.target.value)} /><span className="mt-1 block text-[9px] text-amber-300">Must match a discovered deployment.</span></label>}</section> : <>
-                    <div className="grid gap-3 xl:grid-cols-[minmax(280px,0.7fr)_minmax(560px,1.7fr)]">
+                    <div className="grid grid-cols-2 gap-3">
                         <section className="rounded-xl border border-slate-800 bg-gradient-to-br from-slate-950/70 to-cyan-950/10 p-3">
                             <div className="flex items-center justify-between"><SectionLabel>Environment</SectionLabel><div className="flex items-center gap-2"><span className={`text-[9px] font-semibold ${cluster.session_id ? "text-emerald-300" : "text-amber-300"}`}>{clusterLoading ? "Checking…" : cluster.session_id ? "Connected ✓" : "Required"}</span><button type="button" onClick={() => leaveSetupFor("clusters")} title="Manage clusters" aria-label="Manage clusters" className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-slate-700 text-slate-400 transition hover:border-cyan-500/50 hover:bg-cyan-500/10 hover:text-cyan-200"><ExternalLink className="h-3.5 w-3.5" /></button></div></div>
                             <label className="mt-2 block text-[11px] text-slate-400">Cluster<select className={`${inputClass} h-9`} value={selectedClusterId} disabled={clusterLoading && !clusters.length} onChange={(event) => setSelectedClusterId(event.target.value)}><option value="">Select a ready cluster</option>{clusters.map((item) => <option key={item.id} value={item.id} disabled={!item.ready}>{item.name} ({item.id}){item.ready ? "" : " — unavailable"}</option>)}</select></label>
@@ -610,39 +772,54 @@ export default function EvaluationTaskWizard({ onNavigate }) {
                     <EvaluationConfigurationEditor key={configurationEditor.key} sharedContext={sharedContext} editorResources={editorResources} onBusyChange={setEditorBusy} initialGuide={configurationEditor.guideId} initialArtifact={configurationEditor.artifact} busy={editorBusy} onEditSetup={() => setStep(0)} onNavigate={onNavigate} onCancel={() => setConfigurationEditor(null)} onPublished={acceptPublishedConfiguration} />
                 </div>}
                 {step === 1 && !configurationEditor && <div className="min-w-0 space-y-6">
-                    <div className="flex flex-wrap items-center justify-between gap-3"><div><h2 className="text-lg font-bold">Configurations <span className="text-sm font-normal text-slate-500">· {selectedArtifacts.length} selected</span></h2><p className="mt-1 text-xs text-slate-400">Compare deployment settings, then choose benchmark traffic.</p></div><button type="button" onClick={() => openConfiguration(template)} className="inline-flex items-center gap-1 rounded-lg border border-cyan-500/40 px-3 py-2 text-xs text-cyan-200"><Plus className="h-3.5 w-3.5" />Create Configuration</button></div>
+                    <div className="flex flex-wrap items-end justify-between gap-3"><div><p className="text-[10px] font-bold uppercase tracking-[0.18em] text-cyan-400">Choose a starting point</p><h2 className="mt-1 text-lg font-bold">Configurations <span className="text-sm font-normal text-slate-500">· {selectedArtifacts.length} selected</span></h2><p className="mt-1 text-xs text-slate-400">Create a new configuration from Guide defaults, or reuse one that already matches this evaluation setup.</p></div></div>
                     {configurationNotice && <p role="status" className="rounded-lg border border-cyan-500/20 bg-cyan-500/5 px-3 py-2 text-xs text-cyan-200">{configurationNotice}</p>}
-                        <div className="flex flex-wrap gap-x-6 gap-y-2 rounded-xl border border-slate-800 bg-slate-950/45 px-4 py-3 text-xs"><span className="text-slate-500">Shared Context</span><span><strong className="text-slate-500">Cluster:</strong> {cluster.name || cluster.id || "—"}</span><span><strong className="text-slate-500">Model:</strong> {sharedModel || "—"}</span><span><strong className="text-slate-500">Runtime:</strong> {sharedRuntime || "—"}</span><span className="min-w-0 break-all"><strong className="text-slate-500">Image:</strong> {runtimeImage || "—"}</span><button type="button" onClick={() => setStep(0)} className="ml-auto text-cyan-300">Edit setup</button></div>
-                        <div className="space-y-2">
-                            {selectedArtifacts.map((item, index) => { const facts = configurationFacts(item, providers.get(item.deployable_configuration?.provider_ref)); const content = artifactContent(item); const decode = content.decode || content.serving || {}; return <article key={item.artifact_id} className="relative rounded-xl border border-slate-700 bg-slate-950/45 px-4 py-3">
-                                <div className="flex flex-wrap items-center justify-between gap-3">
-                                    <div className="min-w-0"><div className="flex flex-wrap items-center gap-2"><h3 className="text-sm font-semibold">{String.fromCharCode(65 + index)} · {facts.guide}</h3><Badge tone={index === 0 ? 'info' : 'violet'} size="xs">{index === 0 ? 'Primary' : 'Comparison'}</Badge><span title={configurationSources[item.artifact_id] || "Saved"} className="text-[10px] text-slate-500">Saved · evaluation not started</span></div><p className="mt-1 text-xs text-slate-400">{facts.candidate} · {facts.model}</p></div>
-                                    <div className="flex items-center gap-2"><button type="button" onClick={() => editConfiguration(item)} className="inline-flex items-center gap-1 rounded-lg border border-slate-700 px-2.5 py-1.5 text-xs text-cyan-200"><Pencil className="h-3 w-3" />Edit</button><button type="button" onClick={() => viewYaml(item)} className="rounded-lg border border-slate-700 px-2.5 py-1.5 text-xs text-slate-400">YAML</button><button type="button" aria-label={`Configuration ${String.fromCharCode(65 + index)} actions`} onClick={() => setOpenMenuId((current) => current === item.artifact_id ? '' : item.artifact_id)} className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800"><Ellipsis className="h-4 w-4" /></button></div>
+                        <section className="rounded-2xl border border-slate-800 bg-gradient-to-r from-slate-950/80 via-slate-900/60 to-cyan-950/20 p-4"><div className="flex items-center justify-between"><div><p className="text-[9px] font-bold uppercase tracking-[0.18em] text-cyan-400">Evaluation setup</p><h3 className="mt-1 text-sm font-semibold">{sharedModel}</h3></div><button type="button" onClick={() => setStep(0)} title="Edit setup" aria-label="Edit setup" className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-slate-700 text-cyan-300 hover:bg-cyan-500/10"><Pencil className="h-3.5 w-3.5" /></button></div><div className="mt-3 grid gap-2 sm:grid-cols-3"><div className="rounded-xl border border-slate-800 bg-slate-950/55 p-3"><p className="text-[9px] text-slate-500">Cluster</p><p className="mt-1 truncate text-xs font-semibold">{cluster.name || cluster.id || "—"}</p></div><div className="rounded-xl border border-slate-800 bg-slate-950/55 p-3"><p className="text-[9px] text-slate-500">Runtime</p><p className="mt-1 text-xs font-semibold">{sharedRuntime || "—"}</p></div><div className="rounded-xl border border-slate-800 bg-slate-950/55 p-3"><p className="text-[9px] text-slate-500">Image</p><p className="mt-1 truncate text-[10px] text-slate-300" title={runtimeImage}>{runtimeImage || "—"}</p></div></div></section>
+                        <div className="grid grid-cols-[repeat(auto-fill,minmax(260px,300px))] items-stretch gap-3">
+                            {selectedArtifacts.map((item, index) => { const facts = configurationFacts(item, providers.get(item.deployable_configuration?.provider_ref)); const content = artifactContent(item); const decode = content.decode || content.serving || {}; return <article key={item.artifact_id} className="relative flex min-h-[210px] flex-col rounded-xl border border-slate-700 bg-slate-950/45 p-4">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <div className="min-w-0"><div className="flex flex-wrap items-center gap-1.5"><h3 className="text-xs font-semibold">{String.fromCharCode(65 + index)} · {facts.guide}</h3><Badge tone={index === 0 ? 'info' : 'violet'} size="xs">{index === 0 ? 'Primary' : 'Comparison'}</Badge><span title={configurationSources[item.artifact_id] || "Saved"} className="text-[9px] text-slate-500">Saved</span></div><p className="mt-0.5 text-[10px] text-slate-400">{facts.candidate} · {facts.model}</p></div>
+                                    <div className="flex items-center gap-2"><button type="button" onClick={() => editConfiguration(item)} className="inline-flex items-center gap-1 rounded-lg border border-slate-700 px-2.5 py-1.5 text-xs text-cyan-200"><Pencil className="h-3 w-3" />Edit</button><button type="button" onClick={() => viewYaml(item)} className="rounded-lg border border-slate-700 px-2.5 py-1.5 text-xs text-slate-400">YAML</button><button type="button" aria-label={`Configuration ${String.fromCharCode(65 + index)} actions`} onClick={(event) => { event.stopPropagation(); setOpenMenuId((current) => current === item.artifact_id ? '' : item.artifact_id); }} className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800"><Ellipsis className="h-4 w-4" /></button></div>
                                 </div>
-                                {openMenuId === item.artifact_id && <div className="absolute right-3 top-12 z-20 w-36 rounded-lg border border-slate-700 bg-slate-950 p-1 text-xs shadow-xl"><button onClick={() => { setConfigurationEditor({ guideId: item.deployable_configuration?.provider_ref, mode: 'clone', artifact: item, key: `clone-${Date.now()}` }); setOpenMenuId(''); }} className="block w-full rounded px-2 py-1.5 text-left hover:bg-slate-800">Clone</button>{index > 0 && <button onClick={() => { setArtifactIds((current) => [item.artifact_id, ...current.filter((id) => id !== item.artifact_id)]); setTemplate(item.deployable_configuration?.provider_ref || template); setOpenMenuId(''); }} className="block w-full rounded px-2 py-1.5 text-left hover:bg-slate-800">Use as Primary</button>}<button onClick={() => { setArtifactIds((current) => current.filter((id) => id !== item.artifact_id)); setOpenMenuId(''); }} className="block w-full rounded px-2 py-1.5 text-left text-rose-300 hover:bg-rose-500/10">Remove from task</button></div>}
-                                <dl className="mt-3 grid grid-cols-2 gap-x-5 gap-y-2 border-t border-slate-800 pt-2 text-xs sm:grid-cols-4 lg:grid-cols-5">{[
+                                {openMenuId === item.artifact_id && <div onClick={(event) => event.stopPropagation()} className="absolute right-3 top-12 z-20 w-36 rounded-lg border border-slate-700 bg-slate-950 p-1 text-xs shadow-xl"><button disabled={Boolean(cloningArtifactId)} onClick={() => cloneArtifact(item)} className="block w-full rounded px-2 py-1.5 text-left hover:bg-slate-800 disabled:opacity-40">{cloningArtifactId === item.artifact_id ? "Cloning…" : "Clone identical"}</button>{index > 0 && <button onClick={() => { setArtifactIds((current) => [item.artifact_id, ...current.filter((id) => id !== item.artifact_id)]); setTemplate(item.deployable_configuration?.provider_ref || template); setOpenMenuId(''); }} className="block w-full rounded px-2 py-1.5 text-left hover:bg-slate-800">Use as Primary</button>}<button onClick={() => { setArtifactIds((current) => current.filter((id) => id !== item.artifact_id)); setOpenMenuId(''); }} className="block w-full rounded px-2 py-1.5 text-left text-rose-300 hover:bg-rose-500/10">Remove from task</button></div>}
+                                <dl className="mt-auto grid grid-cols-2 gap-x-4 gap-y-2 border-t border-slate-800 pt-3 text-[10px]">{[
                                     ['Topology', facts.topology], ['Accelerators', facts.gpu || '—'],
                                     ['Max context', decode.maxModelLen || decode.max_model_len || content.model?.maxModelLen ? Number(decode.maxModelLen || decode.max_model_len || content.model?.maxModelLen).toLocaleString() : '—'],
                                     ['Max sequences', decode.maxNumSeqs || decode.max_num_seqs || content.customParameters?.find((parameter) => parameter.name === 'max-num-seqs')?.value || '—'],
                                     ['Block size', facts.blockSize || 'Guide default'],
                                 ].map(([label, value]) => <div key={label}><dt className="text-[9px] text-slate-500">{label}</dt><dd className="mt-0.5 font-medium text-slate-200">{value}</dd></div>)}</dl>
                             </article>; })}
-                            {!selectedArtifacts.length && <div className="rounded-xl border border-dashed border-slate-700 px-4 py-5 text-sm text-slate-400">Create a configuration or choose a saved one below to continue.</div>}
+                            <button type="button" onClick={() => openConfiguration(template)} className="group flex min-h-[104px] items-center justify-center gap-4 self-start rounded-xl border border-cyan-400/60 bg-gradient-to-br from-cyan-500/20 via-cyan-500/10 to-blue-500/10 px-5 py-4 text-left text-sm font-bold text-cyan-100 shadow-[0_0_24px_rgba(34,211,238,0.10)] transition hover:-translate-y-0.5 hover:border-cyan-300 hover:from-cyan-500/30 hover:to-blue-500/20 hover:shadow-[0_8px_30px_rgba(34,211,238,0.18)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300"><span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-cyan-300 text-slate-950 shadow-lg shadow-cyan-950/30 transition group-hover:scale-105"><Plus className="h-5 w-5" /></span><span><span className="block">{selectedArtifacts.length ? 'Add another configuration' : 'Create Configuration'}</span><span className="mt-1 block text-[10px] font-medium text-cyan-100/70">Build a new configuration from Guide defaults</span></span></button>
                         </div>
-                        <details className="rounded-xl border border-slate-800 p-4"><summary className="cursor-pointer text-xs text-slate-300">Saved configuration library · {artifacts.length}</summary><div className="mt-3"><p className="mt-1 text-[10px] text-slate-500">Select configurations matching Setup, or edit a saved configuration to use the current settings.</p></div><div className="mt-3 space-y-2">{artifacts.length ? artifacts.map((item) => { const facts = configurationFacts(item, providers.get(item.deployable_configuration?.provider_ref)); const selected = artifactIds.includes(item.artifact_id); const compatible = matchesEvaluationSetup(item, sharedContext); return <div key={item.artifact_id} className={`flex items-center gap-2 rounded-xl border p-2.5 ${selected ? "border-cyan-400/50 bg-cyan-400/[0.08]" : "border-slate-800 bg-slate-950/35"}`}><button type="button" title={!compatible ? "Edit this configuration to apply the current setup" : undefined} disabled={!selected && !compatible} onClick={() => selectSavedConfiguration(item.artifact_id)} className="flex min-w-0 flex-1 items-center gap-3 text-left disabled:opacity-40"><span className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-md border ${selected ? "border-cyan-400 bg-cyan-400 text-slate-950" : "border-slate-600"}`}>{selected && <Check className="h-3.5 w-3.5" />}</span><span className="min-w-0 flex-1"><span className="block truncate font-mono text-[10px] font-semibold text-cyan-200">{item.configuration_file?.file_name || item.artifact_id}</span><span className="mt-1 block text-[9px] text-slate-500">{facts.guide} · {facts.topology} · {facts.model} · {artifactCluster(item).name || "Unknown cluster"}</span></span></button><button type="button" onClick={() => editConfiguration(item)} className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-700 px-2 py-1.5 text-[9px] text-slate-400 hover:text-cyan-200"><Pencil className="h-3 w-3" />Edit</button><button type="button" onClick={() => viewYaml(item)} className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-700 px-2 py-1.5 text-[9px] text-slate-400 hover:text-cyan-200"><Code2 className="h-3 w-3" />View YAML</button><button type="button" title="Delete deployed configuration" aria-label={`Delete ${item.configuration_file?.file_name || item.artifact_id}`} onClick={() => removeArtifact(item)} className="shrink-0 rounded-lg border border-red-500/25 p-1.5 text-red-300 hover:bg-red-500/10"><Trash2 className="h-3 w-3" /></button></div>; }) : <p className="rounded-lg border border-dashed border-slate-700 p-6 text-center text-xs text-slate-500">No saved configurations.</p>}</div></details>
-                        {selectedArtifacts.length > 0 && <details className="rounded-xl border border-slate-800 bg-slate-950/25 p-4"><summary className="cursor-pointer text-xs text-slate-300">Add Guide comparisons (optional)</summary><div className="mt-3"><div className="flex items-center gap-2"><GitCompareArrows className="h-4 w-4 text-violet-300" /><div><h3 className="text-xs font-bold">Comparison Plan</h3><p className="mt-0.5 text-[9px] text-slate-500">Comparison Guides inherit the primary model, runtime, image, cluster, and benchmark.</p></div></div>{selectedArtifacts.length !== 1 && <p className="mt-3 rounded-lg border border-amber-500/20 bg-amber-500/5 p-2 text-[9px] text-amber-200">Select exactly one primary configuration to add Guide comparisons.</p>}<div className="mt-3 grid gap-2 md:grid-cols-2">{comparisonGuideOptions.map((guide) => { const selected = comparisonGuides.includes(guide.id); const editing = editingComparisonGuide === guide.id; const facts = configurationFacts(selectedArtifacts[0], providers.get(selectedArtifacts[0].deployable_configuration?.provider_ref)); return <div key={guide.id} className={`rounded-lg border p-3 ${selected ? "border-violet-500/40 bg-violet-500/10" : "border-slate-800"}`}><div className="flex items-center gap-2"><input type="checkbox" disabled={selectedArtifacts.length !== 1} checked={selected} onChange={() => toggleComparisonGuide(guide.id)} className="accent-violet-400" /><button type="button" disabled={selectedArtifacts.length !== 1} onClick={() => toggleComparisonGuide(guide.id)} className="min-w-0 flex-1 text-left disabled:opacity-40"><span className="block text-xs font-semibold">{guide.label || guide.id}</span><span className="mt-0.5 block text-[9px] text-slate-500">Same shared context · {facts.topology}</span></button><button type="button" disabled={selectedArtifacts.length !== 1} title="Edit Guide comparison parameters" aria-label={`Edit ${guide.label || guide.id} parameters`} onClick={() => setEditingComparisonGuide(editing ? "" : guide.id)} className="rounded-lg border border-slate-700 p-1.5 text-cyan-300 disabled:opacity-35"><SlidersHorizontal className="h-3.5 w-3.5" /></button></div>{editing && <div className="mt-3 grid gap-2 border-t border-slate-800 pt-3 sm:grid-cols-2"><label className="text-[9px] uppercase text-slate-500">Replicas<input className={inputClass} value={comparisonParameters[guide.id]?.replicas ?? facts.replicas ?? 1} onChange={(event) => updateComparisonParameter(guide.id, "replicas", event.target.value)} /></label><label className="text-[9px] uppercase text-slate-500">Tensor Parallel<input className={inputClass} value={comparisonParameters[guide.id]?.tensorParallelSize ?? facts.tp ?? 1} onChange={(event) => updateComparisonParameter(guide.id, "tensorParallelSize", event.target.value)} /></label></div>}</div>; })}<label className={`flex cursor-pointer items-start gap-2 rounded-lg border p-3 ${includeRawVllm ? "border-amber-500/40 bg-amber-500/10" : "border-slate-800"}`}><input type="checkbox" checked={includeRawVllm} onChange={() => setIncludeRawVllm((current) => !current)} className="mt-0.5 accent-amber-400" /><span><span className="block text-xs font-semibold">Raw vLLM</span><span className="mt-0.5 block text-[9px] text-slate-500">Plain vLLM reference using the same shared context.</span></span></label></div></div></details>}
+                        <details className="group rounded-xl border border-slate-800 bg-slate-950/25 p-4"><summary className="flex cursor-pointer list-none items-center justify-between"><div className="flex items-center gap-2"><Code2 className="h-4 w-4 text-cyan-300" /><div><h3 className="text-xs font-bold text-slate-100">Choose existing configurations <span className="font-normal text-slate-500">· {compatibleSavedArtifacts.length}</span></h3><p className="mt-0.5 text-[9px] text-slate-500">Select from configurations matching this evaluation setup.</p></div></div><ChevronDown className="h-4 w-4 text-cyan-300 transition group-open:rotate-180" /></summary><div className="mt-3 h-64 space-y-2 overflow-y-auto overscroll-contain pr-1">{compatibleSavedArtifacts.length ? compatibleSavedArtifacts.map((item) => { const facts = configurationFacts(item, providers.get(item.deployable_configuration?.provider_ref)); const selected = artifactIds.includes(item.artifact_id); return <div key={item.artifact_id} className={`flex items-center gap-2 rounded-xl border p-2.5 ${selected ? "border-cyan-400/50 bg-cyan-400/[0.08]" : "border-slate-800 bg-slate-950/35"}`}><button type="button" onClick={() => selectSavedConfiguration(item.artifact_id)} className="flex min-w-0 flex-1 items-center gap-3 text-left disabled:opacity-40"><span className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-md border ${selected ? "border-cyan-400 bg-cyan-400 text-slate-950" : "border-slate-600"}`}>{selected && <Check className="h-3.5 w-3.5" />}</span><span className="min-w-0 flex-1"><span className="block truncate font-mono text-[10px] font-semibold text-cyan-200">{item.configuration_file?.file_name || item.artifact_id}</span><span className="mt-1 block text-[9px] text-slate-500">{facts.guide} · {facts.topology} · {facts.model} · {artifactCluster(item).name || "Unknown cluster"}</span></span></button><button type="button" onClick={() => editConfiguration(item)} className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-700 px-2 py-1.5 text-[9px] text-slate-400 hover:text-cyan-200"><Pencil className="h-3 w-3" />Edit</button><button type="button" onClick={() => viewYaml(item)} className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-700 px-2 py-1.5 text-[9px] text-slate-400 hover:text-cyan-200"><Code2 className="h-3 w-3" />Edit YAML</button><button type="button" title="Delete deployed configuration" aria-label={`Delete ${item.configuration_file?.file_name || item.artifact_id}`} onClick={() => removeArtifact(item)} className="shrink-0 rounded-lg border border-red-500/25 p-1.5 text-red-300 hover:bg-red-500/10"><Trash2 className="h-3 w-3" /></button></div>; }) : <p className="flex h-full items-center justify-center rounded-lg border border-dashed border-slate-700 text-center text-xs text-slate-500">No saved configurations.</p>}</div></details>
+                        {selectedArtifacts.length > 0 && <details open className="group rounded-xl border border-violet-500/25 bg-violet-500/[0.04] p-4"><summary className="flex cursor-pointer list-none items-center justify-between"><div className="flex items-center gap-2"><GitCompareArrows className="h-4 w-4 text-violet-300" /><div><h3 className="text-xs font-bold text-slate-100">Comparison Plan</h3><p className="mt-0.5 text-[9px] text-slate-500">Add Guide variants for a fair comparison. Model, cluster, runtime image, and benchmark stay shared.</p></div></div><ChevronDown className="h-4 w-4 text-violet-300 transition group-open:rotate-180" /></summary><div className="mt-3">{selectedArtifacts.length !== 1 && <p className="mt-3 rounded-lg border border-amber-500/20 bg-amber-500/5 p-2 text-[9px] text-amber-200">Select exactly one primary configuration to add Guide comparisons.</p>}<div className="mt-3 grid gap-2 md:grid-cols-2">{comparisonGuideOptions.map((guide) => { const selected = comparisonGuides.includes(guide.id); const editing = editingComparisonGuide === guide.id; const facts = configurationFacts(selectedArtifacts[0], providers.get(selectedArtifacts[0].deployable_configuration?.provider_ref)); return <div key={guide.id} className={`rounded-lg border p-3 ${selected ? "border-violet-500/40 bg-violet-500/10" : "border-slate-800"}`}><div className="flex items-center gap-2"><input type="checkbox" disabled={selectedArtifacts.length !== 1} checked={selected} onChange={() => toggleComparisonGuide(guide.id)} className="accent-violet-400" /><button type="button" disabled={selectedArtifacts.length !== 1} onClick={() => toggleComparisonGuide(guide.id)} className="min-w-0 flex-1 text-left disabled:opacity-40"><span className="block text-xs font-semibold">{guide.label || guide.id}</span><span className="mt-0.5 block text-[9px] text-slate-500">Same shared context · {facts.topology}</span></button><button type="button" disabled={selectedArtifacts.length !== 1} title="Edit Guide comparison parameters" aria-label={`Edit ${guide.label || guide.id} parameters`} onClick={() => setEditingComparisonGuide(editing ? "" : guide.id)} className="rounded-lg border border-slate-700 p-1.5 text-cyan-300 disabled:opacity-35"><SlidersHorizontal className="h-3.5 w-3.5" /></button></div>{editing && <div className="mt-3 grid gap-2 border-t border-slate-800 pt-3 sm:grid-cols-2 lg:grid-cols-3"><label className="text-[9px] uppercase text-slate-500">Replicas<input type="number" min="1" className={inputClass} value={comparisonParameters[guide.id]?.replicas ?? facts.replicas ?? 1} onChange={(event) => updateComparisonParameter(guide.id, "replicas", event.target.value)} /></label><label className="text-[9px] uppercase text-slate-500">Tensor Parallel<input type="number" min="1" className={inputClass} value={comparisonParameters[guide.id]?.tensorParallelSize ?? facts.tp ?? 1} onChange={(event) => updateComparisonParameter(guide.id, "tensorParallelSize", event.target.value)} /></label><label className="text-[9px] uppercase text-slate-500">Max model length<input type="number" min="1" className={inputClass} value={comparisonParameters[guide.id]?.maxModelLen ?? 16384} onChange={(event) => updateComparisonParameter(guide.id, "maxModelLen", event.target.value)} /></label><label className="text-[9px] uppercase text-slate-500">Max sequences<input type="number" min="1" className={inputClass} value={comparisonParameters[guide.id]?.maxNumSeqs ?? 64} onChange={(event) => updateComparisonParameter(guide.id, "maxNumSeqs", event.target.value)} /></label><label className="text-[9px] uppercase text-slate-500">Memory utilization<input type="number" min="0.1" max="1" step="0.01" className={inputClass} value={comparisonParameters[guide.id]?.gpuMemoryUtilization ?? 0.9} onChange={(event) => updateComparisonParameter(guide.id, "gpuMemoryUtilization", event.target.value)} /></label><label className="text-[9px] uppercase text-slate-500">Guide variant<select className={inputClass} value={comparisonParameters[guide.id]?.guideVariant ?? providers.get(guide.id)?.variants?.[0] ?? ''} onChange={(event) => updateComparisonParameter(guide.id, "guideVariant", event.target.value)}><option value="">Guide default</option>{(providers.get(guide.id)?.variants || []).map((variant) => <option key={variant} value={variant}>{variant}</option>)}</select></label></div>}</div>; })}<label className={`flex cursor-pointer items-start gap-2 rounded-lg border p-3 ${includeRawVllm ? "border-amber-500/40 bg-amber-500/10" : "border-slate-800"}`}><input type="checkbox" checked={includeRawVllm} onChange={() => setIncludeRawVllm((current) => !current)} className="mt-0.5 accent-amber-400" /><span><span className="block text-xs font-semibold">Raw vLLM</span><span className="mt-0.5 block text-[9px] text-slate-500">Plain vLLM reference using the same shared context.</span></span></label></div></div></details>}
                         {selectedArtifacts.length > 1 && <section className="rounded-xl border border-slate-800 p-4"><div className="flex items-center gap-2"><GitCompareArrows className="h-4 w-4 text-violet-300" /><h3 className="text-xs font-bold">Configuration Differences</h3></div><div className="mt-3 overflow-x-auto"><table className="w-full text-left text-[10px]"><thead className="text-slate-500"><tr><th className="py-2">Parameter</th>{artifactSummaries.map((_, index) => <th key={index}>Configuration {String.fromCharCode(65 + index)}</th>)}</tr></thead><tbody className="divide-y divide-slate-800"><tr><td className="py-2 text-slate-500">Guide</td>{artifactSummaries.map((item, index) => <td key={index}>{item.guide}</td>)}</tr><tr><td className="py-2 text-slate-500">Model</td>{artifactSummaries.map((item, index) => <td key={index}>{item.model}</td>)}</tr><tr><td className="py-2 text-slate-500">Topology</td>{artifactSummaries.map((item, index) => <td key={index}>{item.topology}</td>)}</tr><tr><td className="py-2 text-slate-500">Accelerators</td>{selectedArtifacts.map((item, index) => <td key={index}>{configurationFacts(item, providers.get(item.deployable_configuration?.provider_ref)).gpu || '—'}</td>)}</tr></tbody></table></div><p className="mt-3 text-[10px] text-slate-500">Shared settings are collapsed.</p></section>}
                 </div>}
 
-                {step === 2 && <div className="space-y-5">
-                    <div><h2 className="text-lg font-bold">Benchmark</h2><p className="mt-1 text-xs text-slate-400">Define how every selected target will be tested.</p></div>
-                    <div className="flex flex-wrap gap-2 rounded-xl border border-slate-800 bg-slate-950/45 px-4 py-3"><span className="mr-2 text-[10px] font-bold uppercase tracking-wider text-slate-500">Configurations Under Test</span>{selectedArtifacts.map((item, index) => <Badge key={item.artifact_id} tone={index === 0 ? "info" : "violet"} size="xs">{String.fromCharCode(65 + index)} {configurationSummary(item, providers.get(item.deployable_configuration?.provider_ref)).guide}</Badge>)}{baselines.map((baseline) => <Badge key={baseline} tone="success" size="xs">Reference {comparisonName(baseline)}</Badge>)}</div>
+                {step === 2 && <BenchmarkInputs
+                    name={name}
+                    setName={setName}
+                    selectedArtifacts={selectedArtifacts}
+                    suiteProfileId={suiteProfileId}
+                    selectSuiteProfile={selectSuiteProfile}
+                    suiteScenarioIds={suiteScenarioIds}
+                    setSuiteScenarioIds={setSuiteScenarioIds}
+                    suiteDefaults={suiteDefaults}
+                    setSuiteDefaults={setSuiteDefaults}
+                    benchmark={effectiveBenchmark}
+                    setBenchmark={setCustomBenchmark}
+                    workloadMode={workloadMode}
+                    selectWorkloadMode={selectWorkloadMode}
+                />}
+
+                {step === -1 && <div className="space-y-5">
+                    <div><h2 className="text-lg font-bold">Benchmark tests</h2><p className="mt-1 text-xs text-slate-400">Select one or more workloads. Every selected test runs against every configuration and required reference using identical traffic.</p></div>
                     <SectionLabel>Tests</SectionLabel>
                     <div className="space-y-3">{(customizeBenchmark ? tests : recommendedTests).map((test, index) => { const selected = customizeBenchmark || selectedTestIds.includes(test.id); return <article key={test.id} className={`rounded-xl border p-4 ${selected ? "border-cyan-500/25 bg-cyan-500/[0.04]" : "border-slate-800 bg-slate-950/30 opacity-65"}`}><div className="flex items-start gap-3"><button type="button" disabled={customizeBenchmark} onClick={() => setSelectedTestIds((current) => current.includes(test.id) ? current.filter((id) => id !== test.id) : [...current, test.id])} className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full border text-xs font-bold ${selected ? "border-cyan-400 bg-cyan-400 text-slate-950" : "border-slate-600 text-slate-500"}`}>{selected ? <Check className="h-4 w-4" /> : index + 1}</button><div className="min-w-0 flex-1"><div className="flex flex-wrap items-center justify-between gap-2"><h3 className="text-sm font-bold">{test.name}</h3><span className="text-[9px] uppercase text-cyan-300">{index === 0 ? "Recommended" : "Guide test"}</span></div><p className="mt-1 text-xs leading-5 text-slate-400">{test.description}</p><p className="mt-3 text-[10px] text-slate-300">{benchmarkLabel(test.benchmark)}</p></div></div></article>; })}</div>
                     {!customizeBenchmark && !tests.length && <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-200">Select at least one test before continuing.</div>}
-                    <button onClick={() => customizeBenchmark ? setCustomizeBenchmark(false) : enableBenchmarkCustomization()} className="inline-flex items-center gap-2 text-xs text-cyan-300"><Settings2 className="h-3.5 w-3.5" />Customize Benchmark<ChevronDown className={`h-3.5 w-3.5 transition ${customizeBenchmark ? "rotate-180" : ""}`} /></button>
+                    <button onClick={() => customizeBenchmark ? setCustomizeBenchmark(false) : enableBenchmarkCustomization()} className="inline-flex items-center gap-2 text-xs text-cyan-300"><Settings2 className="h-3.5 w-3.5" />Replace selected tests with one custom benchmark<ChevronDown className={`h-3.5 w-3.5 transition ${customizeBenchmark ? "rotate-180" : ""}`} /></button>
                     {customizeBenchmark && customBenchmark && <div className="space-y-4 rounded-xl border border-slate-700 bg-slate-950/40 p-4">
-                        <div className="flex flex-wrap items-center justify-between gap-2"><div><SectionLabel>Advanced benchmark options</SectionLabel><p className="mt-1 text-[10px] text-slate-500">These controls are preserved from the previous workflow and override the recommended Test plan.</p></div><button onClick={() => { setCustomBenchmark(structuredClone(recommendedBenchmark)); setWorkloadMode(recommendedBenchmark.shared_prefix ? "shared-prefix" : recommendedBenchmark.matrix?.length ? "matrix" : "profile"); }} className="text-[10px] text-cyan-300">Reset to Guide defaults</button></div>
+                        <div className="flex flex-wrap items-center justify-between gap-2"><div><SectionLabel>Advanced benchmark options</SectionLabel><p className="mt-1 text-[10px] text-slate-500">This creates one custom test and temporarily replaces all selected Guide tests. Close customization to restore the selected Guide tests.</p></div><button onClick={() => { const next = structuredClone(recommendedBenchmark || benchmarkFor(provider)); setCustomBenchmark(next); setWorkloadMode(benchmarkWorkloadMode(next)); }} className="text-[10px] text-cyan-300">Reset to Guide defaults</button></div>
                         <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-5">
                             <label className="text-xs text-slate-400">Benchmark runner<select className={inputClass} value={customBenchmark.harness} onChange={(event) => setCustomBenchmark((current) => ({ ...current, harness: event.target.value }))}><option>inference-perf</option><option>guidellm</option><option>vllm-benchmark</option></select></label>
                             <label className="text-xs text-slate-400">Traffic profile<input className={inputClass} value={customBenchmark.workload || ""} onChange={(event) => setCustomBenchmark((current) => ({ ...current, workload: event.target.value }))} /></label>
@@ -660,38 +837,39 @@ export default function EvaluationTaskWizard({ onNavigate }) {
                         {workloadMode === "yaml" && <label className="block text-xs text-slate-400">Editable traffic YAML<textarea value={customBenchmark.workload_yaml || ""} onChange={(event) => setCustomBenchmark((current) => ({ ...current, workload_yaml: event.target.value }))} spellCheck={false} className="mt-2 h-64 w-full resize-y rounded-lg border border-slate-800 bg-slate-950 p-3 font-mono text-[10px] leading-5 text-slate-300 outline-none focus:border-cyan-500" /></label>}
                         <div className="rounded-lg border border-amber-500/20 bg-amber-500/5 p-3 text-[10px] text-amber-100">Matrix, shared-prefix, and YAML modes are mutually exclusive. The selected custom workload is applied consistently to every selected setup and reference.</div>
                     </div>}
-                    <div className="grid gap-4 md:grid-cols-2"><div className="rounded-xl border border-slate-800 p-4"><SectionLabel>Execution mode</SectionLabel><div className="mt-3 grid grid-cols-2 gap-2">{[["sequential", "Sequential"], ["parallel", "Parallel"]].map(([value, label]) => <button key={value} onClick={() => setExecutionMode(value)} disabled={value === 'parallel' && selectedArtifacts.length > 1} className={`rounded-lg border p-3 text-left text-xs ${executionMode === value ? 'border-cyan-400 bg-cyan-500/10 text-cyan-200' : 'border-slate-800 text-slate-400'} disabled:cursor-not-allowed disabled:opacity-35`}>{label}<span className="mt-1 block text-[9px] text-slate-500">{value === 'sequential' ? 'Fair shared-cluster comparison' : 'Requires isolated capacity'}</span></button>)}</div></div><div className="rounded-xl border border-slate-800 p-4"><SectionLabel>SLO / validity</SectionLabel><label className="mt-3 block text-xs text-slate-400">Minimum success rate (%)<input type="number" min="0" max="100" step="0.1" className={inputClass} value={minimumSuccessRate} onChange={(event) => setMinimumSuccessRate(Number(event.target.value))} /></label></div></div>
-                    <div className="rounded-xl border border-slate-800 p-4"><SectionLabel>Apply to</SectionLabel><div className="mt-3 flex flex-wrap gap-2">{selectedArtifacts.map((item, index) => <span key={item.artifact_id} className="rounded-lg border border-emerald-500/20 bg-emerald-500/5 px-3 py-2 text-xs text-emerald-200">✓ Config {String.fromCharCode(65 + index)}</span>)}{baselines.map((baseline) => <span key={baseline} className="rounded-lg border border-emerald-500/20 bg-emerald-500/5 px-3 py-2 text-xs text-emerald-200">✓ Reference {comparisonName(baseline)}</span>)}</div><p className="mt-2 text-[10px] text-slate-500">Locked to all comparable variants.</p></div>
+                                        <div className="rounded-xl border border-slate-800 p-4"><SectionLabel>SLO / validity</SectionLabel><label className="mt-3 block text-xs text-slate-400">Minimum success rate (%)<input type="number" min="0" max="100" step="0.1" className={inputClass} value={minimumSuccessRate} onChange={(event) => setMinimumSuccessRate(Number(event.target.value))} /></label></div>
+
                     <div className="rounded-xl border border-slate-800 p-4"><div className="flex items-center justify-between"><div><SectionLabel>Run matrix preview</SectionLabel><p className="mt-1 text-[10px] text-slate-500">The same selected tests apply to every configuration and reference.</p></div><span className="text-xs font-bold text-cyan-200">{runMatrix.length} runs</span></div><div className="mt-3 max-h-52 overflow-auto rounded-lg border border-slate-800"><table className="w-full text-left text-[10px]"><thead className="sticky top-0 bg-slate-950 text-slate-500"><tr><th className="px-3 py-2">#</th><th className="px-3 py-2">Configuration</th><th className="px-3 py-2">Test</th><th className="px-3 py-2">Type</th></tr></thead><tbody className="divide-y divide-slate-800">{runMatrix.map((row, index) => <tr key={`${row.configuration}-${row.test}-${index}`}><td className="px-3 py-2 text-slate-600">{index + 1}</td><td className="px-3 py-2">{row.configuration}</td><td className="px-3 py-2 text-slate-400">{row.test}</td><td className="px-3 py-2 text-cyan-300">{row.type}</td></tr>)}</tbody></table></div></div>
-                    <label className="flex items-center gap-2 rounded-xl border border-slate-800 p-4 text-xs"><input type="checkbox" checked={preserveDeployment} onChange={(event) => setPreserveDeployment(event.target.checked)} />Reuse successful deployment after benchmarking</label>
                 </div>}
 
                 {step === 3 && <div className="space-y-5">
-                    <div><h2 className="text-lg font-bold">Review</h2><p className="mt-1 text-xs text-slate-400">Review the complete Evaluation Plan before execution.</p></div>
+                    <div className="flex flex-wrap items-center justify-between gap-3"><div><h2 className="text-lg font-bold">Review</h2><p className="mt-1 text-xs text-slate-400">Review the complete Evaluation Plan before execution.</p></div><div className="flex gap-2"><button type="button" onClick={() => setStep(1)} className="rounded-lg border border-slate-700 px-3 py-2 text-xs text-cyan-200">Edit configurations</button><button type="button" onClick={() => setStep(2)} className="rounded-lg border border-slate-700 px-3 py-2 text-xs text-cyan-200">Edit benchmark</button></div></div>
+                    <section className="rounded-2xl border border-cyan-500/30 bg-gradient-to-br from-cyan-500/[0.10] via-slate-950/60 to-violet-500/[0.08] p-5"><div className="flex flex-wrap items-start justify-between gap-4"><div><SectionLabel>Experiment preview</SectionLabel><h3 className="mt-1 text-base font-bold text-cyan-100">What this evaluation will answer</h3><p className="mt-1 max-w-3xl text-xs leading-5 text-slate-400">Measure where throughput stops scaling, how tail latency changes under pressure, and whether each configuration meets the selected success-rate target.</p></div><span className="rounded-full border border-cyan-400/30 bg-cyan-400/10 px-3 py-1 text-xs font-bold text-cyan-200">{runCount} measured cases</span></div><div className="mt-4 grid gap-3 md:grid-cols-3"><div className="rounded-xl border border-slate-700/70 bg-slate-950/50 p-3"><p className="text-[9px] uppercase tracking-wide text-slate-500">Load curve</p><div className="mt-2 flex flex-wrap gap-1.5">{loadLevels.map((level) => <span key={level} className="rounded-md border border-cyan-500/30 bg-cyan-500/10 px-2 py-1 text-[10px] font-semibold text-cyan-200">{level}</span>)}</div><p className="mt-2 text-[9px] text-slate-500">{loadLevels.length} measured load levels; five are provided by default for profile workloads.</p></div><div className="rounded-xl border border-slate-700/70 bg-slate-950/50 p-3"><p className="text-[9px] uppercase tracking-wide text-slate-500">Outputs</p><p className="mt-2 text-xs font-semibold text-slate-200">Throughput · TTFT P95 · ITL · success rate</p><p className="mt-2 text-[9px] text-slate-500">Results form comparable performance and capacity curves rather than isolated points.</p></div><div className="rounded-xl border border-slate-700/70 bg-slate-950/50 p-3"><p className="text-[9px] uppercase tracking-wide text-slate-500">Execution</p><p className="mt-2 text-xs font-semibold text-slate-200">Sequential · {minimumSuccessRate}% minimum success</p><p className="mt-2 text-[9px] text-slate-500">Same model, cluster, runtime and traffic shape across comparison arms.</p></div></div></section>
                     <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">{[
                         ["Evaluation", `${providers.get(template)?.label || template} · ${selectedGoal?.label || "—"}`, true],
                         ["Shared Context", `${cluster.name || cluster.id || "Not bound"} · ${sharedModel || "—"} · ${sharedRuntime || "—"}`, true],
                         ["Target", targetMode === "existing" ? (readyDeployments.find((item) => item.execution_id === targetId)?.forwarded_endpoint || customEndpoint || "Existing endpoint") : selectedArtifacts.map((item, index) => `${String.fromCharCode(65 + index)} · ${configurationSummary(item, providers.get(item.deployable_configuration?.provider_ref)).guide}`).join(" · "), true],
                         ["References", targetMode === "existing" ? "Not applicable" : baselines.length ? baselines.map(comparisonName).join(" · ") : "None required", "auto"],
                         ["Benchmark", tests.map((item) => item.name).join(" · "), true],
-                        ["Execution", `${runCount} runs · ${executionMode}`, true],
+                        ["Execution", `${runCount} runs · sequential`, true],
                     ].map(([label, value, state]) => <div key={label} className="rounded-xl border border-slate-800 bg-slate-950/40 p-4"><div className="flex items-center justify-between gap-3"><SectionLabel>{label}</SectionLabel>{state === "auto" ? <span className="text-[9px] text-emerald-300">Auto</span> : <Check className="h-3.5 w-3.5 text-emerald-300" />}</div><p className="mt-2 text-xs leading-5 text-slate-200">{value}</p></div>)}</div>
                     {selectedArtifacts.length > 1 && <div className="rounded-xl border border-slate-800 p-4"><div className="flex items-center gap-2"><GitCompareArrows className="h-4 w-4 text-violet-300" /><h3 className="text-sm font-bold">Configuration Differences</h3></div><div className="mt-3 overflow-x-auto"><table className="w-full text-left text-[10px]"><thead className="text-slate-500"><tr><th className="py-2">Parameter</th>{artifactSummaries.map((_, index) => <th key={index}>Config {String.fromCharCode(65 + index)}</th>)}</tr></thead><tbody className="divide-y divide-slate-800"><tr><td className="py-2 text-slate-500">Guide</td>{artifactSummaries.map((item, index) => <td key={index}>{item.guide}</td>)}</tr><tr><td className="py-2 text-slate-500">Topology</td>{artifactSummaries.map((item, index) => <td key={index}>{item.topology}</td>)}</tr><tr><td className="py-2 text-slate-500">GPU Budget</td>{selectedArtifacts.map((item, index) => <td key={index}>{configurationFacts(item, providers.get(item.deployable_configuration?.provider_ref)).gpu || "—"}</td>)}</tr></tbody></table></div></div>}
                     <div className="rounded-xl border border-slate-800 p-4"><h3 className="text-sm font-bold">Comparison Validity</h3><div className="mt-3 grid gap-2 text-xs sm:grid-cols-2 lg:grid-cols-3">{Object.entries({ "Same Cluster": parity.cluster, "Same Model": parity.model, "Same Runtime": parity.runtime, "Same Workload": true, "Same Load": true }).map(([label, valid]) => <span key={label} className="flex items-center justify-between rounded-lg bg-slate-950/50 px-3 py-2"><span className="text-slate-400">{label}</span><span className={valid ? "text-emerald-300" : "text-amber-300"}>{valid ? "✓" : "⚠"}</span></span>)}</div></div>
                     <div className="rounded-xl border border-emerald-500/25 bg-emerald-500/[0.05] p-4"><h3 className="text-sm font-bold text-emerald-200">Validation</h3><ul className="mt-3 grid gap-2 text-xs text-slate-300 md:grid-cols-2"><li>✓ Guide capability is deployable</li><li>✓ Setup is cluster-bound</li><li>✓ Workload is shared across setups</li><li>✓ Saved execution configuration</li>{validation.map((item) => <li key={item}>✓ {item}</li>)}</ul></div>
-                    <div className="rounded-xl border border-slate-800 p-4"><div className="flex items-center justify-between"><div><h3 className="text-sm font-bold">Run Matrix</h3><p className="mt-1 text-[10px] text-slate-500">Frozen when Start Evaluation is pressed · {executionMode} · minimum success {minimumSuccessRate}%</p></div><span className="text-xs font-bold text-cyan-200">{runMatrix.length} runs</span></div><div className="mt-3 max-h-60 overflow-auto"><table className="w-full text-left text-[10px]"><thead className="text-slate-500"><tr><th className="py-2">#</th><th>Configuration</th><th>Test</th><th>Type</th></tr></thead><tbody className="divide-y divide-slate-800">{runMatrix.map((row, index) => <tr key={`review-${row.configuration}-${row.test}-${index}`}><td className="py-2 text-slate-600">{index + 1}</td><td>{row.configuration}</td><td className="text-slate-400">{row.test}</td><td className="text-cyan-300">{row.type}</td></tr>)}</tbody></table></div></div>
+                    <div className="rounded-xl border border-slate-800 p-4"><div className="flex items-center justify-between"><div><h3 className="text-sm font-bold">Run Matrix</h3><p className="mt-1 text-[10px] text-slate-500">Frozen when Start Evaluation is pressed · sequential · minimum success {minimumSuccessRate}%</p></div><span className="text-xs font-bold text-cyan-200">{runMatrix.length} runs</span></div><div className="mt-3 max-h-60 overflow-auto"><table className="w-full text-left text-[10px]"><thead className="text-slate-500"><tr><th className="py-2">#</th><th>Configuration</th><th>Test</th><th>Type</th></tr></thead><tbody className="divide-y divide-slate-800">{runMatrix.map((row, index) => <tr key={`review-${row.configuration}-${row.test}-${index}`}><td className="py-2 text-slate-600">{index + 1}</td><td>{row.configuration}</td><td className="text-slate-400">{row.test}</td><td className="text-cyan-300">{row.type}</td></tr>)}</tbody></table></div></div>
                     <details className="rounded-xl border border-slate-800 p-4"><summary className="cursor-pointer text-xs text-cyan-300">View Generated Plan</summary><div className="mt-3 grid gap-3 text-[10px] text-slate-400 md:grid-cols-2"><div><SectionLabel>Comparison arms</SectionLabel><p className="mt-2 leading-5">{arms.join(" · ") || "Setup only"}</p></div><div><SectionLabel>Evidence</SectionLabel><p className="mt-2 leading-5">{evidence.join(" · ")}</p></div></div></details>
                 </div>}
             </main>
         </div>}
-        <Modal isOpen={Boolean(yamlArtifact)} onClose={() => setYamlArtifact(null)} title="Deployment Configuration YAML" subtitle={yamlArtifact?.configuration_file?.file_name || yamlArtifact?.artifact_id || ""} size="xl" footer={<Button variant="secondary" onClick={() => setYamlArtifact(null)}>Close</Button>}>
-            {yamlLoading ? <div className="flex h-72 items-center justify-center"><RefreshCw className="h-5 w-5 animate-spin text-cyan-300" /></div> : <textarea readOnly value={yamlText} spellCheck={false} className="h-[60vh] w-full resize-none rounded-xl border border-slate-700 bg-black/35 p-4 font-mono text-[10px] leading-5 text-slate-300 outline-none" />}
+        <Modal isOpen={Boolean(yamlArtifact)} onClose={() => setYamlArtifact(null)} title="Deployment Configuration YAML" subtitle={yamlArtifact?.configuration_file?.file_name || yamlArtifact?.artifact_id || ""} size="xl" footer={<><Button variant="secondary" onClick={() => setYamlArtifact(null)}>Cancel</Button><Button disabled={yamlLoading || yamlSaving || !yamlText.trim()} onClick={saveEditedYaml}>{yamlSaving ? "Saving…" : "Save YAML"}</Button></>}>
+            {yamlLoading ? <div className="flex h-72 items-center justify-center"><RefreshCw className="h-5 w-5 animate-spin text-cyan-300" /></div> : <textarea aria-label="Editable deployment YAML" value={yamlText} onChange={(event) => setYamlText(event.target.value)} spellCheck={false} className="h-[60vh] w-full resize-none rounded-xl border border-slate-700 bg-black/35 p-4 font-mono text-[10px] leading-5 text-slate-300 outline-none focus:border-cyan-500" />}
         </Modal>
         {!(step === 1 && configurationEditor) && <footer className="sticky bottom-3 z-30 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800 bg-slate-950/95 p-3 shadow-2xl backdrop-blur">
-            <p className="text-xs text-amber-300">{step === 0 ? (!canContinue && (targetMode === "existing" ? "Select an endpoint" : `Required: ${setupIssues.join(" · ")}`)) : step === 1 ? (!canContinue && "Add or select a valid configuration") : step === 2 ? (canContinue ? `${targetMode === "existing" ? 1 : selectedArtifacts.length + baselines.length} target${targetMode === "existing" ? "" : "s"} · ${tests.length} tests · ${runCount} benchmark runs · ${executionMode === "sequential" ? "Sequential" : "Parallel"}` : "Benchmark Plan has no selected tests") : `Ready to run · ${runCount} benchmark runs`}</p>
-            <div className="flex items-center gap-2">
+            <p className={`text-xs ${error ? "text-rose-300" : busy ? "text-cyan-300" : "text-amber-300"}`}>{error || (busy ? "Creating evaluation and scheduling deployment…" : step === 0 ? (!canContinue && (targetMode === "existing" ? "Select an endpoint" : `Required: ${setupIssues.join(" · ")}`)) : step === 1 ? (!canContinue && "Add or select a valid configuration") : step === 2 ? (canContinue ? `${tests.length ? runCount / tests.length : 0} targets × ${tests.length} tests = ${runCount} runs · Sequential` : "Benchmark Plan has no selected tests") : `Ready to run · ${runCount} benchmark runs`)}</p>
+            <div className="flex flex-wrap items-center gap-2">
+            {targetMode === "configurations" && step >= 2 && <label className="mr-2 inline-flex items-center gap-2 text-xs text-slate-300"><input type="checkbox" checked={preserveDeployment} onChange={(event) => setPreserveDeployment(event.target.checked)} />Reuse successful deployment</label>}
             {step > 0 && <button onClick={() => setStep((current) => targetMode === "existing" && current === 2 ? 0 : current - 1)} className="inline-flex h-9 items-center gap-1 rounded-lg border border-slate-700 px-4 text-xs"><ChevronLeft className="h-4 w-4" />Back</button>}
-            {step < 3 ? <button disabled={!canContinue} onClick={continueWizard} className="inline-flex h-9 items-center gap-1 rounded-lg bg-cyan-400 px-4 text-xs font-bold text-slate-950 disabled:opacity-40">{step === 0 && configurationEditor && targetMode === "configurations" ? "Return to configuration" : step === 1 ? "Continue to Benchmark" : "Continue"}<ChevronRight className="h-4 w-4" /></button> : <button disabled={busy} onClick={create} className="inline-flex h-9 items-center gap-2 rounded-lg bg-cyan-400 px-4 text-xs font-bold text-slate-950 disabled:opacity-40">{busy ? <RefreshCw className="h-4 w-4 animate-spin" /> : <Play className="h-4 w-4" />}Start Evaluation</button>}
+            {step < 3 ? <button disabled={!canContinue} onClick={continueWizard} className="inline-flex h-9 items-center gap-1 rounded-lg bg-cyan-400 px-4 text-xs font-bold text-slate-950 disabled:opacity-40">{step === 0 && configurationEditor && targetMode === "configurations" ? "Return to configuration" : "Continue"}<ChevronRight className="h-4 w-4" /></button> : <button disabled={busy} onClick={create} className="inline-flex h-9 min-w-36 items-center justify-center gap-2 rounded-lg bg-cyan-400 px-4 text-xs font-bold text-slate-950 disabled:cursor-wait disabled:opacity-70">{busy ? <RefreshCw className="h-4 w-4 animate-spin" /> : <Play className="h-4 w-4" />}{busy ? "Creating…" : "Start Evaluation"}</button>}
             </div>
         </footer>}
     </section>;

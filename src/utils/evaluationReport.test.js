@@ -33,6 +33,13 @@ assert.match(markdown, /Interactive report.*https:\/\/prism\.example/);
 assert.match(markdown, /## Precise Prefix Cache routing evidence/);
 assert.match(markdown, /KV events.*precise per-pod block index/);
 assert.match(markdown, /Precise versus approximate routing/);
+for (const section of [
+    "Executive Summary", "Test Environment & Software Versions", "Experiment Configuration & Comparison Arms",
+    "Benchmark Methodology & Workload", "Deployment & Functional Validation", "Performance & Capacity Results",
+    "Guide-Specific Mechanism Evidence", "System / Resource Analysis", "Trade-offs", "Reliability & Errors",
+    "Diagnosis & Recommended Actions", "Benchmark Validity & Limitations", "Conclusion & Recommendation",
+    "Reproducibility Artifacts",
+]) assert.match(markdown, new RegExp(`## ${section.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
 assert.strictEqual(evaluationReportFilename(details), "qwen-routing-benchmark-report.md");
 
 console.log("evaluationReport tests passed");

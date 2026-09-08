@@ -8,7 +8,7 @@ import pytest
 import yaml
 from pydantic import ValidationError
 
-from llm_d_bench.evaluate.models import ConcurrencyStage, WorkloadMatrixPoint
+from llm_d_bench.evaluate.models import BenchmarkSpec, ConcurrencyStage, WorkloadMatrixPoint
 
 router = importlib.import_module("llm_d_bench.evaluate.router")
 
@@ -64,6 +64,61 @@ server: {type: vllm, model_name: stale, base_url: 'http://stale.invalid'}
         "base_url": "http://optimized-baseline-epp:80",
         "ignore_eos": True,
     }
+
+
+@pytest.mark.parametrize("request_type", [BenchmarkSpec, router.EvaluateRunRequest])
+@pytest.mark.parametrize("load_type", ["constant", "poisson", "concurrent"])
+@pytest.mark.parametrize("schedule", [{}, {"stages": []}, {"stages": [], "sweep": {}}])
+def test_inline_workload_rejects_missing_load_schedule(request_type, load_type, schedule):
+    content = yaml.safe_dump({
+        "load": {"type": load_type, **schedule},
+        "api": {"type": "completion"}, "data": {"type": "random"},
+    })
+    with pytest.raises(ValidationError, match="requires non-empty load.stages or load.sweep"):
+        request_type(deployment_execution_id="deployment", workload_yaml=content)
+
+
+@pytest.mark.parametrize("request_type", [BenchmarkSpec, router.EvaluateRunRequest])
+@pytest.mark.parametrize("load", [
+    {"type": "constant", "stages": [{"rate": 1, "duration": 30}]},
+    {"type": "poisson", "sweep": {"type": "linear", "start": 1, "stop": 3, "step": 1, "duration": 30}},
+    {"type": "concurrent", "stages": [{"concurrency_level": 1, "num_requests": 2}]},
+])
+def test_inline_workload_accepts_load_schedule(request_type, load):
+    content = yaml.safe_dump({"load": load, "api": {"type": "completion"}, "data": {"type": "random"}})
+    assert request_type(deployment_execution_id="deployment", workload_yaml=content).workload_yaml == content
+
+
+@pytest.mark.parametrize("schedule", [
+    {"stages": "invalid"}, {"stages": [1]}, {"stages": [{}]}, {"sweep": "invalid"},
+])
+def test_inline_workload_rejects_malformed_schedule(schedule):
+    content = yaml.safe_dump({"load": {"type": "constant", **schedule}, "api": {}, "data": {}})
+    with pytest.raises(ValidationError, match="workload_yaml load"):
+        BenchmarkSpec(workload_yaml=content)
+
+
+def test_inline_workload_binding_rejects_legacy_incomplete_template():
+    with pytest.raises(ValueError, match="requires non-empty load.stages or load.sweep"):
+        router._inline_workload_yaml(
+            "load: {type: constant}\napi: {type: completion}\ndata: {type: random}\n",
+            "Qwen/Qwen3-8B", "http://endpoint.local",
+        )
+
+
+@pytest.mark.asyncio
+async def test_saved_incomplete_workload_fails_before_deployment_access(monkeypatch):
+    run = {"workload_yaml": "load: {type: constant}\napi: {}\ndata: {}\n"}
+    monkeypatch.setattr(router, "_get", lambda *_: run)
+    monkeypatch.setattr(router, "_save", lambda _: None)
+
+    def unexpected_deployment_access(*_):
+        pytest.fail("invalid workload must fail before accessing a deployment")
+
+    monkeypatch.setattr(router._store, "get_execution", unexpected_deployment_access)
+    await router._execute("incomplete-workload")
+    assert run["status"] == "failed"
+    assert "requires non-empty load.stages or load.sweep" in run["error"]
 
 
 def test_matrix_workload_yaml_is_exact_length_and_closed_loop():
