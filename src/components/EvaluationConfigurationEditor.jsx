@@ -4,8 +4,10 @@ import OptimizationConfiguration from './OptimizationConfiguration';
 import { ArrowLeft, Pencil } from 'lucide-react';
 
 function setReactInputValue(input, value) {
-    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set
-        || Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+    const prototype = input instanceof HTMLTextAreaElement
+        ? HTMLTextAreaElement.prototype
+        : HTMLInputElement.prototype;
+    const setter = Object.getOwnPropertyDescriptor(prototype, 'value')?.set;
     setter?.call(input, value);
     input.dispatchEvent(new Event('input', { bubbles: true }));
     input.dispatchEvent(new Event('change', { bubbles: true }));
@@ -42,7 +44,13 @@ export default function EvaluationConfigurationEditor({ onEditSetup, busy, ...pr
             if (textarea) {
                 textarea.classList.add('hidden');
                 const title = parameterLabel.querySelector('span');
-                if (title) title.textContent = 'Additional custom parameters';
+                // Assigning textContent replaces the text node even when the text
+                // is unchanged. Since this callback runs from a MutationObserver,
+                // an unconditional assignment creates a self-sustaining mutation
+                // loop as soon as a guide (notably P/D) renders this field.
+                if (title && title.textContent !== 'Additional custom parameters') {
+                    title.textContent = 'Additional custom parameters';
+                }
                 const help = textarea.nextElementSibling;
                 if (help) help.classList.add('hidden');
             }
