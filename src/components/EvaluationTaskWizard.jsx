@@ -686,17 +686,9 @@ export default function EvaluationTaskWizard({ onNavigate }) {
                     provenance: {
                         ...(artifact.deployable_configuration?.provenance || {}),
                         deployment_name: deploymentServiceName(deploymentName, artifact, index, suffix),
-                        description: deploymentDescription.trim(),
                     },
                 },
             }));
-            const deploymentArtifacts = deploymentDescription.trim()
-                ? await Promise.all(namedArtifacts.map(async (artifact, index) => {
-                    const providerName = artifact.deployable_configuration?.provider_ref || `configuration-${index + 1}`;
-                    const saved = await saveConfiguration(artifact.deployable_configuration, `${providerName}-evaluation-${suffix}.yaml`);
-                    return saved.artifact;
-                }))
-                : namedArtifacts;
             await createEvaluation({
                 name: name.trim(),
                 cluster_session_id: cluster.session_id,
@@ -706,10 +698,11 @@ export default function EvaluationTaskWizard({ onNavigate }) {
                     no_proxy: "intel.com,.intel.com,localhost,127.0.0.1",
                 },
                 compare_configurations: evaluationArtifacts.length > 1,
-                benchmark_plans: deploymentArtifacts.map((selectedArtifact, index) => ({
+                benchmark_plans: namedArtifacts.map((selectedArtifact, index) => ({
                     id: `setup-${index + 1}`,
                     configuration_artifact_id: selectedArtifact.artifact_id,
                     deployment_name: selectedArtifact.deployable_configuration.provenance.deployment_name,
+                    deployment_description: deploymentDescription.trim(),
                     benchmark: effectiveBenchmark,
                     include_baseline: effectiveBaselines.length > 0 && index === 0,
                     baseline_type: effectiveBaselines[0] || "direct-vllm",
