@@ -185,6 +185,49 @@ async def test_create_volume_schedules_background_provisioning(service, monkeypa
 
 
 @pytest.mark.asyncio
+async def test_create_volume_rejects_duplicate_name(service, monkeypatch):
+    async def fake_provision(volume_id):
+        return None
+
+    monkeypatch.setattr(service, "provision", fake_provision)
+    service._store.create(_volume(name="qwen-cache"))
+
+    request = StorageVolumeCreateRequest(
+        clusterId="cluster-2",
+        name="Qwen-Cache",  # different case, still a duplicate
+        kind=StorageVolumeKind.LOCAL_DISK,
+        capacity="50Gi",
+        readOnly=True,
+        localDisk=LocalDiskSpec(hostPath="/data/new"),
+    )
+    response = await storage_router.create_volume(request)
+    assert response.status_code == 409
+    assert response.headers["content-type"].startswith("application/problem+json")
+
+
+@pytest.mark.asyncio
+async def test_create_volume_disambiguates_colliding_default_name(service, monkeypatch):
+    provisioned = []
+
+    async def fake_provision(volume_id):
+        provisioned.append(volume_id)
+
+    monkeypatch.setattr(service, "provision", fake_provision)
+    service._store.create(_volume(name="storage-local-disk"))
+
+    request = StorageVolumeCreateRequest(
+        clusterId="cluster-1",
+        name="",  # blank -> auto-generated default collides with the existing volume
+        kind=StorageVolumeKind.LOCAL_DISK,
+        capacity="50Gi",
+        readOnly=True,
+        localDisk=LocalDiskSpec(hostPath="/data/new"),
+    )
+    payload = await storage_router.create_volume(request)
+    assert payload["name"] == "storage-local-disk-2"
+
+
+@pytest.mark.asyncio
 async def test_delete_volume_returns_404_when_missing(service):
     with pytest.raises(HTTPException) as exc_info:
         await storage_router.delete_volume("does-not-exist")

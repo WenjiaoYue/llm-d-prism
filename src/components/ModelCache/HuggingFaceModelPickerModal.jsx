@@ -88,11 +88,13 @@ export function HuggingFaceModelPickerModal({ onCancel, onSelect }) {
             return undefined;
         }
         const controller = new AbortController();
+        setDetail(null);
         setDetailLoading(true);
         setDetailError('');
         (async () => {
             try {
                 const payload = await getHuggingFaceModelDetail(selectedRepoId, { signal: controller.signal });
+                if (controller.signal.aborted) return;
                 setDetail(payload);
             } catch (failure) {
                 if (controller.signal.aborted) return;
@@ -105,7 +107,11 @@ export function HuggingFaceModelPickerModal({ onCancel, onSelect }) {
         return () => controller.abort();
     }, [selectedRepoId]);
 
-    const canConfirm = Boolean(selectedRepoId) && !detailLoading && !detailError;
+    // Require the loaded detail to actually match the current selection --
+    // guards against a stale/mismatched `detail` (e.g. a race between quick
+    // successive selections) silently leaving "Use this model" enabled while
+    // the right-hand panel hasn't actually refreshed for the new pick.
+    const canConfirm = Boolean(selectedRepoId) && !detailLoading && !detailError && detail?.repoId === selectedRepoId;
 
     const emptyState = useMemo(() => {
         if (searching) return null;
@@ -190,7 +196,7 @@ export function HuggingFaceModelPickerModal({ onCancel, onSelect }) {
                                 {detailError}
                             </p>
                         )}
-                        {selectedRepoId && detail && !detailLoading && !detailError && (
+                        {selectedRepoId && detail && detail.repoId === selectedRepoId && !detailLoading && !detailError && (
                             <div className="flex flex-col gap-3">
                                 <div>
                                     <div className="font-mono text-sm font-semibold text-slate-100">{detail.repoId}</div>

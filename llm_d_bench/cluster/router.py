@@ -117,9 +117,12 @@ def _parse_proxy_form_field(raw: str | None) -> ProxyConfigDTO:
 
 @router.patch("/clusters/{cluster_id}", response_model=CreateClusterResponse)
 async def update_cluster(cluster_id: str, payload: ClusterSettingsUpdateRequest) -> CreateClusterResponse:
-    """Patch a cluster's proxy/version-pin settings (wizard Step 2/3, or later edits)."""
+    """Patch a cluster's name/description/proxy/version-pin settings (wizard Step 2/3,
+    or the Clusters overview page's "Edit cluster" action)."""
     cluster = service.update_cluster_settings(
         cluster_id,
+        name=payload.name,
+        description=payload.description,
         proxy_mode=payload.proxy.mode if payload.proxy is not None else None,
         http_proxy=payload.proxy.http_proxy if payload.proxy is not None else None,
         https_proxy=payload.proxy.https_proxy if payload.proxy is not None else None,

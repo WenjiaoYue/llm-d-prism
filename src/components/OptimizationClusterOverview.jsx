@@ -1,8 +1,9 @@
 import { Fragment, useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Activity, AlertCircle, BarChart3, Boxes, Check, ChevronDown, ChevronUp, Copy, Cpu, GitBranch, Gpu, Loader2, MemoryStick, MoreVertical, Network, PanelLeftClose, PanelLeftOpen, Pause, Play, Plus, RefreshCw, Rocket, Server, Trash2, Upload, Webcam } from 'lucide-react';
+import { Activity, AlertCircle, BarChart3, Boxes, Check, ChevronDown, ChevronUp, Copy, Cpu, GitBranch, Gpu, Link2, Loader2, MemoryStick, MoreVertical, Network, PanelLeftClose, PanelLeftOpen, Pause, Pencil, Play, Plus, RefreshCw, Rocket, Server, Trash2, Upload, Webcam } from 'lucide-react';
 import { Button, EmptyState, Input, Label, Modal, SectionLabel, Select, Textarea, ModuleHeader, ModulePage } from './ui';
 import { CreateClusterWizard } from './CreateClusterWizard';
+import { EditClusterModal } from './EditClusterModal';
 import { getClusterDeploymentMonitoring, manageDeploymentMonitoring } from './ClusterMonitoringStack/clusterMonitoringStackBackend';
 import { getClusterStackLinks } from './ClusterMonitoringStack/clusterMonitoringStackBackend';
 import { connectDeploymentExecution } from './OptimizationWorkspace/remoteDeployBackend';
@@ -275,6 +276,7 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
     const [deleteTarget, setDeleteTarget] = useState(null);
     const [deleting, setDeleting] = useState(false);
     const [deleteError, setDeleteError] = useState('');
+    const [editTarget, setEditTarget] = useState(null);
     const [deployments, setDeployments] = useState([]);
     const [copiedEndpoint, setCopiedEndpoint] = useState('');
     const [connectingEndpoint, setConnectingEndpoint] = useState('');
@@ -411,7 +413,7 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
     const components = kubernetes.components || {};
     const nodes = kubernetes.nodes || [];
     const hardware = kubernetes.hardware || {};
-    const availableDeployments = deployments.filter((deployment) => deployment.status === 'ready');
+    const availableDeployments = deployments;
     const monitoringByDeployment = (deploymentMonitoring.items || []).reduce((acc, item) => {
         acc[item.execution_id] = item;
         return acc;
@@ -644,6 +646,11 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
                                     {selectedClusterStatusLabel}
                                 </span>
                                 <h3 className="truncate text-3xl font-bold text-white">{selectedCluster?.name || selectedId}</h3>
+                                {selectedCluster && (
+                                    <Button variant="secondary" size="icon" onClick={() => setEditTarget(selectedCluster)} title="Edit cluster" aria-label="Edit cluster">
+                                        <Pencil size={14} />
+                                    </Button>
+                                )}
                             </div>
                             {selectedCluster?.description && <p className="mt-2 text-sm text-slate-400">{selectedCluster.description}</p>}
                         </div>
@@ -757,6 +764,16 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
                                                                 >
                                                                     <Webcam size={14} className="shrink-0 text-cyan-400" />
                                                                     Observability
+                                                                </button>
+                                                                <div className="h-px bg-slate-700/70" />
+                                                                <button
+                                                                    type="button"
+                                                                    role="menuitem"
+                                                                    onClick={() => { setOpenActions(null); setEditTarget(cluster); }}
+                                                                    className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-slate-200 hover:bg-slate-800 transition-colors"
+                                                                >
+                                                                    <Pencil size={14} className="shrink-0 text-cyan-400" />
+                                                                    Edit cluster
                                                                 </button>
                                                                 <div className="h-px bg-slate-700/70" />
                                                                 <button
@@ -1009,7 +1026,7 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
                     <section className="relative overflow-hidden border border-slate-800/80 rounded-2xl bg-gradient-to-br from-slate-900/90 via-slate-900/50 to-slate-950/90 shadow-2xl backdrop-blur-xl">
                         <div className="relative p-6">
                             <div className="flex flex-wrap items-center justify-between gap-2">
-                                <SectionLabel>Available deployments{availableDeployments.length > 0 ? ` (${availableDeployments.length})` : ''}</SectionLabel>
+                                <SectionLabel>Deployments{availableDeployments.length > 0 ? ` (${availableDeployments.length})` : ''}</SectionLabel>
                             </div>
                             {!availableDeployments.length ? (
                                 <EmptyState
@@ -1019,8 +1036,8 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
                                             <Boxes className="w-8 h-8" />
                                         </div>
                                     }
-                                    title="No available deployments"
-                                    message="Ready deployments for this cluster will appear here once a deploy completes."
+                                    title="No deployments"
+                                    message="Deployments for this cluster will appear here once a deploy is launched."
                                 />
                             ) : (
                                 <div className="mt-2 space-y-4">
@@ -1050,9 +1067,9 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
                                             <thead className="bg-slate-950/60 text-slate-400">
                                                 <tr>
                                                     <th className="px-5 py-3 text-[10px] font-semibold uppercase tracking-wider">Deployment</th>
+                                                    <th className="px-5 py-3 text-[10px] font-semibold uppercase tracking-wider">Backend</th>
                                                     <th className="px-5 py-3 text-[10px] font-semibold uppercase tracking-wider">Namespace</th>
                                                     <th className="px-5 py-3 text-[10px] font-semibold uppercase tracking-wider">Endpoint</th>
-                                                    <th className="px-5 py-3 text-[10px] font-semibold uppercase tracking-wider">Local endpoint</th>
                                                     <th className="px-5 py-3 text-[10px] font-semibold uppercase tracking-wider">Monitoring</th>
                                                 </tr>
                                             </thead>
@@ -1074,6 +1091,9 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
                                                                             />
                                                                             {deployment.display_name || deployment.name || deployment.guide || '—'}
                                                                         </span>
+                                                                    </td>
+                                                                    <td className="px-5 py-3 text-xs text-slate-300">
+                                                                        {deployment.backend || 'vLLM'}
                                                                     </td>
                                                                     <td className="px-5 py-3">
                                                                         {deployment.namespace ? (
@@ -1104,35 +1124,27 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
                                                                                 >
                                                                                     {copiedEndpoint === deployment.endpoint ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
                                                                                 </button>
+                                                                                {deployment.forwarded_endpoint ? (
+                                                                                    <button
+                                                                                        type="button"
+                                                                                        onClick={() => copyEndpoint(deployment.forwarded_endpoint)}
+                                                                                        className="inline-flex shrink-0 items-center gap-1 rounded-md border border-slate-700 px-2 py-1 text-[10px] font-medium text-slate-300 transition-colors hover:border-cyan-500/40 hover:text-cyan-200"
+                                                                                        title={`Copy local endpoint (${deployment.forwarded_endpoint})`}
+                                                                                    >
+                                                                                        <Link2 className="w-3 h-3" />
+                                                                                    </button>
+                                                                                ) : deployment.execution_id ? (
+                                                                                    <button
+                                                                                        type="button"
+                                                                                        onClick={() => connectLocalEndpoint(deployment.execution_id)}
+                                                                                        disabled={connectingEndpoint === deployment.execution_id}
+                                                                                        className="inline-flex shrink-0 items-center gap-1 rounded-md border border-slate-700 px-2 py-1 text-[10px] font-medium text-slate-300 transition-colors hover:border-cyan-500/40 hover:text-cyan-200 disabled:cursor-not-allowed disabled:opacity-50"
+                                                                                        title="Open a local port-forward to this deployment"
+                                                                                    >
+                                                                                        {connectingEndpoint === deployment.execution_id ? <Loader2 className="w-3 h-3 animate-spin" /> : <Link2 className="w-3 h-3" />}
+                                                                                    </button>
+                                                                                ) : null}
                                                                             </div>
-                                                                        ) : (
-                                                                            <span className="text-slate-500">—</span>
-                                                                        )}
-                                                                    </td>
-                                                                    <td className="px-5 py-3">
-                                                                        {deployment.forwarded_endpoint ? (
-                                                                            <div className="flex items-center gap-2">
-                                                                                <span className="min-w-0 max-w-[14rem] truncate font-mono text-xs text-slate-300" title={deployment.forwarded_endpoint}>{deployment.forwarded_endpoint}</span>
-                                                                                <button
-                                                                                    type="button"
-                                                                                    onClick={() => copyEndpoint(deployment.forwarded_endpoint)}
-                                                                                    className="inline-flex shrink-0 items-center gap-1 rounded-md border border-slate-700 px-2 py-1 text-[10px] font-medium text-slate-300 transition-colors hover:border-emerald-500/40 hover:text-slate-100"
-                                                                                    title="Copy local endpoint"
-                                                                                >
-                                                                                    {copiedEndpoint === deployment.forwarded_endpoint ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
-                                                                                </button>
-                                                                            </div>
-                                                                        ) : deployment.execution_id ? (
-                                                                            <button
-                                                                                type="button"
-                                                                                onClick={() => connectLocalEndpoint(deployment.execution_id)}
-                                                                                disabled={connectingEndpoint === deployment.execution_id}
-                                                                                className="inline-flex shrink-0 items-center gap-1 rounded-md border border-slate-700 px-2 py-1 text-[10px] font-medium text-slate-300 transition-colors hover:border-emerald-500/40 hover:text-slate-100 disabled:cursor-not-allowed disabled:opacity-50"
-                                                                                title="Open a local port-forward to this deployment"
-                                                                            >
-                                                                                {connectingEndpoint === deployment.execution_id ? <Loader2 className="w-3 h-3 animate-spin" /> : null}
-                                                                                Connect
-                                                                            </button>
                                                                         ) : (
                                                                             <span className="text-slate-500">—</span>
                                                                         )}
@@ -1258,6 +1270,17 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
                 onCreated={(createdCluster) => {
                     setShowCreate(false);
                     loadClusters(createdCluster?.id);
+                }}
+            />
+        )}
+
+        {editTarget && (
+            <EditClusterModal
+                cluster={editTarget}
+                onClose={() => setEditTarget(null)}
+                onSaved={() => {
+                    setEditTarget(null);
+                    loadClusters(editTarget.id);
                 }}
             />
         )}

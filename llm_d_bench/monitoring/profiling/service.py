@@ -477,7 +477,16 @@ async def _role_queries(
             *(_query(client, promqls[key]) for key in keys)
         )
         name = instance_names[0] if instance_names else "epp"
-        return {name: {key: _scalar(result) for key, result in zip(keys, results)}}
+        values = {key: _scalar(result) for key, result in zip(keys, results)}
+        # queue_length / prefill_inflight / decode_inflight are current-state
+        # gauges (in-flight depth), not traffic counters: an idle EPP with no
+        # in-flight work is a real "0", not "no sample". Without this default
+        # they would only ever render once some request had passed through,
+        # even though the gauge itself carries a value the whole time.
+        for field in ("queue_length", "prefill_inflight", "decode_inflight"):
+            if field in values and values[field] is None:
+                values[field] = 0.0
+        return {name: values}
 
     pod_re = "|".join(_re2_escape(pod) for pod in instance_names)
     matcher = f'{{namespace="{namespace}", pod=~"{pod_re}"}}'
@@ -524,16 +533,28 @@ async def _role_queries(
     promqls.update(_cache_queries(matcher))
     keys = list(promqls)
     results = await asyncio.gather(*(_query(client, promqls[key]) for key in keys))
-    by_pod: dict[str, dict[str, float | None]] = {}
+    # Every discovered pod gets an entry up front (not just pods that show up
+    # in at least one PromQL result), so a pod that has processed zero
+    # requests still surfaces its gauges as 0 instead of vanishing from the
+    # node entirely because it never appeared in any vector.
+    by_pod: dict[str, dict[str, float | None]] = {pod: {} for pod in instance_names}
     for key, result in zip(keys, results):
         for pod, value in _scalar_map(result, "pod").items():
             by_pod.setdefault(pod, {})[key] = value
-    # Cache hit rates are counter ratios; when a pod has no prefix-cache
-    # queries in the window the ratio is 0/0 (NaN -> no sample). Surface 0 so
-    # the node still shows the metric instead of silently dropping it — a pod
-    # with zero queries genuinely has zero hits.
+    # queue_length / kv_cache_usage_perc are current-state gauges, and cache
+    # hit rates are counter ratios; when a pod has taken no traffic in the
+    # window these read as "no sample" (0/0 -> NaN, or the gauge series never
+    # appearing in the vector), not a genuine outage. Surface 0 so the node
+    # still shows the metric instead of silently dropping it — a pod with no
+    # requests genuinely has an empty queue, an unused KV cache, and zero
+    # cache hits.
     for metrics in by_pod.values():
-        for field in ("prefix_cache_hit_rate", "external_prefix_cache_hit_rate"):
+        for field in (
+            "queue_length",
+            "kv_cache_usage_perc",
+            "prefix_cache_hit_rate",
+            "external_prefix_cache_hit_rate",
+        ):
             if metrics.get(field) is None:
                 metrics[field] = 0.0
     return by_pod

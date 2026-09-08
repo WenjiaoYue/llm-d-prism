@@ -152,6 +152,23 @@ def require_cluster(cluster_id: str) -> Cluster:
     return cluster
 
 
+def _name_taken(name: str, *, exclude_id: str | None = None) -> bool:
+    """Whether another cluster (including drafts, so an in-progress wizard
+    can't be raced into colliding once it finalizes) already uses ``name``."""
+    clean = name.strip().lower()
+    return any(
+        cluster.id != exclude_id and cluster.name.strip().lower() == clean
+        for cluster in list_clusters(include_drafts=True)
+    )
+
+
+def _require_unique_name(name: str, *, exclude_id: str | None = None) -> None:
+    if _name_taken(name, exclude_id=exclude_id):
+        raise ClusterOverviewError(
+            f"A cluster named '{name.strip()}' already exists", status_code=409, code="cluster_name_conflict"
+        )
+
+
 def create_cluster(
     name: str,
     description: str,
@@ -167,6 +184,7 @@ def create_cluster(
 ) -> Cluster:
     with _lock:
         _ensure_directories()
+        _require_unique_name(name)
         cluster_id = _new_cluster_id()
         created_at = datetime.now(UTC).isoformat()
         metadata = {
@@ -192,10 +210,9 @@ def create_cluster(
 
 
 def update_cluster(cluster_id: str, **updates: Any) -> Cluster:
-    """Patch a subset of a cluster's mutable settings (proxy/version refs) in place.
-
-    Only keys present in ``updates`` are changed; anything else (name,
-    description, created_at) is preserved from the existing record.
+    """Patch a subset of a cluster's mutable settings (name/description/proxy/version
+    refs) in place. Only keys present in ``updates`` are changed; anything else
+    (created_at) is preserved from the existing record.
     """
     with _lock:
         path = metadata_path(cluster_id)
@@ -206,6 +223,8 @@ def update_cluster(cluster_id: str, **updates: Any) -> Cluster:
         if not isinstance(data, dict) or not data.get("id"):
             raise ClusterOverviewError("Unknown cluster", status_code=404, code="cluster_not_found")
         current = Cluster.from_dict(data)
+        if "name" in updates and updates["name"] is not None:
+            _require_unique_name(updates["name"], exclude_id=cluster_id)
         # A ref update without an accompanying repo-path update means the ref
         # changed independently of a completed download (e.g. the wizard's
         # Step 3 PATCH firing before the download finishes) -- the previously
@@ -222,8 +241,8 @@ def update_cluster(cluster_id: str, **updates: Any) -> Cluster:
             llm_d_benchmark_repo_path = None
         merged = Cluster(
             id=current.id,
-            name=current.name,
-            description=current.description,
+            name=updates.get("name", current.name),
+            description=updates.get("description", current.description),
             created_at=current.created_at,
             proxy_mode=updates.get("proxy_mode", current.proxy_mode),
             http_proxy=updates.get("http_proxy", current.http_proxy),

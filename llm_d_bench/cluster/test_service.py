@@ -543,6 +543,52 @@ def test_update_cluster_settings_rejects_empty_custom_proxy(monkeypatch):
     assert excinfo.value.code == "invalid_proxy_config"
 
 
+def test_create_cluster_rejects_duplicate_name(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        registry, "cluster_settings", ClusterSettings(tmp_path / "sessions", "llm-d-bench-", tmp_path)
+    )
+    registry.create_cluster("prod-cluster", "", "kubeconfig: {}")
+    with pytest.raises(ClusterOverviewError) as excinfo:
+        registry.create_cluster("Prod-Cluster", "", "kubeconfig: {}")  # different case, still a duplicate
+    assert excinfo.value.code == "cluster_name_conflict"
+    assert excinfo.value.status_code == 409
+
+
+def test_create_cluster_rejects_duplicate_name_against_a_draft(tmp_path, monkeypatch):
+    """A name collision with an in-progress draft cluster must also be rejected,
+    since the draft may finalize into a real cluster later."""
+    monkeypatch.setattr(
+        registry, "cluster_settings", ClusterSettings(tmp_path / "sessions", "llm-d-bench-", tmp_path)
+    )
+    registry.create_cluster("wip-cluster", "", "kubeconfig: {}", draft=True)
+    with pytest.raises(ClusterOverviewError) as excinfo:
+        registry.create_cluster("wip-cluster", "", "kubeconfig: {}")
+    assert excinfo.value.code == "cluster_name_conflict"
+
+
+def test_update_cluster_rejects_rename_to_duplicate_name(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        registry, "cluster_settings", ClusterSettings(tmp_path / "sessions", "llm-d-bench-", tmp_path)
+    )
+    registry.create_cluster("existing", "", "kubeconfig: {}")
+    other = registry.create_cluster("other", "", "kubeconfig: {}")
+    with pytest.raises(ClusterOverviewError) as excinfo:
+        registry.update_cluster(other.id, name="existing")
+    assert excinfo.value.code == "cluster_name_conflict"
+
+
+def test_update_cluster_allows_renaming_to_its_own_current_name(tmp_path, monkeypatch):
+    """Re-saving a cluster's own unchanged name must not trip the uniqueness
+    check against itself (e.g. an Edit modal that always sends `name`)."""
+    monkeypatch.setattr(
+        registry, "cluster_settings", ClusterSettings(tmp_path / "sessions", "llm-d-bench-", tmp_path)
+    )
+    cluster = registry.create_cluster("my-cluster", "", "kubeconfig: {}")
+    updated = registry.update_cluster(cluster.id, name="my-cluster", description="new description")
+    assert updated.name == "my-cluster"
+    assert updated.description == "new description"
+
+
 def _clear_proxy_env(monkeypatch):
     for name in ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy"):
         monkeypatch.delenv(name, raising=False)

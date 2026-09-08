@@ -627,6 +627,8 @@ def create_cluster(
 def update_cluster_settings(
     cluster_id: str,
     *,
+    name: str | None = None,
+    description: str | None = None,
     proxy_mode: str | None = None,
     http_proxy: str | None = None,
     https_proxy: str | None = None,
@@ -635,9 +637,17 @@ def update_cluster_settings(
     llm_d_benchmark_ref: str | None = None,
     draft: bool | None = None,
 ) -> registry.Cluster:
-    """Patch a cluster's proxy/version settings (wizard Step 2/3, editable later too)."""
+    """Patch a cluster's name/description/proxy/version settings (wizard Step 2/3,
+    and the Clusters overview page's "Edit cluster" action)."""
     registry.require_cluster(cluster_id)
     updates: dict[str, Any] = {}
+    if name is not None:
+        clean_name = name.strip()
+        if not clean_name:
+            raise ClusterOverviewError("Cluster name is required", status_code=422, code="invalid_name")
+        updates["name"] = clean_name
+    if description is not None:
+        updates["description"] = description.strip()
     if proxy_mode is not None:
         if proxy_mode not in ("auto", "custom"):
             raise ClusterOverviewError("proxy mode must be 'auto' or 'custom'", status_code=422, code="invalid_proxy_config")

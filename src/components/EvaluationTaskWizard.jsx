@@ -163,6 +163,7 @@ export default function EvaluationTaskWizard({ onNavigate }) {
     const [storageError, setStorageError] = useState("");
     const [storageReloadToken, setStorageReloadToken] = useState(0);
     const [cachedModelIds, setCachedModelIds] = useState([]);
+    const [cachedModelsLoading, setCachedModelsLoading] = useState(false);
     const [customizeBenchmark, setCustomizeBenchmark] = useState(false);
     const [customBenchmark, setCustomBenchmark] = useState(null);
     const [workloadMode, setWorkloadMode] = useState("profile");
@@ -258,9 +259,11 @@ export default function EvaluationTaskWizard({ onNavigate }) {
     useEffect(() => {
         if (!selectedClusterId || !storageVolumeId) {
             setCachedModelIds([]);
+            setCachedModelsLoading(false);
             return undefined;
         }
         const controller = new AbortController();
+        setCachedModelsLoading(true);
         listModelCacheEntries({ clusterId: selectedClusterId, storageVolumeId, signal: controller.signal })
             .then((entries) => {
                 if (controller.signal.aborted) return;
@@ -272,6 +275,9 @@ export default function EvaluationTaskWizard({ onNavigate }) {
             .catch((nextError) => {
                 if (nextError?.name === "AbortError") return;
                 setCachedModelIds([]);
+            })
+            .finally(() => {
+                if (!controller.signal.aborted) setCachedModelsLoading(false);
             });
         return () => controller.abort();
     }, [selectedClusterId, storageVolumeId]);
@@ -302,10 +308,19 @@ export default function EvaluationTaskWizard({ onNavigate }) {
     const provider = providers.get(template);
     const selectedArtifacts = artifactIds.map((id) => artifacts.find((item) => item.artifact_id === id)).filter(Boolean);
     const cluster = connectedCluster || {};
+    const trimmedSharedModel = sharedModel.trim();
+    // Whether the entered Model ID actually exists (as a ready HF entry) in
+    // the selected Model Cache storage -- a deployment sourced from cache
+    // (`modelSource === 'auto-cache'`) would otherwise fail to find the model
+    // at runtime, so this gates "Continue" below.
+    const modelCacheMismatch = Boolean(storageVolumeId) && Boolean(trimmedSharedModel) && !cachedModelsLoading
+        && !cachedModelIds.includes(trimmedSharedModel);
     const cacheValidation = storageLoading ? { state: 'loading' }
         : storageError ? { state: 'error', message: storageError }
-        : storageVolumeId ? { state: 'ready' }
-        : { state: 'no-volume' };
+        : !storageVolumeId ? { state: 'no-volume' }
+        : cachedModelsLoading ? { state: 'loading' }
+        : modelCacheMismatch ? { state: 'model-mismatch', message: `${trimmedSharedModel} was not found in this Model Cache storage.` }
+        : { state: 'ready' };
     const sharedContext = { cluster: clusterLoading ? {} : cluster, clusterHardware, model: sharedModel, modelSource, modelPath: modelSource === 'auto-cache' ? storageVolumes.find((item) => item.id === storageVolumeId)?.localDisk?.hostPath || '' : modelPath, storageVolumeId, modelServer: sharedRuntime, deploymentName, imageMode, image: runtimeImage, buildSourceUrl, storageVolume: storageVolumes.find((item) => item.id === storageVolumeId), cacheValidation };
     const compatibleSavedArtifacts = artifacts.filter((item) => matchesEvaluationSetup(item, sharedContext));
     const modelOptions = [...new Set([...MODELS.map((item) => item.repository), ...cachedModelIds])].filter(Boolean).sort();
@@ -376,12 +391,13 @@ export default function EvaluationTaskWizard({ onNavigate }) {
         (!cluster.session_id || clusterLoading || cluster.id !== selectedClusterId) && "Cluster",
         !name.trim() && "Task name",
         !sharedModel.trim() && "Model ID",
+        modelCacheMismatch && "Model ID not found in Model Cache storage",
         !deploymentName.trim() && "Deployment Name",
     ].filter(Boolean);
     const canContinue = step === 0
         ? targetMode === "existing"
             ? Boolean(name.trim() && (endpointSource === "discovered" ? targetId : customEndpoint.trim()))
-            : Boolean(name.trim() && deploymentName.trim() && sharedModel.trim() && cluster.session_id && !clusterLoading && cluster.id === selectedClusterId)
+            : Boolean(name.trim() && deploymentName.trim() && sharedModel.trim() && cluster.session_id && !clusterLoading && cluster.id === selectedClusterId && !modelCacheMismatch)
         : step === 1
             ? targetMode === "existing"
                 ? Boolean(endpointSource === "discovered" ? targetId : customEndpoint.trim())
@@ -746,6 +762,13 @@ export default function EvaluationTaskWizard({ onNavigate }) {
                         <section className="rounded-xl border border-slate-800 bg-gradient-to-br from-slate-950/70 to-violet-950/10 p-3">
                             <div className="flex items-center justify-between"><SectionLabel>Model</SectionLabel><span className="text-[9px] text-slate-500">Model Market + Model Cache</span></div>
                             <label className="mt-3 block text-xs text-slate-400">Model ID<input list="evaluation-model-options" className={inputClass} value={sharedModel} placeholder="Organization/model-name" onChange={(event) => setSharedModel(event.target.value)} /><datalist id="evaluation-model-options">{modelOptions.map((item) => <option key={item} value={item} />)}</datalist></label>
+                            {storageVolumeId && trimmedSharedModel && (
+                                cachedModelsLoading
+                                    ? <p className="mt-1 text-[10px] text-slate-500">Checking Model Cache storage…</p>
+                                    : modelCacheMismatch
+                                        ? <p className="mt-1 text-[10px] text-rose-300">Not found in this Model Cache storage — pick a cached model or clear the storage selection.</p>
+                                        : <p className="mt-1 text-[10px] text-emerald-300">Found in Model Cache storage ✓</p>
+                            )}
                             <div className="mt-3"><div className="flex items-center justify-between"><span className="text-xs text-slate-400">Model Cache Storage</span><div className="flex items-center gap-3"><button type="button" onClick={() => setStorageReloadToken((current) => current + 1)} disabled={!selectedClusterId || storageLoading} className="inline-flex items-center gap-1 text-[10px] text-slate-400 hover:text-cyan-200 disabled:opacity-40"><RefreshCw className={`h-3 w-3 ${storageLoading ? "animate-spin" : ""}`} />Refresh</button><button type="button" onClick={() => leaveSetupFor("model-cache")} className="inline-flex items-center gap-1 text-[10px] text-cyan-300 hover:text-cyan-200">Open Model Cache<ExternalLink className="h-3 w-3" /></button></div></div><StorageVolumeSelect clearable className="mt-1" value={storageVolumeId} onChange={setStorageVolumeId} volumes={storageVolumes} loading={storageLoading} disabled={!selectedClusterId} placeholder="Optional model-cache storage" emptyLabel="No ready Model Cache storage" optionDetail={(volume) => `${volume.kind} · ${volume.capacity}`} />{storageError && <p className="mt-1 text-[10px] text-rose-300">{storageError}</p>}</div>
                             <label className="mt-3 block border-t border-slate-800 pt-3 text-xs text-slate-400">Deployment Name<input className={inputClass} value={deploymentName} placeholder="evaluation-serving" onChange={(event) => setDeploymentName(event.target.value)} /></label>
                             <label className="mt-3 block text-xs text-slate-400">Deployment description <span className="text-[9px] text-slate-600">Optional</span><textarea className={`${inputClass} h-auto min-h-16 py-2`} value={deploymentDescription} maxLength={1000} placeholder="Purpose, owner, or experiment notes" onChange={(event) => setDeploymentDescription(event.target.value)} /></label>

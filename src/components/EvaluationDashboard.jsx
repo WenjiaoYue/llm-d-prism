@@ -496,10 +496,12 @@ export default function EvaluationDashboard({ onNavigate }) {
         loadAll({ quiet: true });
     }, []);
     useEffect(() => {
-        if (![...runs, ...benchmarkRuns].some((run) => !TERMINAL_EVALUATION_STATUSES.has(run.status))) return undefined;
+        // Always poll -- not just while a run is active -- so tasks created
+        // or changed from another tab/session (or backend automation) still
+        // show up here without a manual refresh.
         const timer = window.setInterval(() => loadAll({ quiet: true }), 5000);
         return () => window.clearInterval(timer);
-    }, [runs, benchmarkRuns]);
+    }, []);
 
     const tasks = useMemo(() => {
         const workflowBenchmarkIds = new Set(

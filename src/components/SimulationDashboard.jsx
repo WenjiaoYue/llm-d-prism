@@ -74,7 +74,7 @@ const FALLBACK_SCENARIOS = [
     { value: 'api-calling', label: 'Tool & API Use' },
     { value: 'coding', label: 'Code Generation' },
 ];
-const RESPONSE_CODE_ISSUE_PAGE_SIZE = 50;
+const RESPONSE_CODE_ISSUE_PAGE_SIZE = 8;
 const SCENARIO_LABELS = Object.fromEntries(
     FALLBACK_SCENARIOS.map((scenario) => [scenario.value, scenario.label]),
 );
