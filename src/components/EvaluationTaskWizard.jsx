@@ -62,7 +62,7 @@ function benchmarkLabel(benchmark) {
 
 function defaultTaskName(guide) {
     const label = guide?.label || "Evaluation";
-    return `${label} · ${new Date().toLocaleDateString(undefined, { month: "short", day: "2-digit" })}`;
+    return `${label} · ${new Date().toISOString().replace(/\D/g, "")}`;
 }
 
 function timestampSuffix() {
@@ -660,7 +660,7 @@ export default function EvaluationTaskWizard({ onNavigate }) {
                     resolvedTargetId = match.execution_id;
                 }
                 if (!resolvedTargetId) throw new Error("Select an available endpoint or enter its URL.");
-                await Promise.all(tests.map((test) => createBenchmarkRun({
+                const createdRuns = await Promise.all(tests.map((test) => createBenchmarkRun({
                     deployment_execution_id: resolvedTargetId,
                     harness: test.benchmark?.harness || effectiveBenchmark.harness,
                     workload: test.benchmark?.workload || effectiveBenchmark.workload,
@@ -671,7 +671,7 @@ export default function EvaluationTaskWizard({ onNavigate }) {
                     shared_prefix: test.benchmark?.shared_prefix || effectiveBenchmark?.shared_prefix || undefined,
                     workload_yaml: test.benchmark?.workload_yaml || effectiveBenchmark?.workload_yaml || null,
                 })));
-                window.dispatchEvent(new Event("prism:evaluation-created"));
+                window.dispatchEvent(new CustomEvent("prism:evaluation-created", { detail: { benchmarkRuns: createdRuns } }));
                 onNavigate("optimization-evaluate");
                 return;
             }
@@ -689,7 +689,7 @@ export default function EvaluationTaskWizard({ onNavigate }) {
                     },
                 },
             }));
-            await createEvaluation({
+            const createdWorkflow = await createEvaluation({
                 name: name.trim(),
                 cluster_session_id: cluster.session_id,
                 runtime: {
@@ -711,7 +711,7 @@ export default function EvaluationTaskWizard({ onNavigate }) {
                     scenarios: tests.map((test) => ({ ...test, sla_targets: { ...(test.sla_targets || {}), success_rate_min_percent: minimumSuccessRate } })),
                 })),
             });
-            window.dispatchEvent(new Event("prism:evaluation-created"));
+            window.dispatchEvent(new CustomEvent("prism:evaluation-created", { detail: { workflow: createdWorkflow } }));
             onNavigate("optimization-evaluate");
         } catch (nextError) {
             setError(nextError.message || "Evaluation could not be created");
