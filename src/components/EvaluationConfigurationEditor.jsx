@@ -35,8 +35,6 @@ export default function EvaluationConfigurationEditor({ onEditSetup, busy, ...pr
         const updateControls = () => {
             const root = editorRef.current;
             if (!root) return;
-            const details = [...root.querySelectorAll('details')].find((item) => item.textContent.includes('Topology sweeps'));
-            if (details) details.open = true;
             const labels = [...root.querySelectorAll('label')];
             const findInput = (text) => labels.find((label) => label.textContent.includes(text))?.querySelector('input');
             const parameterLabel = labels.find((label) => label.textContent.includes('Additional custom parameters'));
@@ -80,7 +78,6 @@ export default function EvaluationConfigurationEditor({ onEditSetup, busy, ...pr
                 {controls.replicas && <SweepAssist input={controls.replicas} presets={['1', '1,2', '1,2,3']} description="Serving pod counts. Choose one preset or type comma-separated positive integers." />}
                 {controls.tp && <SweepAssist input={controls.tp} presets={['1', '1,2', '1,2,4']} description="Accelerators per pod. Replica and TP selections are combined automatically." />}
                 {controls.prefillReplicas && <SweepAssist input={controls.prefillReplicas} presets={['1', '1,2', '1,2,3']} description="Prefill pod counts to compare." />}
-                {controls.prefillTp && <SweepAssist input={controls.prefillTp} presets={['1', '1,2', '1,2,4']} description="Accelerators assigned to each prefill pod." />}
                 {controls.textarea && <ParameterEditor textarea={controls.textarea} />}
             </div>
         </div>
