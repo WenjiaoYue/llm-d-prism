@@ -18,6 +18,7 @@ export default function OptimizationConfigurationEntry({ onNavigate }) {
             cluster_server_id: sessionStorage.getItem('prism_cluster_server_id') || intent?.cluster_id || undefined,
             deployment_source: { kind: 'model-market-advanced' },
             deployment_name: intent?.deployment_name,
+            description: intent?.deployment_description,
             model_market: { deployment_name: intent?.deployment_name },
         });
         onNavigate('optimization-deployments');

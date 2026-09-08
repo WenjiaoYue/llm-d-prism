@@ -225,6 +225,7 @@ export default function ModelMarketPage({ onNavigate }) {
                 return_target: 'model-market',
                 name: deployName,
                 deployment_name: deployName,
+                deployment_description: deploymentDescription,
                 cluster_id: cluster,
                 workloads: [{ model: selected.repository, replicas, tensor_parallel_size: plan.tensorParallelism }],
                 runtime: {

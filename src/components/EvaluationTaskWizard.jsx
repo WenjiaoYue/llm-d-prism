@@ -25,7 +25,6 @@ import { readEvaluationIntent, storeEvaluationIntent } from "../features/evaluat
 import { MODELS } from "../data/modelCatalog";
 
 const STEPS = ["Evaluation Setup", "Configurations", "Benchmark", "Review"];
-const DEFAULT_LOAD_LEVELS = [1, 2, 4, 8, 16];
 const inputClass = "mt-1 h-10 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 text-xs text-slate-100 outline-none focus:border-cyan-400";
 
 function artifactCluster(artifact) {
@@ -61,18 +60,6 @@ function benchmarkLabel(benchmark) {
     return benchmark?.workload || "Guide-recommended traffic";
 }
 
-function expandTestLoadSweep(tests) {
-    return tests.flatMap((test) => {
-        if (benchmarkWorkloadMode(test.benchmark) !== "profile") return [test];
-        return DEFAULT_LOAD_LEVELS.map((parallelism) => ({
-            ...test,
-            id: `${test.id}-load-${parallelism}`,
-            name: `${test.name} · load ${parallelism}`,
-            benchmark: { ...test.benchmark, parallelism },
-        }));
-    });
-}
-
 function defaultTaskName(guide) {
     const label = guide?.label || "Evaluation";
     return `${label} · ${new Date().toLocaleDateString(undefined, { month: "short", day: "2-digit" })}`;
@@ -82,14 +69,9 @@ function timestampSuffix() {
     return new Date().toISOString().replace(/\D/g, "").slice(0, 14);
 }
 
-function defaultDeploymentName() {
-    return `evaluation-serving-${timestampSuffix()}`;
-}
-
 function deploymentServiceName(base, artifact, index, suffix) {
     const guide = artifact?.deployable_configuration?.provider_ref || `config-${index + 1}`;
-    const timestampedBase = /-\d{14}$/.test(base) ? base : `${base}-${suffix}`;
-    return `${timestampedBase}-${guide}-${index + 1}`
+    return `${base}-${guide}-${index + 1}-${suffix}`
         .toLowerCase()
         .replace(/[^a-z0-9-]+/g, "-")
         .replace(/^-+|-+$/g, "")
@@ -167,7 +149,8 @@ export default function EvaluationTaskWizard({ onNavigate }) {
     const modelPath = "";
     const [storageVolumes, setStorageVolumes] = useState([]);
     const [sharedRuntime] = useState("vllm");
-    const [deploymentName, setDeploymentName] = useState(returningIntent?.deployment_name || defaultDeploymentName);
+    const [deploymentName, setDeploymentName] = useState(returningIntent?.deployment_name || "evaluation-serving");
+    const [deploymentDescription, setDeploymentDescription] = useState(returningIntent?.deployment_description || "");
     const [imageMode] = useState("use-upstream-image");
     const [runtimeImage] = useState("ghcr.io/llm-d/llm-d-xpu:v0.9.0");
     const [buildSourceUrl] = useState("");
@@ -343,12 +326,11 @@ export default function EvaluationTaskWizard({ onNavigate }) {
         : customizeBenchmark && customBenchmark
             ? [{ id: "custom", name: "Custom workload", description: "Custom benchmark workload.", benchmark: customBenchmark }]
             : selectedRecommendedTests;
-    const executionTests = expandTestLoadSweep(tests);
     const evidence = evaluationEvidence(provider);
     const validation = evaluationValidation(provider);
     const arms = comparisonArms(provider);
     const effectiveBaselines = [...new Set([...selectedBaselines, ...(includeRawVllm ? ["direct-vllm"] : [])])];
-    const runCount = targetMode === "existing" ? executionTests.length : (selectedArtifacts.length + effectiveBaselines.length + comparisonGuides.length) * executionTests.length;
+    const runCount = targetMode === "existing" ? tests.length : (selectedArtifacts.length + effectiveBaselines.length + comparisonGuides.length) * tests.length;
     const artifactSummaries = selectedArtifacts.map((item) => configurationSummary(item, providers.get(item.deployable_configuration?.provider_ref)));
     const parity = artifactSummaries.length < 2 ? { model: true, cluster: true, runtime: true } : {
         model: new Set(artifactSummaries.map((item) => item.model)).size === 1,
@@ -357,15 +339,12 @@ export default function EvaluationTaskWizard({ onNavigate }) {
     };
     const candidateRunMatrix = selectedArtifacts.flatMap((selectedArtifact, artifactIndex) => {
         const itemSummary = artifactSummaries[artifactIndex];
-        return executionTests.map((test) => ({ configuration: `${String.fromCharCode(65 + artifactIndex)} · ${itemSummary?.guide}`, test: test.name, type: "Common" }));
+        return tests.map((test) => ({ configuration: `${String.fromCharCode(65 + artifactIndex)} · ${itemSummary?.guide}`, test: test.name, type: "Common" }));
     });
-    const referenceRunMatrix = effectiveBaselines.flatMap((baseline) => executionTests.map((test) => ({ configuration: comparisonName(baseline), test: test.name, type: "Reference" })));
-    const comparisonRunMatrix = comparisonGuides.flatMap((guideId) => executionTests.map((test) => ({ configuration: providers.get(guideId)?.label || guideId, test: test.name, type: "Comparison" })));
-    const existingRunMatrix = targetMode === "existing" ? executionTests.map((test) => ({ configuration: "Existing deployment", test: test.name, type: "Candidate" })) : [];
+    const referenceRunMatrix = effectiveBaselines.flatMap((baseline) => tests.map((test) => ({ configuration: comparisonName(baseline), test: test.name, type: "Reference" })));
+    const comparisonRunMatrix = comparisonGuides.flatMap((guideId) => tests.map((test) => ({ configuration: providers.get(guideId)?.label || guideId, test: test.name, type: "Comparison" })));
+    const existingRunMatrix = targetMode === "existing" ? tests.map((test) => ({ configuration: "Existing deployment", test: test.name, type: "Candidate" })) : [];
     const runMatrix = [...existingRunMatrix, ...candidateRunMatrix, ...comparisonRunMatrix, ...referenceRunMatrix];
-    const loadLevels = [...new Set(executionTests.flatMap((test) => test.benchmark?.shared_prefix?.stages?.map((stage) => stage.rate)
-        || test.benchmark?.concurrency_stages?.map((stage) => stage.concurrency)
-        || [test.benchmark?.parallelism]).filter((value) => value != null))].sort((a, b) => a - b);
 
     useEffect(() => {
         setGoal(defaultEvaluationGoal(providers.get(template)));
@@ -410,7 +389,7 @@ export default function EvaluationTaskWizard({ onNavigate }) {
             : step === 2 ? tests.length > 0 : true;
 
     const openConfiguration = (guideId = template, mode = "defaults") => {
-        storeEvaluationIntent({ operation: "create-evaluation", return_target: "optimization-evaluate-new", name, deployment_name: deploymentName, workloads: [{ guide: guideId, model: sharedModel, mount_path: modelPath }], runtime: { model_server: sharedRuntime, model_source: modelSource, mount_path: modelPath, storage_volume_id: storageVolumeId, image_mode: imageMode, image: runtimeImage, build_image_name: runtimeImage, build_source_url: buildSourceUrl }, clone_from_artifact_id: mode === "clone" ? artifactIds.at(-1) : null });
+        storeEvaluationIntent({ operation: "create-evaluation", return_target: "optimization-evaluate-new", name, deployment_name: deploymentName, deployment_description: deploymentDescription, workloads: [{ guide: guideId, model: sharedModel, mount_path: modelPath }], runtime: { model_server: sharedRuntime, model_source: modelSource, mount_path: modelPath, storage_volume_id: storageVolumeId, image_mode: imageMode, image: runtimeImage, build_image_name: runtimeImage, build_source_url: buildSourceUrl }, clone_from_artifact_id: mode === "clone" ? artifactIds.at(-1) : null });
         setConfigurationEditor({ guideId, mode, artifact: mode === "clone" ? selectedArtifacts.at(-1) : null, key: `${guideId}-${Date.now()}` });
     };
 
@@ -442,7 +421,7 @@ export default function EvaluationTaskWizard({ onNavigate }) {
     };
 
     const leaveSetupFor = (view) => {
-        storeEvaluationIntent({ operation: "create-evaluation", return_target: "optimization-evaluate-new", name, deployment_name: deploymentName, workloads: [{ guide: template, model: sharedModel, mount_path: modelPath }], runtime: { model_server: sharedRuntime, model_source: modelSource, mount_path: modelPath, storage_volume_id: storageVolumeId, image_mode: imageMode, image: runtimeImage, build_image_name: runtimeImage, build_source_url: buildSourceUrl }, cluster_id: selectedClusterId });
+        storeEvaluationIntent({ operation: "create-evaluation", return_target: "optimization-evaluate-new", name, deployment_name: deploymentName, deployment_description: deploymentDescription, workloads: [{ guide: template, model: sharedModel, mount_path: modelPath }], runtime: { model_server: sharedRuntime, model_source: modelSource, mount_path: modelPath, storage_volume_id: storageVolumeId, image_mode: imageMode, image: runtimeImage, build_image_name: runtimeImage, build_source_url: buildSourceUrl }, cluster_id: selectedClusterId });
         onNavigate(view);
     };
 
@@ -575,7 +554,7 @@ export default function EvaluationTaskWizard({ onNavigate }) {
     }));
 
     const editConfiguration = (artifact) => {
-        storeEvaluationIntent({ operation: "create-evaluation", return_target: "optimization-evaluate-new", name, deployment_name: deploymentName, workloads: [{ guide: artifact.deployable_configuration?.provider_ref || template, model: sharedModel, mount_path: modelPath }], runtime: { model_server: sharedRuntime, model_source: modelSource, mount_path: modelPath, storage_volume_id: storageVolumeId, image_mode: imageMode, image: runtimeImage, build_image_name: runtimeImage, build_source_url: buildSourceUrl } });
+        storeEvaluationIntent({ operation: "create-evaluation", return_target: "optimization-evaluate-new", name, deployment_name: deploymentName, deployment_description: deploymentDescription, workloads: [{ guide: artifact.deployable_configuration?.provider_ref || template, model: sharedModel, mount_path: modelPath }], runtime: { model_server: sharedRuntime, model_source: modelSource, mount_path: modelPath, storage_volume_id: storageVolumeId, image_mode: imageMode, image: runtimeImage, build_image_name: runtimeImage, build_source_url: buildSourceUrl } });
         setConfigurationEditor({ guideId: artifact.deployable_configuration?.provider_ref || template, mode: "edit", artifact, key: `${artifact.artifact_id}-${Date.now()}` });
         setOpenMenuId("");
     };
@@ -681,7 +660,7 @@ export default function EvaluationTaskWizard({ onNavigate }) {
                     resolvedTargetId = match.execution_id;
                 }
                 if (!resolvedTargetId) throw new Error("Select an available endpoint or enter its URL.");
-                const createdRuns = await Promise.all(executionTests.map((test) => createBenchmarkRun({
+                await Promise.all(tests.map((test) => createBenchmarkRun({
                     deployment_execution_id: resolvedTargetId,
                     harness: test.benchmark?.harness || effectiveBenchmark.harness,
                     workload: test.benchmark?.workload || effectiveBenchmark.workload,
@@ -692,7 +671,7 @@ export default function EvaluationTaskWizard({ onNavigate }) {
                     shared_prefix: test.benchmark?.shared_prefix || effectiveBenchmark?.shared_prefix || undefined,
                     workload_yaml: test.benchmark?.workload_yaml || effectiveBenchmark?.workload_yaml || null,
                 })));
-                window.dispatchEvent(new CustomEvent("prism:evaluation-created", { detail: { benchmarkRuns: createdRuns } }));
+                window.dispatchEvent(new Event("prism:evaluation-created"));
                 onNavigate("optimization-evaluate");
                 return;
             }
@@ -707,10 +686,18 @@ export default function EvaluationTaskWizard({ onNavigate }) {
                     provenance: {
                         ...(artifact.deployable_configuration?.provenance || {}),
                         deployment_name: deploymentServiceName(deploymentName, artifact, index, suffix),
+                        description: deploymentDescription.trim(),
                     },
                 },
             }));
-            const createdEvaluation = await createEvaluation({
+            const deploymentArtifacts = deploymentDescription.trim()
+                ? await Promise.all(namedArtifacts.map(async (artifact, index) => {
+                    const providerName = artifact.deployable_configuration?.provider_ref || `configuration-${index + 1}`;
+                    const saved = await saveConfiguration(artifact.deployable_configuration, `${providerName}-evaluation-${suffix}.yaml`);
+                    return saved.artifact;
+                }))
+                : namedArtifacts;
+            await createEvaluation({
                 name: name.trim(),
                 cluster_session_id: cluster.session_id,
                 runtime: {
@@ -719,7 +706,7 @@ export default function EvaluationTaskWizard({ onNavigate }) {
                     no_proxy: "intel.com,.intel.com,localhost,127.0.0.1",
                 },
                 compare_configurations: evaluationArtifacts.length > 1,
-                benchmark_plans: namedArtifacts.map((selectedArtifact, index) => ({
+                benchmark_plans: deploymentArtifacts.map((selectedArtifact, index) => ({
                     id: `setup-${index + 1}`,
                     configuration_artifact_id: selectedArtifact.artifact_id,
                     deployment_name: selectedArtifact.deployable_configuration.provenance.deployment_name,
@@ -728,10 +715,10 @@ export default function EvaluationTaskWizard({ onNavigate }) {
                     baseline_type: effectiveBaselines[0] || "direct-vllm",
                     baseline_types: index === 0 ? effectiveBaselines : [],
                     preserve_deployment: preserveDeployment,
-                    scenarios: executionTests.map((test) => ({ ...test, sla_targets: { ...(test.sla_targets || {}), success_rate_min_percent: minimumSuccessRate } })),
+                    scenarios: tests.map((test) => ({ ...test, sla_targets: { ...(test.sla_targets || {}), success_rate_min_percent: minimumSuccessRate } })),
                 })),
             });
-            window.dispatchEvent(new CustomEvent("prism:evaluation-created", { detail: { workflow: createdEvaluation } }));
+            window.dispatchEvent(new Event("prism:evaluation-created"));
             onNavigate("optimization-evaluate");
         } catch (nextError) {
             setError(nextError.message || "Evaluation could not be created");
@@ -768,6 +755,7 @@ export default function EvaluationTaskWizard({ onNavigate }) {
                             <label className="mt-3 block text-xs text-slate-400">Model ID<input list="evaluation-model-options" className={inputClass} value={sharedModel} placeholder="Organization/model-name" onChange={(event) => setSharedModel(event.target.value)} /><datalist id="evaluation-model-options">{modelOptions.map((item) => <option key={item} value={item} />)}</datalist></label>
                             <div className="mt-3"><div className="flex items-center justify-between"><span className="text-xs text-slate-400">Model Cache Storage</span><div className="flex items-center gap-3"><button type="button" onClick={() => setStorageReloadToken((current) => current + 1)} disabled={!selectedClusterId || storageLoading} className="inline-flex items-center gap-1 text-[10px] text-slate-400 hover:text-cyan-200 disabled:opacity-40"><RefreshCw className={`h-3 w-3 ${storageLoading ? "animate-spin" : ""}`} />Refresh</button><button type="button" onClick={() => leaveSetupFor("model-cache")} className="inline-flex items-center gap-1 text-[10px] text-cyan-300 hover:text-cyan-200">Open Model Cache<ExternalLink className="h-3 w-3" /></button></div></div><StorageVolumeSelect clearable className="mt-1" value={storageVolumeId} onChange={setStorageVolumeId} volumes={storageVolumes} loading={storageLoading} disabled={!selectedClusterId} placeholder="Optional model-cache storage" emptyLabel="No ready Model Cache storage" optionDetail={(volume) => `${volume.kind} · ${volume.capacity}`} />{storageError && <p className="mt-1 text-[10px] text-rose-300">{storageError}</p>}</div>
                             <label className="mt-3 block border-t border-slate-800 pt-3 text-xs text-slate-400">Deployment Name<input className={inputClass} value={deploymentName} placeholder="evaluation-serving" onChange={(event) => setDeploymentName(event.target.value)} /></label>
+                            <label className="mt-3 block text-xs text-slate-400">Deployment description <span className="text-[9px] text-slate-600">Optional</span><textarea className={`${inputClass} h-auto min-h-16 py-2`} value={deploymentDescription} maxLength={1000} placeholder="Purpose, owner, or experiment notes" onChange={(event) => setDeploymentDescription(event.target.value)} /></label>
                         </section>
                     </div>
                     </>}
@@ -777,7 +765,7 @@ export default function EvaluationTaskWizard({ onNavigate }) {
                     <EvaluationConfigurationEditor key={configurationEditor.key} sharedContext={sharedContext} editorResources={editorResources} onBusyChange={setEditorBusy} initialGuide={configurationEditor.guideId} initialArtifact={configurationEditor.artifact} busy={editorBusy} onEditSetup={() => setStep(0)} onNavigate={onNavigate} onCancel={() => setConfigurationEditor(null)} onPublished={acceptPublishedConfiguration} />
                 </div>}
                 {step === 1 && !configurationEditor && <div className="min-w-0 space-y-6">
-                    <div className="flex flex-wrap items-end justify-between gap-3"><div><p className="text-[10px] font-bold uppercase tracking-[0.18em] text-cyan-400">Choose a starting point</p><h2 className="mt-1 text-lg font-bold">Configurations <span className="text-sm font-normal text-slate-500">· {selectedArtifacts.length} selected</span></h2><p className="mt-1 text-xs text-slate-400">Create a new configuration from Guide defaults, or reuse one that already matches this evaluation setup.</p></div></div>
+                    <div className="flex flex-wrap items-center justify-between gap-3"><h2 className="text-lg font-bold">Configurations <span className="text-sm font-normal text-slate-500">· {selectedArtifacts.length} selected</span></h2></div>
                     {configurationNotice && <p role="status" className="rounded-lg border border-cyan-500/20 bg-cyan-500/5 px-3 py-2 text-xs text-cyan-200">{configurationNotice}</p>}
                         <section className="rounded-2xl border border-slate-800 bg-gradient-to-r from-slate-950/80 via-slate-900/60 to-cyan-950/20 p-4"><div className="flex items-center justify-between"><div><p className="text-[9px] font-bold uppercase tracking-[0.18em] text-cyan-400">Evaluation setup</p><h3 className="mt-1 text-sm font-semibold">{sharedModel}</h3></div><button type="button" onClick={() => setStep(0)} title="Edit setup" aria-label="Edit setup" className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-slate-700 text-cyan-300 hover:bg-cyan-500/10"><Pencil className="h-3.5 w-3.5" /></button></div><div className="mt-3 grid gap-2 sm:grid-cols-3"><div className="rounded-xl border border-slate-800 bg-slate-950/55 p-3"><p className="text-[9px] text-slate-500">Cluster</p><p className="mt-1 truncate text-xs font-semibold">{cluster.name || cluster.id || "—"}</p></div><div className="rounded-xl border border-slate-800 bg-slate-950/55 p-3"><p className="text-[9px] text-slate-500">Runtime</p><p className="mt-1 text-xs font-semibold">{sharedRuntime || "—"}</p></div><div className="rounded-xl border border-slate-800 bg-slate-950/55 p-3"><p className="text-[9px] text-slate-500">Image</p><p className="mt-1 truncate text-[10px] text-slate-300" title={runtimeImage}>{runtimeImage || "—"}</p></div></div></section>
                         <div className="grid grid-cols-[repeat(auto-fill,minmax(260px,300px))] items-stretch gap-3">
@@ -794,7 +782,7 @@ export default function EvaluationTaskWizard({ onNavigate }) {
                                     ['Block size', facts.blockSize || 'Guide default'],
                                 ].map(([label, value]) => <div key={label}><dt className="text-[9px] text-slate-500">{label}</dt><dd className="mt-0.5 font-medium text-slate-200">{value}</dd></div>)}</dl>
                             </article>; })}
-                            <button type="button" onClick={() => openConfiguration(template)} className="group flex min-h-[104px] items-center justify-center gap-4 self-start rounded-xl border border-cyan-400/60 bg-gradient-to-br from-cyan-500/20 via-cyan-500/10 to-blue-500/10 px-5 py-4 text-left text-sm font-bold text-cyan-100 shadow-[0_0_24px_rgba(34,211,238,0.10)] transition hover:-translate-y-0.5 hover:border-cyan-300 hover:from-cyan-500/30 hover:to-blue-500/20 hover:shadow-[0_8px_30px_rgba(34,211,238,0.18)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-300"><span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-cyan-300 text-slate-950 shadow-lg shadow-cyan-950/30 transition group-hover:scale-105"><Plus className="h-5 w-5" /></span><span><span className="block">{selectedArtifacts.length ? 'Add another configuration' : 'Create Configuration'}</span><span className="mt-1 block text-[10px] font-medium text-cyan-100/70">Build a new configuration from Guide defaults</span></span></button>
+                            <button type="button" onClick={() => openConfiguration(template)} className="group flex min-h-20 items-center justify-center gap-3 self-start rounded-xl border border-dashed border-slate-700 bg-slate-950/25 px-4 py-3 text-left text-xs font-semibold text-slate-300 transition hover:border-cyan-500/50 hover:bg-cyan-500/[0.04] hover:text-cyan-200"><span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-slate-700 bg-slate-900 text-cyan-300 group-hover:border-cyan-500/40"><Plus className="h-4 w-4" /></span><span><span className="block">{selectedArtifacts.length ? 'Add another configuration' : 'Create configuration'}</span><span className="mt-0.5 block text-[9px] font-normal text-slate-500">Build from Guide defaults</span></span></button>
                         </div>
                         <details className="group rounded-xl border border-slate-800 bg-slate-950/25 p-4"><summary className="flex cursor-pointer list-none items-center justify-between"><div className="flex items-center gap-2"><Code2 className="h-4 w-4 text-cyan-300" /><div><h3 className="text-xs font-bold text-slate-100">Choose existing configurations <span className="font-normal text-slate-500">· {compatibleSavedArtifacts.length}</span></h3><p className="mt-0.5 text-[9px] text-slate-500">Select from configurations matching this evaluation setup.</p></div></div><ChevronDown className="h-4 w-4 text-cyan-300 transition group-open:rotate-180" /></summary><div className="mt-3 h-64 space-y-2 overflow-y-auto overscroll-contain pr-1">{compatibleSavedArtifacts.length ? compatibleSavedArtifacts.map((item) => { const facts = configurationFacts(item, providers.get(item.deployable_configuration?.provider_ref)); const selected = artifactIds.includes(item.artifact_id); return <div key={item.artifact_id} className={`flex items-center gap-2 rounded-xl border p-2.5 ${selected ? "border-cyan-400/50 bg-cyan-400/[0.08]" : "border-slate-800 bg-slate-950/35"}`}><button type="button" onClick={() => selectSavedConfiguration(item.artifact_id)} className="flex min-w-0 flex-1 items-center gap-3 text-left disabled:opacity-40"><span className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-md border ${selected ? "border-cyan-400 bg-cyan-400 text-slate-950" : "border-slate-600"}`}>{selected && <Check className="h-3.5 w-3.5" />}</span><span className="min-w-0 flex-1"><span className="block truncate font-mono text-[10px] font-semibold text-cyan-200">{item.configuration_file?.file_name || item.artifact_id}</span><span className="mt-1 block text-[9px] text-slate-500">{facts.guide} · {facts.topology} · {facts.model} · {artifactCluster(item).name || "Unknown cluster"}</span></span></button><button type="button" onClick={() => editConfiguration(item)} className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-700 px-2 py-1.5 text-[9px] text-slate-400 hover:text-cyan-200"><Pencil className="h-3 w-3" />Edit</button><button type="button" onClick={() => viewYaml(item)} className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-700 px-2 py-1.5 text-[9px] text-slate-400 hover:text-cyan-200"><Code2 className="h-3 w-3" />Edit YAML</button><button type="button" title="Delete deployed configuration" aria-label={`Delete ${item.configuration_file?.file_name || item.artifact_id}`} onClick={() => removeArtifact(item)} className="shrink-0 rounded-lg border border-red-500/25 p-1.5 text-red-300 hover:bg-red-500/10"><Trash2 className="h-3 w-3" /></button></div>; }) : <p className="flex h-full items-center justify-center rounded-lg border border-dashed border-slate-700 text-center text-xs text-slate-500">No saved configurations.</p>}</div></details>
                         {selectedArtifacts.length > 0 && <details open className="group rounded-xl border border-violet-500/25 bg-violet-500/[0.04] p-4"><summary className="flex cursor-pointer list-none items-center justify-between"><div className="flex items-center gap-2"><GitCompareArrows className="h-4 w-4 text-violet-300" /><div><h3 className="text-xs font-bold text-slate-100">Comparison Plan</h3><p className="mt-0.5 text-[9px] text-slate-500">Add Guide variants for a fair comparison. Model, cluster, runtime image, and benchmark stay shared.</p></div></div><ChevronDown className="h-4 w-4 text-violet-300 transition group-open:rotate-180" /></summary><div className="mt-3">{selectedArtifacts.length !== 1 && <p className="mt-3 rounded-lg border border-amber-500/20 bg-amber-500/5 p-2 text-[9px] text-amber-200">Select exactly one primary configuration to add Guide comparisons.</p>}<div className="mt-3 grid gap-2 md:grid-cols-2">{comparisonGuideOptions.map((guide) => { const selected = comparisonGuides.includes(guide.id); const editing = editingComparisonGuide === guide.id; const facts = configurationFacts(selectedArtifacts[0], providers.get(selectedArtifacts[0].deployable_configuration?.provider_ref)); return <div key={guide.id} className={`rounded-lg border p-3 ${selected ? "border-violet-500/40 bg-violet-500/10" : "border-slate-800"}`}><div className="flex items-center gap-2"><input type="checkbox" disabled={selectedArtifacts.length !== 1} checked={selected} onChange={() => toggleComparisonGuide(guide.id)} className="accent-violet-400" /><button type="button" disabled={selectedArtifacts.length !== 1} onClick={() => toggleComparisonGuide(guide.id)} className="min-w-0 flex-1 text-left disabled:opacity-40"><span className="block text-xs font-semibold">{guide.label || guide.id}</span><span className="mt-0.5 block text-[9px] text-slate-500">Same shared context · {facts.topology}</span></button><button type="button" disabled={selectedArtifacts.length !== 1} title="Edit Guide comparison parameters" aria-label={`Edit ${guide.label || guide.id} parameters`} onClick={() => setEditingComparisonGuide(editing ? "" : guide.id)} className="rounded-lg border border-slate-700 p-1.5 text-cyan-300 disabled:opacity-35"><SlidersHorizontal className="h-3.5 w-3.5" /></button></div>{editing && <div className="mt-3 grid gap-2 border-t border-slate-800 pt-3 sm:grid-cols-2 lg:grid-cols-3"><label className="text-[9px] uppercase text-slate-500">Replicas<input type="number" min="1" className={inputClass} value={comparisonParameters[guide.id]?.replicas ?? facts.replicas ?? 1} onChange={(event) => updateComparisonParameter(guide.id, "replicas", event.target.value)} /></label><label className="text-[9px] uppercase text-slate-500">Tensor Parallel<input type="number" min="1" className={inputClass} value={comparisonParameters[guide.id]?.tensorParallelSize ?? facts.tp ?? 1} onChange={(event) => updateComparisonParameter(guide.id, "tensorParallelSize", event.target.value)} /></label><label className="text-[9px] uppercase text-slate-500">Max model length<input type="number" min="1" className={inputClass} value={comparisonParameters[guide.id]?.maxModelLen ?? 16384} onChange={(event) => updateComparisonParameter(guide.id, "maxModelLen", event.target.value)} /></label><label className="text-[9px] uppercase text-slate-500">Max sequences<input type="number" min="1" className={inputClass} value={comparisonParameters[guide.id]?.maxNumSeqs ?? 64} onChange={(event) => updateComparisonParameter(guide.id, "maxNumSeqs", event.target.value)} /></label><label className="text-[9px] uppercase text-slate-500">Memory utilization<input type="number" min="0.1" max="1" step="0.01" className={inputClass} value={comparisonParameters[guide.id]?.gpuMemoryUtilization ?? 0.9} onChange={(event) => updateComparisonParameter(guide.id, "gpuMemoryUtilization", event.target.value)} /></label><label className="text-[9px] uppercase text-slate-500">Guide variant<select className={inputClass} value={comparisonParameters[guide.id]?.guideVariant ?? providers.get(guide.id)?.variants?.[0] ?? ''} onChange={(event) => updateComparisonParameter(guide.id, "guideVariant", event.target.value)}><option value="">Guide default</option>{(providers.get(guide.id)?.variants || []).map((variant) => <option key={variant} value={variant}>{variant}</option>)}</select></label></div>}</div>; })}<label className={`flex cursor-pointer items-start gap-2 rounded-lg border p-3 ${includeRawVllm ? "border-amber-500/40 bg-amber-500/10" : "border-slate-800"}`}><input type="checkbox" checked={includeRawVllm} onChange={() => setIncludeRawVllm((current) => !current)} className="mt-0.5 accent-amber-400" /><span><span className="block text-xs font-semibold">Raw vLLM</span><span className="mt-0.5 block text-[9px] text-slate-500">Plain vLLM reference using the same shared context.</span></span></label></div></div></details>}
@@ -849,7 +837,6 @@ export default function EvaluationTaskWizard({ onNavigate }) {
 
                 {step === 3 && <div className="space-y-5">
                     <div className="flex flex-wrap items-center justify-between gap-3"><div><h2 className="text-lg font-bold">Review</h2><p className="mt-1 text-xs text-slate-400">Review the complete Evaluation Plan before execution.</p></div><div className="flex gap-2"><button type="button" onClick={() => setStep(1)} className="rounded-lg border border-slate-700 px-3 py-2 text-xs text-cyan-200">Edit configurations</button><button type="button" onClick={() => setStep(2)} className="rounded-lg border border-slate-700 px-3 py-2 text-xs text-cyan-200">Edit benchmark</button></div></div>
-                    <section className="rounded-2xl border border-cyan-500/30 bg-gradient-to-br from-cyan-500/[0.10] via-slate-950/60 to-violet-500/[0.08] p-5"><div className="flex flex-wrap items-start justify-between gap-4"><div><SectionLabel>Experiment preview</SectionLabel><h3 className="mt-1 text-base font-bold text-cyan-100">What this evaluation will answer</h3><p className="mt-1 max-w-3xl text-xs leading-5 text-slate-400">Measure where throughput stops scaling, how tail latency changes under pressure, and whether each configuration meets the selected success-rate target.</p></div><span className="rounded-full border border-cyan-400/30 bg-cyan-400/10 px-3 py-1 text-xs font-bold text-cyan-200">{runCount} measured cases</span></div><div className="mt-4 grid gap-3 md:grid-cols-3"><div className="rounded-xl border border-slate-700/70 bg-slate-950/50 p-3"><p className="text-[9px] uppercase tracking-wide text-slate-500">Load curve</p><div className="mt-2 flex flex-wrap gap-1.5">{loadLevels.map((level) => <span key={level} className="rounded-md border border-cyan-500/30 bg-cyan-500/10 px-2 py-1 text-[10px] font-semibold text-cyan-200">{level}</span>)}</div><p className="mt-2 text-[9px] text-slate-500">{loadLevels.length} measured load levels; five are provided by default for profile workloads.</p></div><div className="rounded-xl border border-slate-700/70 bg-slate-950/50 p-3"><p className="text-[9px] uppercase tracking-wide text-slate-500">Outputs</p><p className="mt-2 text-xs font-semibold text-slate-200">Throughput · TTFT P95 · ITL · success rate</p><p className="mt-2 text-[9px] text-slate-500">Results form comparable performance and capacity curves rather than isolated points.</p></div><div className="rounded-xl border border-slate-700/70 bg-slate-950/50 p-3"><p className="text-[9px] uppercase tracking-wide text-slate-500">Execution</p><p className="mt-2 text-xs font-semibold text-slate-200">Sequential · {minimumSuccessRate}% minimum success</p><p className="mt-2 text-[9px] text-slate-500">Same model, cluster, runtime and traffic shape across comparison arms.</p></div></div></section>
                     <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">{[
                         ["Evaluation", `${providers.get(template)?.label || template} · ${selectedGoal?.label || "—"}`, true],
                         ["Shared Context", `${cluster.name || cluster.id || "Not bound"} · ${sharedModel || "—"} · ${sharedRuntime || "—"}`, true],
