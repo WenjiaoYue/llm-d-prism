@@ -90,15 +90,24 @@ async def set_node_maintenance(
 
 
 async def list_model_secrets(cluster: registry.Cluster) -> list[dict[str, str]]:
-    """List external Secret coordinates containing HF_TOKEN without exposing values."""
+    """List external Secret coordinates containing HF_TOKEN without exposing values.
+
+    Deliberately does not filter namespaces by name/prefix: a deployment or
+    the Create Cluster wizard's Model Cache step can put its namespace under
+    any user-chosen name (including a custom ``namespace_policy.prefix`` --
+    see ``build_namespace_factory``), so prefix-based filtering is
+    unreliable and previously hid legitimate secrets (e.g. one in
+    ``llm-d-bench-storage-<cluster id>``). Every HF_TOKEN secret in every
+    namespace this cluster's kubeconfig can see is returned; ``kubectl get
+    secrets -A`` already only returns what the credentials are authorized
+    to list.
+    """
     result = await run_kubectl(["get", "secrets", "-A", "-o", "json"], cluster_id=cluster.id, timeout=30)
     payload = json_output(result, "model credential discovery")
     secrets = []
     for item in payload.get("items", []):
         metadata = item.get("metadata") or {}
         namespace = str(metadata.get("namespace") or "default")
-        if namespace.startswith(cluster_settings.namespace_prefix):
-            continue
         if "HF_TOKEN" not in (item.get("data") or {}):
             continue
         secrets.append({
@@ -468,21 +477,68 @@ async def _prometheus_hardware_metrics(
 # --- Cluster registry orchestration ---
 
 
-def list_clusters() -> list[registry.Cluster]:
-    return registry.list_clusters()
+def list_clusters(*, include_drafts: bool = False) -> list[registry.Cluster]:
+    return registry.list_clusters(include_drafts=include_drafts)
 
 
-def delete_cluster(cluster_id: str) -> None:
-    """Delete a cluster and any deploy session registered against it."""
-    registry.require_cluster(cluster_id)
-    if _has_available_deployments(cluster_id):
-        raise ClusterOverviewError(
-            "This cluster still has available deployments; clean them up before deleting the cluster.",
-            status_code=409,
-            code="cluster_has_available_deployments",
-        )
+async def delete_cluster(cluster_id: str) -> None:
+    """Delete a cluster and any deploy session registered against it.
+
+    Draft clusters (still being assembled by the creation wizard, not yet
+    finalized) skip the "still has deployments/Storage volumes" guards
+    below: they are only reachable from within the wizard itself, so if the
+    wizard is cancelled mid-way we still want a best-effort cleanup of
+    whatever partial Storage/model-cache state it created, rather than
+    surfacing a 409 the user has no UI to resolve.
+    """
+    cluster = registry.require_cluster(cluster_id)
+    if not cluster.draft:
+        if _has_available_deployments(cluster_id):
+            raise ClusterOverviewError(
+                "This cluster still has available deployments; clean them up before deleting the cluster.",
+                status_code=409,
+                code="cluster_has_available_deployments",
+            )
+        if _has_storage_volumes(cluster_id):
+            raise ClusterOverviewError(
+                "This cluster still has Storage volumes registered against it; delete them before deleting the cluster.",
+                status_code=409,
+                code="cluster_has_storage_volumes",
+            )
+    else:
+        _delete_storage_volumes(cluster_id)
+    # Best-effort: delete the per-cluster HF_TOKEN/model-cache namespace
+    # (see the Create Cluster wizard's Model Cache step) before the
+    # cluster's kubeconfig is removed below -- once it's gone there is no
+    # way left to reach the cluster to clean this up.
+    await _delete_storage_namespace(cluster_id)
     sessions.close_session_for_server(cluster_id)
     registry.delete_cluster(cluster_id)
+
+
+async def _delete_storage_namespace(cluster_id: str) -> None:
+    """Best-effort delete of ``llm-d-bench-storage-<cluster_id>``, the
+    default namespace the wizard creates the HF_TOKEN secret in. Never
+    raises -- an unreachable cluster or a namespace that was never created
+    must not block deleting the cluster record itself."""
+    from llm_d_bench.utils.kubernetes import delete_namespace
+
+    try:
+        await delete_namespace(f"llm-d-bench-storage-{cluster_id}", cluster_id=cluster_id)
+    except Exception:  # noqa: BLE001 - best-effort cleanup only
+        pass
+
+
+def _delete_storage_volumes(cluster_id: str) -> None:
+    """Best-effort cascade delete of any Storage volumes left on a draft cluster."""
+    from llm_d_bench.storage.store import default_store
+
+    store = default_store()
+    for volume in [v for v in store.list() if v.cluster_id == cluster_id]:
+        try:
+            store.delete(volume.id)
+        except Exception:  # noqa: BLE001 - best-effort cleanup, never block draft deletion
+            continue
 
 
 def _has_available_deployments(cluster_id: str) -> bool:
@@ -499,7 +555,38 @@ def _has_available_deployments(cluster_id: str) -> bool:
     return False
 
 
-def create_cluster(name: str, description: str, kubeconfig_text: str) -> tuple[registry.Cluster, sessions.ClusterSession]:
+def _has_storage_volumes(cluster_id: str) -> bool:
+    """Return True when the cluster still has any Storage volume registered.
+
+    A cluster deleted while one of its volumes' PVC/PV records still exist
+    leaves those records permanently unreachable: their ``cluster_id`` no
+    longer resolves to a kubeconfig, so any later attempt to delete or
+    inspect them fails (reproduced live: deleting a cluster first, then
+    trying to delete its ``local-disk`` volume raised ``FileNotFoundError:
+    cluster ... not found`` deep in ``kubectl`` plumbing). Requiring Storage
+    volumes to be cleaned up first keeps every volume's ``cluster_id``
+    resolvable for as long as the record exists.
+    """
+    # Lazy import avoids a module-level dependency cycle between
+    # llm_d_bench.cluster and llm_d_bench.storage.
+    from llm_d_bench.storage.store import default_store
+
+    return any(volume.cluster_id == cluster_id for volume in default_store().list())
+
+
+def create_cluster(
+    name: str,
+    description: str,
+    kubeconfig_text: str,
+    *,
+    proxy_mode: str = "auto",
+    http_proxy: str | None = None,
+    https_proxy: str | None = None,
+    no_proxy: str | None = None,
+    llm_d_ref: str | None = None,
+    llm_d_benchmark_ref: str | None = None,
+    draft: bool = False,
+) -> tuple[registry.Cluster, sessions.ClusterSession]:
     clean_name = name.strip()
     clean_description = description.strip()
     if not clean_name:
@@ -516,8 +603,165 @@ def create_cluster(name: str, description: str, kubeconfig_text: str) -> tuple[r
         raise ClusterOverviewError(
             "Uploaded kubeconfig is not a valid kubeconfig", status_code=422, code="invalid_kubeconfig"
         )
-    cluster = registry.create_cluster(clean_name, clean_description, kubeconfig_text)
+    if proxy_mode == "custom" and not any((http_proxy, https_proxy, no_proxy)):
+        raise ClusterOverviewError(
+            "Custom proxy requires at least one of HTTP_PROXY/HTTPS_PROXY/NO_PROXY",
+            status_code=422,
+            code="invalid_proxy_config",
+        )
+    cluster = registry.create_cluster(
+        clean_name,
+        clean_description,
+        kubeconfig_text,
+        proxy_mode=proxy_mode,
+        http_proxy=http_proxy,
+        https_proxy=https_proxy,
+        no_proxy=no_proxy,
+        llm_d_ref=llm_d_ref,
+        llm_d_benchmark_ref=llm_d_benchmark_ref,
+        draft=draft,
+    )
     return cluster, _register_cluster_session(cluster)
+
+
+def update_cluster_settings(
+    cluster_id: str,
+    *,
+    proxy_mode: str | None = None,
+    http_proxy: str | None = None,
+    https_proxy: str | None = None,
+    no_proxy: str | None = None,
+    llm_d_ref: str | None = None,
+    llm_d_benchmark_ref: str | None = None,
+    draft: bool | None = None,
+) -> registry.Cluster:
+    """Patch a cluster's proxy/version settings (wizard Step 2/3, editable later too)."""
+    registry.require_cluster(cluster_id)
+    updates: dict[str, Any] = {}
+    if proxy_mode is not None:
+        if proxy_mode not in ("auto", "custom"):
+            raise ClusterOverviewError("proxy mode must be 'auto' or 'custom'", status_code=422, code="invalid_proxy_config")
+        if proxy_mode == "custom" and not any((http_proxy, https_proxy, no_proxy)):
+            raise ClusterOverviewError(
+                "Custom proxy requires at least one of HTTP_PROXY/HTTPS_PROXY/NO_PROXY",
+                status_code=422,
+                code="invalid_proxy_config",
+            )
+        updates["proxy_mode"] = proxy_mode
+        updates["http_proxy"] = http_proxy if proxy_mode == "custom" else None
+        updates["https_proxy"] = https_proxy if proxy_mode == "custom" else None
+        updates["no_proxy"] = no_proxy if proxy_mode == "custom" else None
+    if llm_d_ref is not None:
+        updates["llm_d_ref"] = llm_d_ref or None
+    if llm_d_benchmark_ref is not None:
+        updates["llm_d_benchmark_ref"] = llm_d_benchmark_ref or None
+    if draft is not None:
+        updates["draft"] = draft
+    return registry.update_cluster(cluster_id, **updates)
+
+
+def record_repo_download(
+    cluster_id: str,
+    *,
+    llm_d_ref: str | None = None,
+    llm_d_repo_path: str | None = None,
+    llm_d_benchmark_ref: str | None = None,
+    llm_d_benchmark_repo_path: str | None = None,
+) -> registry.Cluster:
+    """Persist a completed llm-d/llm-d-benchmark download's ref + on-disk path.
+
+    Called by the Software Versions step's download background task once
+    ``llm_d_bench.cluster.repo_downloads.ensure_downloaded`` succeeds, so the
+    resulting checkout can be resolved from the cluster record by any other
+    module without re-downloading it.
+    """
+    registry.require_cluster(cluster_id)
+    updates: dict[str, Any] = {}
+    if llm_d_ref is not None:
+        updates["llm_d_ref"] = llm_d_ref
+        updates["llm_d_repo_path"] = llm_d_repo_path
+    if llm_d_benchmark_ref is not None:
+        updates["llm_d_benchmark_ref"] = llm_d_benchmark_ref
+        updates["llm_d_benchmark_repo_path"] = llm_d_benchmark_repo_path
+    if not updates:
+        return registry.require_cluster(cluster_id)
+    return registry.update_cluster(cluster_id, **updates)
+
+
+
+def resolve_proxy_env(cluster_id: str | None) -> dict[str, str]:
+    """Resolve the effective HTTP(S)_PROXY/NO_PROXY values for a cluster.
+
+    ``mode="custom"`` returns exactly the cluster's own three values (may be
+    partially empty). ``mode="auto"`` (or no cluster/unknown cluster) falls
+    back to the Prism backend process's own environment, preserving
+    pre-wizard behavior until real auto-detection (Phase 2 of the design
+    doc) is implemented.
+    """
+    cluster = registry.get_cluster(cluster_id) if cluster_id else None
+    if cluster is not None and cluster.proxy_mode == "custom":
+        values = {
+            "HTTP_PROXY": cluster.http_proxy or "",
+            "HTTPS_PROXY": cluster.https_proxy or "",
+            "NO_PROXY": cluster.no_proxy or "",
+        }
+        return {name: value for name, value in values.items() if value}
+    values = {}
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"):
+        value = os.environ.get(name) or os.environ.get(name.lower())
+        if value:
+            values[name] = value
+    return values
+
+
+async def create_hf_token_secret(cluster: registry.Cluster, namespace: str, name: str, token: str) -> dict[str, str]:
+    """Create a standalone ``HF_TOKEN`` Secret for the wizard's Model Cache step.
+
+    Decoupled from any Model Cache entry (see
+    specs/changes/cluster-creation-wizard-design.md section 4.4): the caller
+    is expected to reference the resulting namespace/name via a normal
+    ``TokenSourceMode.EXISTING_SECRET`` token source afterwards. Uses
+    ``kubectl create`` (not ``apply``) so a name collision surfaces as an
+    explicit error instead of silently overwriting an existing Secret.
+    """
+    namespace = namespace.strip()
+    name = name.strip()
+    if not namespace:
+        raise ClusterOverviewError("Namespace is required", status_code=422, code="invalid_secret_namespace")
+    if not name:
+        raise ClusterOverviewError("Secret name is required", status_code=422, code="invalid_secret_name")
+    existing = await run_kubectl(
+        ["get", "secret", name, "--namespace", namespace, "--ignore-not-found", "-o", "name"],
+        cluster_id=cluster.id,
+        timeout=15,
+    )
+    if existing.returncode == 0 and (existing.stdout or "").strip():
+        raise ClusterOverviewError(
+            f"Secret '{name}' already exists in namespace '{namespace}'",
+            status_code=409,
+            code="secret_already_exists",
+        )
+    runner = scoped_runner(cluster.id)
+    ensure_ns = await runner.run(
+        ["kubectl", "create", "namespace", namespace, "--dry-run=client", "-o", "yaml"], timeout=15
+    )
+    if ensure_ns.returncode == 0:
+        await runner.run(["kubectl", "apply", "-f", "-"], input=ensure_ns.stdout, timeout=15)
+    manifest = {
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "metadata": {"name": name, "namespace": namespace},
+        "type": "Opaque",
+        "stringData": {"HF_TOKEN": token},
+    }
+    result = await runner.run(["kubectl", "create", "-f", "-"], input=json.dumps(manifest), timeout=15)
+    if result.returncode != 0:
+        raise ClusterOverviewError(
+            f"Failed to create secret: {(result.stderr or result.stdout or '').strip()}",
+            status_code=502,
+            code="secret_create_failed",
+        )
+    return {"namespace": namespace, "name": name}
 
 
 def _register_cluster_session(cluster: registry.Cluster) -> sessions.ClusterSession:

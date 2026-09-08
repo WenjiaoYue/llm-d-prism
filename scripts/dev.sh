@@ -298,6 +298,20 @@ ensure_node() {
     return 0
 }
 
+# ---- node_modules setup -------------------------------------------------------
+# ensure_node_modules — install npm dependencies when node_modules is missing.
+ensure_node_modules() {
+    if [[ -d node_modules ]]; then
+        return 0
+    fi
+
+    log "node_modules missing — running 'npm install'..."
+    npm install || {
+        fail "npm install failed — see output above"
+        return 1
+    }
+}
+
 # ---- venv setup ---------------------------------------------------------------
 # ensure_venv — create the virtualenv and install Python deps when missing.
 ensure_venv() {
@@ -451,6 +465,7 @@ wait_for_http() {
 
 cmd_start() {
     ensure_node || exit 1
+    ensure_node_modules || exit 1
     ensure_venv || exit 1
 
     # Remember what was requested so we can report any port that got shifted.

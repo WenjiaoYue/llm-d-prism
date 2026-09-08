@@ -309,6 +309,47 @@ async def test_storage_resource_statuses_excludes_satellite_pvcs_and_pvs(monkeyp
 
 
 @pytest.mark.asyncio
+async def test_storage_resource_statuses_isolates_cluster_failures(monkeypatch):
+    """A volume whose cluster can no longer be resolved (e.g. it was
+    deregistered while the volume record still references its id --
+    reproduced live: ``kubeconfig_environment`` raising ``FileNotFoundError``
+    for a stale ``cluster_id``) must not blank out the live status of
+    volumes on other, healthy clusters requested in the same call.
+    """
+    healthy = _local_disk_volume(id="storage-healthy", clusterId="cluster-ok")
+    stale = _local_disk_volume(id="storage-stale", clusterId="cluster-gone")
+
+    async def fake_list_resources(resource, **kwargs):
+        if kwargs["cluster_id"] == "cluster-gone":
+            raise FileNotFoundError("cluster 'cluster-gone' not found")
+        if resource == "persistentvolumeclaims":
+            return [{
+                "kind": "PersistentVolumeClaim",
+                "metadata": {
+                    "name": "prism-storage-storage-healthy",
+                    "namespace": "llm-d-bench-storage",
+                    "labels": {"prism.ai/storage-volume-id": healthy.id},
+                },
+                "spec": {"volumeName": "prism-storage-storage-healthy"},
+                "status": {"phase": "Bound"},
+            }]
+        return [{
+            "kind": "PersistentVolume",
+            "metadata": {"name": "prism-storage-storage-healthy", "labels": {"prism.ai/storage-volume-id": healthy.id}},
+            "spec": {},
+            "status": {"phase": "Bound"},
+        }]
+
+    monkeypatch.setattr(storage_service, "list_resources", fake_list_resources)
+
+    statuses = await storage_service.storage_resource_statuses([healthy, stale])
+
+    assert len(statuses[healthy.id]["persistentVolumeClaims"]) == 1
+    assert statuses[healthy.id]["persistentVolumeClaims"][0]["persistentVolume"]["name"] == "prism-storage-storage-healthy"
+    assert statuses[stale.id]["persistentVolumeClaims"] == []
+
+
+@pytest.mark.asyncio
 async def test_create_volume_objects_captures_known_nodes_baseline(monkeypatch):
     runner = FakeRunner(ok=True)
     monkeypatch.setattr(storage_service, "scoped_runner", lambda cluster_id: runner)
@@ -471,6 +512,26 @@ async def test_delete_volume_objects_deletes_pvc_and_pv(monkeypatch):
     assert any(call[:3] == ["kubectl", "delete", "job"] for call in runner.calls)
     assert any(call[:3] == ["kubectl", "delete", "pvc"] for call in runner.calls)
     assert any(call[:3] == ["kubectl", "delete", "pv"] for call in runner.calls)
+
+
+@pytest.mark.asyncio
+async def test_delete_volume_objects_is_noop_when_cluster_no_longer_exists(monkeypatch):
+    """Deleting a volume whose cluster was deregistered must not raise --
+    reproduced live: deleting a ``local-disk`` volume after its cluster was
+    removed surfaced ``FileNotFoundError`` from ``scoped_runner`` as a 500,
+    leaving the volume permanently undeletable via the API.
+    """
+    def _raise_missing_cluster(cluster_id):
+        raise FileNotFoundError(f"cluster {cluster_id!r} not found")
+
+    monkeypatch.setattr(storage_service, "scoped_runner", _raise_missing_cluster)
+
+    volume = _local_disk_volume()
+    volume.status = StorageVolumeStatus.READY
+    volume.pvc_name = "prism-storage-abc"
+    volume.pv_name = "prism-storage-abc"
+
+    await delete_volume_objects(volume, cluster_id="cluster-gone")
 
 
 @pytest.mark.asyncio

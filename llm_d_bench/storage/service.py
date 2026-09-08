@@ -236,20 +236,30 @@ async def storage_resource_statuses(volumes: list[StorageVolume]) -> dict[str, d
         by_cluster.setdefault(volume.cluster_id, set()).add(volume.id)
 
     async def collect(cluster_id: str, volume_ids: set[str]) -> None:
-        pvcs, pvs = await asyncio.gather(
-            list_resources(
-                "persistentvolumeclaims",
-                all_namespaces=True,
-                selector="prism.ai/storage-volume-id",
-                cluster_id=cluster_id,
-            ),
-            list_resources(
-                "persistentvolumes",
-                # ``!prism.ai/storage-mount-namespace`` excludes satellites.
-                selector="prism.ai/storage-volume-id,!prism.ai/storage-mount-namespace",
-                cluster_id=cluster_id,
-            ),
-        )
+        # One cluster failing to resolve (e.g. its registration was removed
+        # while a Storage volume still references its id, reproduced live:
+        # a stale volume pointing at a deleted cluster) must not blank out
+        # the live status of every *other* volume in the same request --
+        # each cluster is isolated so a single bad cluster_id only leaves
+        # its own volumes' statuses empty instead of failing the whole
+        # ``asyncio.gather`` below with an unhandled exception.
+        try:
+            pvcs, pvs = await asyncio.gather(
+                list_resources(
+                    "persistentvolumeclaims",
+                    all_namespaces=True,
+                    selector="prism.ai/storage-volume-id",
+                    cluster_id=cluster_id,
+                ),
+                list_resources(
+                    "persistentvolumes",
+                    # ``!prism.ai/storage-mount-namespace`` excludes satellites.
+                    selector="prism.ai/storage-volume-id,!prism.ai/storage-mount-namespace",
+                    cluster_id=cluster_id,
+                ),
+            )
+        except Exception:
+            return
         pvs_by_volume: dict[str, list[dict]] = {}
         for item in pvs:
             volume_id = str(((item.get("metadata") or {}).get("labels") or {}).get(
@@ -390,8 +400,19 @@ async def delete_volume_objects(volume: StorageVolume, *, cluster_id: str) -> No
 
     ``reclaimPolicy`` is ``Retain`` (see ``_pv_manifest``) so the underlying
     data is never deleted by this call, only the PVC/PV Kubernetes objects.
+
+    If ``cluster_id`` no longer resolves to a registered cluster (e.g. it was
+    deregistered while this volume's record still referenced it, reproduced
+    live: deleting a volume after its cluster was removed raised
+    ``FileNotFoundError`` from deep in the ``kubectl`` plumbing and surfaced
+    as a 500), there is nothing left to clean up remotely -- the volume can
+    simply be forgotten so its Storage record doesn't become permanently
+    undeletable.
     """
-    runner = scoped_runner(cluster_id)
+    try:
+        runner = scoped_runner(cluster_id)
+    except FileNotFoundError:
+        return
     # Model Cache download/delete Jobs only self-clean after their 1h TTL, so
     # a volume that was ever used for Model Cache can have long-finished Jobs
     # whose (also finished, but not yet garbage-collected) Pods still show up

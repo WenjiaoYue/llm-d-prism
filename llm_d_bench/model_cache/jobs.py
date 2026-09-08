@@ -92,8 +92,8 @@ def _delete_command(entry: ModelCacheEntry) -> list[str]:
     return ["rm", "-rf", f"{_MOUNT_PATH}/{entry.cache_path}"]
 
 
-def _proxy_environment() -> list[dict]:
-    """Forward the backend host's proxy settings into the download/delete Job.
+def _proxy_environment(cluster_id: str | None = None) -> list[dict]:
+    """Forward proxy settings into the download/delete Job.
 
     Job Pods run inside the cluster and (like the model containers configured
     by deploy/runtime/composition.py's ``_model_environment``) may have no
@@ -101,12 +101,16 @@ def _proxy_environment() -> list[dict]:
     with "Network is unreachable" unless proxy env vars are propagated. Both
     the upper and lower-case names are checked because pip/urllib3 honor
     lower-case while many cluster tools set upper-case only.
+
+    Prefers the owning cluster's own ``ProxyConfig`` (set via the Create
+    Cluster wizard, see specs/changes/cluster-creation-wizard-design.md
+    section 4.2) when it is in ``mode="custom"``; otherwise falls back to the
+    Prism backend process's own environment, same as before that config
+    existed.
     """
-    values: dict[str, str] = {}
-    for name in ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"):
-        value = os.environ.get(name) or os.environ.get(name.lower())
-        if value:
-            values[name] = value
+    from llm_d_bench.cluster.service import resolve_proxy_env
+
+    values = resolve_proxy_env(cluster_id)
     if not values:
         return []
     no_proxy_entries = [entry.strip() for entry in values.get("NO_PROXY", "").split(",") if entry.strip()]
@@ -121,7 +125,7 @@ def _environment(entry: ModelCacheEntry) -> list[dict]:
     environment = [
         {"name": "HF_HOME", "value": _MOUNT_PATH},
         {"name": "HF_HUB_ENABLE_HF_TRANSFER", "value": "1"},
-        *_proxy_environment(),
+        *_proxy_environment(entry.cluster_id),
     ]
     # Both EXISTING_SECRET and HOST modes are materialized (copied, or read
     # from the backend host's token file) into a single well-known

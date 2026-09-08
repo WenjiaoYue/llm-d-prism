@@ -17,7 +17,6 @@ import { Loader, ArrowRight } from 'lucide-react';
 import Dashboard from './components/Dashboard';
 import ResultsStore from './components/ResultsStore';
 import ErrorBoundary from './components/ErrorBoundary';
-import PrismHome from './components/PrismHome';
 import Milestone1Dashboard from './components/Milestone1Dashboard';
 import SchemaExplorer from './components/SchemaExplorer';
 import WorkloadCatalog from './components/WorkloadCatalog';
@@ -277,7 +276,7 @@ function App() {
 
           <WorkflowProvider>
             {/* Global staged benchmarks banner removed in favor of localized Results Store dashboard alert banner */}
-            {currentView === 'home' && <PrismHome onNavigate={handleNavigate} />}
+            {currentView === 'home' && <OptimizationClusterOverview onNavigate={handleNavigate} onNavigateBack={() => handleNavigate('home')} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} />}
             {currentView === 'inference-scheduling' && <Milestone1Dashboard onNavigateBack={() => handleNavigate('home')} onNavigate={handleNavigate} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} dashboardData={dashboardData} />}
             {currentView === 'agentic-serving' && <AgenticWorkloadsDashboard onNavigateBack={() => handleNavigate('home')} onNavigate={handleNavigate} onToggleMobileNav={() => setIsMobileNavOpen(!isMobileNavOpen)} dashboardData={dashboardData} />}
             {currentView === 'benchmark-browser' && <Dashboard onNavigateBack={() => handleNavigate('home')} onNavigate={handleNavigate} dashboardState={dashboardState} dashboardData={dashboardData} />}

@@ -24,7 +24,8 @@ export function CreateStorageVolumeModal({ clusters = [], defaultClusterId = '',
     const [nfsServer, setNfsServer] = useState('');
     const [nfsPath, setNfsPath] = useState('');
     const [storageClass, setStorageClass] = useState('');
-    const [namespace, setNamespace] = useState('llm-d-bench-storage');
+    const [namespace, setNamespace] = useState(defaultClusterId ? `llm-d-bench-storage-${defaultClusterId}` : 'llm-d-bench-storage');
+    const [namespaceTouched, setNamespaceTouched] = useState(false);
     const [accessMode, setAccessMode] = useState('ReadWriteOnce');
     const [nodes, setNodes] = useState([]);
     const [storageClasses, setStorageClasses] = useState([]);
@@ -70,6 +71,11 @@ export function CreateStorageVolumeModal({ clusters = [], defaultClusterId = '',
         return () => controller.abort();
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [clusterId, kind]);
+
+    useEffect(() => {
+        if (namespaceTouched) return;
+        setNamespace(clusterId ? `llm-d-bench-storage-${clusterId}` : 'llm-d-bench-storage');
+    }, [clusterId, namespaceTouched]);
 
     const capacityValid = CAPACITY_PATTERN.test(capacity.trim());
     const nameValid = !name.trim() || name.trim().length <= NAME_LIMIT;
@@ -236,7 +242,7 @@ export function CreateStorageVolumeModal({ clusters = [], defaultClusterId = '',
                         </div>
                         <div>
                             <Label htmlFor="storage-namespace">Namespace</Label>
-                            <Input id="storage-namespace" value={namespace} onChange={(event) => setNamespace(event.target.value.trim())} disabled={creating} />
+                            <Input id="storage-namespace" value={namespace} onChange={(event) => { setNamespaceTouched(true); setNamespace(event.target.value.trim()); }} disabled={creating} />
                         </div>
                         <div>
                             <Label htmlFor="storage-access-mode">Access mode</Label>
