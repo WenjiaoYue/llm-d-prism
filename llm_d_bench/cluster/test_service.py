@@ -5,13 +5,61 @@ from types import SimpleNamespace
 
 import pytest
 
-from llm_d_bench.cluster import service
+from llm_d_bench.cluster import registry, service
+from llm_d_bench.cluster.errors import ClusterOverviewError
 from llm_d_bench.cluster.service import _active_gpu_allocations
+from llm_d_bench.cluster.settings import ClusterSettings
 from llm_d_bench.utils.shell import CommandResult
 
 
 def _claim(*results: dict) -> dict:
     return {"status": {"allocation": {"devices": {"results": list(results)}}}}
+
+
+@pytest.mark.asyncio
+async def test_delete_cluster_rejects_when_storage_volumes_registered(monkeypatch):
+    """A cluster must not be deletable while it still has Storage volumes
+    registered against it -- reproduced live: deleting a cluster first, then
+    trying to delete one of its ``local-disk`` volumes, raised
+    ``FileNotFoundError`` (the volume's ``cluster_id`` no longer resolved to
+    a kubeconfig) and surfaced as a 500 with no way to recover the volume.
+    """
+    cluster = registry.Cluster(id="cluster-1", name="c1", description="", created_at="2026-01-01T00:00:00Z")
+    monkeypatch.setattr(registry, "require_cluster", lambda cluster_id: cluster)
+    monkeypatch.setattr(service, "_has_available_deployments", lambda cluster_id: False)
+    monkeypatch.setattr(
+        "llm_d_bench.storage.store.default_store",
+        lambda: SimpleNamespace(list=lambda: [SimpleNamespace(cluster_id="cluster-1")]),
+    )
+
+    with pytest.raises(ClusterOverviewError) as excinfo:
+        await service.delete_cluster("cluster-1")
+    assert excinfo.value.code == "cluster_has_storage_volumes"
+
+
+@pytest.mark.asyncio
+async def test_delete_cluster_succeeds_when_no_storage_volumes(monkeypatch):
+    cluster = registry.Cluster(id="cluster-1", name="c1", description="", created_at="2026-01-01T00:00:00Z")
+    monkeypatch.setattr(registry, "require_cluster", lambda cluster_id: cluster)
+    monkeypatch.setattr(service, "_has_available_deployments", lambda cluster_id: False)
+    monkeypatch.setattr(
+        "llm_d_bench.storage.store.default_store",
+        lambda: SimpleNamespace(list=lambda: [SimpleNamespace(cluster_id="cluster-other")]),
+    )
+    monkeypatch.setattr(service.sessions, "close_session_for_server", lambda cluster_id: None)
+    deleted_namespaces: list[str] = []
+
+    async def fake_delete_namespace(namespace, *, cluster_id=None, timeout=None):
+        deleted_namespaces.append(namespace)
+        return CommandResult(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("llm_d_bench.utils.kubernetes.delete_namespace", fake_delete_namespace)
+    deleted: list[str] = []
+    monkeypatch.setattr(registry, "delete_cluster", lambda cluster_id: deleted.append(cluster_id))
+
+    await service.delete_cluster("cluster-1")
+    assert deleted == ["cluster-1"]
+    assert deleted_namespaces == ["llm-d-bench-storage-cluster-1"]
 
 
 def test_node_summary_reports_scheduling_disabled_from_spec_unschedulable():
@@ -398,6 +446,15 @@ def test_hardware_summary_uses_node_with_pci_identity_not_pci_alone(monkeypatch)
 
 @pytest.mark.asyncio
 async def test_model_secret_discovery_returns_external_coordinates_without_values(monkeypatch):
+    """Every namespace's HF_TOKEN secret is returned regardless of its name
+    -- namespace names are user-chosen (including via a deployment's custom
+    ``namespace_policy.prefix``, see ``build_namespace_factory``), so
+    filtering by name/prefix is unreliable and previously hid legitimate
+    secrets (reproduced live: a secret in ``llm-d-bench-storage-<cluster
+    id>``, created by the Create Cluster wizard's Model Cache step, did not
+    show up when choosing a token to prewarm a model). Secret values must
+    never be included in the response, and secrets without HF_TOKEN must be
+    skipped."""
     payload = {
         "items": [
             {
@@ -411,6 +468,10 @@ async def test_model_secret_discovery_returns_external_coordinates_without_value
                 },
                 "data": {"HF_TOKEN": "copied-deployment-token"},
             },
+            {
+                "metadata": {"namespace": "llm-d-bench-storage-e97867eb", "name": "hf-token-544aeb47", "creationTimestamp": "now"},
+                "data": {"HF_TOKEN": "value"},
+            },
             {"metadata": {"namespace": "models", "name": "unrelated"}, "data": {"OTHER": "value"}},
         ]
     }
@@ -421,4 +482,142 @@ async def test_model_secret_discovery_returns_external_coordinates_without_value
     monkeypatch.setattr(service, "run_kubectl", fake_kubectl)
     result = await service.list_model_secrets(SimpleNamespace(id="cluster"))
 
-    assert result == [{"namespace": "models", "name": "huggingface", "createdAt": "now"}]
+    assert result == [
+        {"namespace": "llm-d-bench-failed-deployment", "name": "llm-d-hf-token", "createdAt": ""},
+        {"namespace": "llm-d-bench-storage-e97867eb", "name": "hf-token-544aeb47", "createdAt": "now"},
+        {"namespace": "models", "name": "huggingface", "createdAt": "now"},
+    ]
+
+# --- Create Cluster wizard: proxy settings + HF token secret creation ---
+
+
+def test_registry_round_trips_proxy_and_version_refs(tmp_path, monkeypatch):
+    """Cluster metadata should persist proxy/llm-d ref fields across a save/load cycle."""
+    monkeypatch.setattr(
+        registry, "cluster_settings", ClusterSettings(tmp_path / "sessions", "llm-d-bench-", tmp_path)
+    )
+    cluster = registry.create_cluster(
+        "c1",
+        "",
+        "kubeconfig: {}",
+        proxy_mode="custom",
+        http_proxy="http://proxy:3128",
+        https_proxy="http://proxy:3128",
+        no_proxy="localhost",
+        llm_d_ref="v0.2.0",
+        llm_d_benchmark_ref="abc1234",
+    )
+    reloaded = registry.get_cluster(cluster.id)
+    assert reloaded.proxy_mode == "custom"
+    assert reloaded.http_proxy == "http://proxy:3128"
+    assert reloaded.no_proxy == "localhost"
+    assert reloaded.llm_d_ref == "v0.2.0"
+    assert reloaded.llm_d_benchmark_ref == "abc1234"
+
+
+def test_registry_update_cluster_patches_only_given_fields(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        registry, "cluster_settings", ClusterSettings(tmp_path / "sessions", "llm-d-bench-", tmp_path)
+    )
+    cluster = registry.create_cluster("c1", "desc", "kubeconfig: {}")
+    updated = registry.update_cluster(cluster.id, llm_d_ref="main")
+    assert updated.llm_d_ref == "main"
+    assert updated.name == "c1"
+    assert updated.description == "desc"
+    assert updated.proxy_mode == "auto"
+    reloaded = registry.get_cluster(cluster.id)
+    assert reloaded.llm_d_ref == "main"
+
+
+def test_create_cluster_rejects_empty_custom_proxy():
+    with pytest.raises(ClusterOverviewError) as excinfo:
+        service.create_cluster("c1", "", "kubeconfig: {}", proxy_mode="custom")
+    assert excinfo.value.code == "invalid_proxy_config"
+
+
+def test_update_cluster_settings_rejects_empty_custom_proxy(monkeypatch):
+    cluster = registry.Cluster(id="cluster-1", name="c1", description="", created_at="2026-01-01T00:00:00Z")
+    monkeypatch.setattr(registry, "require_cluster", lambda cluster_id: cluster)
+    with pytest.raises(ClusterOverviewError) as excinfo:
+        service.update_cluster_settings("cluster-1", proxy_mode="custom")
+    assert excinfo.value.code == "invalid_proxy_config"
+
+
+def _clear_proxy_env(monkeypatch):
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
+
+
+def test_resolve_proxy_env_uses_custom_cluster_values(monkeypatch):
+    cluster = registry.Cluster(
+        id="cluster-1",
+        name="c1",
+        description="",
+        created_at="2026-01-01T00:00:00Z",
+        proxy_mode="custom",
+        http_proxy="http://custom:3128",
+        https_proxy=None,
+        no_proxy=None,
+    )
+    monkeypatch.setattr(registry, "get_cluster", lambda cluster_id: cluster)
+    _clear_proxy_env(monkeypatch)
+    monkeypatch.setenv("HTTP_PROXY", "http://ambient:3128")
+    assert service.resolve_proxy_env("cluster-1") == {"HTTP_PROXY": "http://custom:3128"}
+
+
+def test_resolve_proxy_env_falls_back_to_process_env_when_auto(monkeypatch):
+    cluster = registry.Cluster(id="cluster-1", name="c1", description="", created_at="2026-01-01T00:00:00Z")
+    monkeypatch.setattr(registry, "get_cluster", lambda cluster_id: cluster)
+    _clear_proxy_env(monkeypatch)
+    monkeypatch.setenv("HTTP_PROXY", "http://ambient:3128")
+    assert service.resolve_proxy_env("cluster-1") == {"HTTP_PROXY": "http://ambient:3128"}
+
+
+def test_resolve_proxy_env_returns_empty_for_unknown_cluster(monkeypatch):
+    monkeypatch.setattr(registry, "get_cluster", lambda cluster_id: None)
+    _clear_proxy_env(monkeypatch)
+    assert service.resolve_proxy_env("unknown") == {}
+
+
+@pytest.mark.asyncio
+async def test_create_hf_token_secret_rejects_duplicate_name(monkeypatch):
+    cluster = SimpleNamespace(id="cluster-1")
+
+    async def fake_kubectl(command, *, cluster_id, timeout):
+        assert command[:2] == ["get", "secret"]
+        return CommandResult(("kubectl",), 0, "secret/hf-token-existing", "")
+
+    monkeypatch.setattr(service, "run_kubectl", fake_kubectl)
+
+    with pytest.raises(ClusterOverviewError) as excinfo:
+        await service.create_hf_token_secret(cluster, "default", "hf-token-existing", "hf_xxx")
+    assert excinfo.value.code == "secret_already_exists"
+
+
+@pytest.mark.asyncio
+async def test_create_hf_token_secret_creates_when_absent(monkeypatch):
+    cluster = SimpleNamespace(id="cluster-1")
+    created: dict[str, object] = {}
+
+    async def fake_kubectl(command, *, cluster_id, timeout):
+        return CommandResult(("kubectl",), 0, "", "")
+
+    class FakeRunner:
+        async def run(self, argv, *, input=None, timeout=None):
+            if argv[1:3] == ["create", "namespace"]:
+                return CommandResult(("kubectl",), 0, "apiVersion: v1\nkind: Namespace\n", "")
+            if argv[1] == "apply":
+                return CommandResult(("kubectl",), 0, "", "")
+            if argv[1] == "create" and argv[2] == "-f":
+                created["manifest"] = json.loads(input)
+                return CommandResult(("kubectl",), 0, "secret/hf-token-new created", "")
+            raise AssertionError(f"unexpected kubectl invocation: {argv}")
+
+    monkeypatch.setattr(service, "run_kubectl", fake_kubectl)
+    monkeypatch.setattr(service, "scoped_runner", lambda cluster_id: FakeRunner())
+
+    ref = await service.create_hf_token_secret(cluster, "default", "hf-token-new", "hf_secret_value")
+
+    assert ref == {"namespace": "default", "name": "hf-token-new"}
+    assert created["manifest"]["metadata"] == {"name": "hf-token-new", "namespace": "default"}
+    assert created["manifest"]["stringData"] == {"HF_TOKEN": "hf_secret_value"}

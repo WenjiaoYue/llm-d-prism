@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from typing import Literal
+from uuid import uuid4
+
 from pydantic import BaseModel, ConfigDict, Field
 
 
@@ -12,12 +15,85 @@ class StrictModel(BaseModel):
 # --- Cluster registry DTOs ---
 
 
+class ProxyConfigDTO(StrictModel):
+    """See specs/changes/cluster-creation-wizard-design.md section 4.2.
+
+    ``mode="auto"`` today falls back to whatever proxy env vars the Prism
+    backend process itself sees (auto-detection of the target cluster's own
+    proxy is not implemented yet -- see the design doc's Phase 2). ``custom``
+    uses the three values below verbatim for this cluster only.
+    """
+
+    mode: Literal["auto", "custom"] = "auto"
+    http_proxy: str | None = Field(default=None, alias="httpProxy")
+    https_proxy: str | None = Field(default=None, alias="httpsProxy")
+    no_proxy: str | None = Field(default=None, alias="noProxy")
+
+
 class ClusterRecord(StrictModel):
     id: str
     name: str
     description: str
     created_at: str = Field(alias="createdAt")
     ready: bool = False
+    proxy: ProxyConfigDTO = Field(default_factory=ProxyConfigDTO)
+    llm_d_ref: str | None = Field(default=None, alias="llmDRef")
+    llm_d_benchmark_ref: str | None = Field(default=None, alias="llmDBenchmarkRef")
+    llm_d_repo_path: str | None = Field(default=None, alias="llmDRepoPath")
+    llm_d_benchmark_repo_path: str | None = Field(default=None, alias="llmDBenchmarkRepoPath")
+    draft: bool = False
+
+
+class ClusterSettingsUpdateRequest(StrictModel):
+    """``PATCH /api/cluster/clusters/{id}`` payload; every field is optional,
+    only supplied keys are changed (name/description/kubeconfig stay
+    immutable for now -- this endpoint is scoped to the wizard's Step 2/3
+    settings, plus the wizard's final "Finish" step flipping ``draft`` to
+    ``False``)."""
+
+    proxy: ProxyConfigDTO | None = None
+    llm_d_ref: str | None = Field(default=None, alias="llmDRef")
+    llm_d_benchmark_ref: str | None = Field(default=None, alias="llmDBenchmarkRef")
+    draft: bool | None = None
+
+
+class HfTokenSecretCreateRequest(StrictModel):
+    """Standalone "create an HF_TOKEN secret" request, decoupled from any
+    Model Cache entry -- see specs/changes/cluster-creation-wizard-design.md
+    section 4.4. The resulting secret is then referenced by a normal Model
+    Cache ``TokenSourceMode.EXISTING_SECRET`` token source; no new token
+    source mode is introduced."""
+
+    namespace: str = Field(min_length=1, max_length=253)
+    name: str = Field(default_factory=lambda: f"hf-token-{uuid4().hex[:8]}", max_length=253)
+    token: str = Field(min_length=1)
+
+
+class HfTokenSecretRef(StrictModel):
+    namespace: str
+    name: str
+
+
+class SoftwareDownloadRequest(StrictModel):
+    """``POST /api/cluster/clusters/{id}/software-downloads`` payload.
+
+    Kicks off (or reuses a cached) download for whichever refs are supplied;
+    a ``None``/blank ref leaves that repo's download untouched."""
+
+    llm_d_ref: str | None = Field(default=None, alias="llmDRef")
+    llm_d_benchmark_ref: str | None = Field(default=None, alias="llmDBenchmarkRef")
+
+
+class RepoDownloadStatus(StrictModel):
+    ref: str = ""
+    state: Literal["idle", "downloading", "ready", "failed"] = "idle"
+    path: str | None = None
+    error: str | None = None
+
+
+class SoftwareDownloadStatusResponse(StrictModel):
+    llm_d: RepoDownloadStatus = Field(alias="llmD", default_factory=RepoDownloadStatus)
+    llm_d_benchmark: RepoDownloadStatus = Field(alias="llmDBenchmark", default_factory=RepoDownloadStatus)
 
 
 class ClustersResponse(StrictModel):

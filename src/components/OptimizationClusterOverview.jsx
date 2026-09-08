@@ -2,6 +2,7 @@ import { Fragment, useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Activity, AlertCircle, BarChart3, Boxes, Check, ChevronDown, ChevronUp, Copy, Cpu, GitBranch, Gpu, Loader2, MemoryStick, MoreVertical, Network, PanelLeftClose, PanelLeftOpen, Pause, Play, Plus, RefreshCw, Rocket, Server, Trash2, Upload, Webcam } from 'lucide-react';
 import { Button, EmptyState, Input, Label, Modal, SectionLabel, Select, Textarea, ModuleHeader, ModulePage } from './ui';
+import { CreateClusterWizard } from './CreateClusterWizard';
 import { getClusterDeploymentMonitoring, manageDeploymentMonitoring } from './ClusterMonitoringStack/clusterMonitoringStackBackend';
 import { getClusterStackLinks } from './ClusterMonitoringStack/clusterMonitoringStackBackend';
 import { connectDeploymentExecution } from './OptimizationWorkspace/remoteDeployBackend';
@@ -268,9 +269,6 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
     const [clustersLoading, setClustersLoading] = useState(true);
     const [error, setError] = useState('');
     const [showCreate, setShowCreate] = useState(false);
-    const [creating, setCreating] = useState(false);
-    const [createError, setCreateError] = useState('');
-    const [form, setForm] = useState({ name: '', description: '', file: null });
     const [openActions, setOpenActions] = useState(null);
     const [clusterSearch, setClusterSearch] = useState('');
     const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -406,31 +404,7 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
     };
 
     const openCreate = () => {
-        setForm({ name: '', description: '', file: null });
-        setCreateError('');
         setShowCreate(true);
-    };
-
-    const submitCreate = async (event) => {
-        event.preventDefault();
-        if (!form.name.trim() || !form.file) return;
-        setCreating(true);
-        setCreateError('');
-        try {
-            const body = new FormData();
-            body.append('name', form.name.trim());
-            body.append('description', (form.description || '').trim());
-            body.append('file', form.file);
-            const response = await fetch('/api/cluster/clusters', { method: 'POST', body });
-            const payload = await response.json().catch(() => ({}));
-            if (!response.ok) throw new Error(payload.error || payload.detail || `Request failed (${response.status})`);
-            setShowCreate(false);
-            await loadClusters(payload?.cluster?.id);
-        } catch (nextError) {
-            setCreateError(nextError.message);
-        } finally {
-            setCreating(false);
-        }
     };
 
     const kubernetes = overview?.kubernetes || {};
@@ -1278,37 +1252,15 @@ export default function OptimizationClusterOverview({ onNavigate, onToggleMobile
                     </div>
                 </div>
 
-        <Modal
-            isOpen={showCreate}
-            onClose={() => setShowCreate(false)}
-            title="Add an existing k8s cluster"
-            size="md"
-            footer={<>
-                <Button variant="secondary" onClick={() => setShowCreate(false)}>Cancel</Button>
-                <Button variant="sky" type="submit" form="cluster-create-form" isLoading={creating} disabled={!form.name.trim() || !form.file}>Create</Button>
-            </>}
-        >
-            <form id="cluster-create-form" onSubmit={submitCreate} className="space-y-4">
-                <div>
-                    <Label htmlFor="cluster-name">Cluster name</Label>
-                    <Input id="cluster-name" value={form.name} onChange={(event) => setForm((state) => ({ ...state, name: event.target.value }))} required autoFocus placeholder="my-cluster" />
-                </div>
-                <div>
-                    <Label htmlFor="cluster-description">Description</Label>
-                    <Textarea id="cluster-description" value={form.description} onChange={(event) => setForm((state) => ({ ...state, description: event.target.value }))} rows={3} placeholder="Optional description" />
-                </div>
-                <div>
-                    <Label>Kubeconfig file</Label>
-                    <div className="flex items-center gap-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-2">
-                        <Upload size={15} className="shrink-0 text-slate-400 dark:text-slate-500" />
-                        <span className="flex-1 truncate text-sm text-theme-muted">{form.file ? form.file.name : 'Choose a kubeconfig file'}</span>
-                        <input type="file" required onChange={(event) => setForm((state) => ({ ...state, file: event.target.files?.[0] || null }))} className="hidden" id="kubeconfig-file" />
-                        <label htmlFor="kubeconfig-file" className="cursor-pointer rounded-md border border-emerald-500/40 px-2 py-1 text-xs font-medium text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/10">Browse</label>
-                    </div>
-                </div>
-                {createError && <p role="alert" className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-sm text-rose-400">{createError}</p>}
-            </form>
-            </Modal>
+        {showCreate && (
+            <CreateClusterWizard
+                onClose={() => setShowCreate(false)}
+                onCreated={(createdCluster) => {
+                    setShowCreate(false);
+                    loadClusters(createdCluster?.id);
+                }}
+            />
+        )}
 
             <Modal
                 isOpen={!!deleteTarget}

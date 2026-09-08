@@ -230,6 +230,17 @@ async def create_namespace(namespace: str, *, cluster_id: str | None = None) -> 
     return await scoped_runner(cluster_id).run(["kubectl", "create", "namespace", namespace])
 
 
+async def delete_namespace(
+    namespace: str, *, cluster_id: str | None = None, timeout: float | None = 60
+) -> CommandResult:
+    """Delete a Kubernetes namespace (and everything in it). Best-effort caller
+    should not treat a missing namespace as fatal -- pass ``--ignore-not-found``
+    so a namespace that was never created (or already gone) is a no-op."""
+    return await scoped_runner(cluster_id).run(
+        ["kubectl", "delete", "namespace", namespace, "--ignore-not-found"], timeout=timeout
+    )
+
+
 async def label_namespace(
     namespace: str,
     labels: Mapping[str, str],

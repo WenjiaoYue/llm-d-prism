@@ -20,7 +20,7 @@ class StorageVolumeStoreError(Exception):
 
 class StorageVolumeStore:
     def __init__(self, base_dir: str | Path | None = None) -> None:
-        self._base = Path(base_dir) if base_dir is not None else Path.home() / ".llm-d-bench" / "storage"
+        self._base = Path(base_dir) if base_dir is not None else Path.home() / ".cache" / "llm-d-bench" / "storage"
         self._volumes_dir = self._base / "volumes"
         self._volumes_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
