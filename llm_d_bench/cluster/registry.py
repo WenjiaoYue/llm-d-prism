@@ -153,12 +153,19 @@ def require_cluster(cluster_id: str) -> Cluster:
 
 
 def _name_taken(name: str, *, exclude_id: str | None = None) -> bool:
-    """Whether another cluster (including drafts, so an in-progress wizard
-    can't be raced into colliding once it finalizes) already uses ``name``."""
+    """Whether another *non-draft* cluster already uses ``name``.
+
+    Drafts are excluded: they're invisible scratch state for an in-progress
+    wizard (see create_cluster's ``draft`` flag) and, unlike finalized
+    clusters, aren't reliably cleaned up (e.g. the wizard tab is closed
+    before the draft-delete request lands). Counting them here would let a
+    stale/abandoned draft permanently squat a name and block real recreation
+    with a spurious "already exists" error.
+    """
     clean = name.strip().lower()
     return any(
         cluster.id != exclude_id and cluster.name.strip().lower() == clean
-        for cluster in list_clusters(include_drafts=True)
+        for cluster in list_clusters(include_drafts=False)
     )
 
 
@@ -225,6 +232,12 @@ def update_cluster(cluster_id: str, **updates: Any) -> Cluster:
         current = Cluster.from_dict(data)
         if "name" in updates and updates["name"] is not None:
             _require_unique_name(updates["name"], exclude_id=cluster_id)
+        # Drafts are excluded from the create-time name check, so two
+        # concurrent wizards could both draft the same name; re-check here
+        # when a draft finalizes (draft True -> False) so the second one to
+        # finish still gets a clear conflict instead of a silent duplicate.
+        elif current.draft and updates.get("draft") is False:
+            _require_unique_name(current.name, exclude_id=cluster_id)
         # A ref update without an accompanying repo-path update means the ref
         # changed independently of a completed download (e.g. the wizard's
         # Step 3 PATCH firing before the download finishes) -- the previously

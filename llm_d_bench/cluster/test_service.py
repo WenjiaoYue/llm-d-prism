@@ -554,15 +554,32 @@ def test_create_cluster_rejects_duplicate_name(tmp_path, monkeypatch):
     assert excinfo.value.status_code == 409
 
 
-def test_create_cluster_rejects_duplicate_name_against_a_draft(tmp_path, monkeypatch):
-    """A name collision with an in-progress draft cluster must also be rejected,
-    since the draft may finalize into a real cluster later."""
+def test_create_cluster_allows_duplicate_name_against_a_draft(tmp_path, monkeypatch):
+    """A name collision with an in-progress (or abandoned) draft cluster must
+    NOT be rejected: drafts are invisible scratch state that may never be
+    cleaned up (e.g. the wizard tab was closed before its delete request
+    landed), so counting them here would let a stale draft permanently
+    squat a name and block real recreation with a spurious conflict."""
     monkeypatch.setattr(
         registry, "cluster_settings", ClusterSettings(tmp_path / "sessions", "llm-d-bench-", tmp_path)
     )
     registry.create_cluster("wip-cluster", "", "kubeconfig: {}", draft=True)
+    created = registry.create_cluster("wip-cluster", "", "kubeconfig: {}")
+    assert created.name == "wip-cluster"
+
+
+def test_update_cluster_rejects_finalizing_draft_into_duplicate_name(tmp_path, monkeypatch):
+    """If two drafts raced to the same name, the second one to finalize
+    (draft False) must still be rejected instead of silently producing two
+    real clusters with the same name."""
+    monkeypatch.setattr(
+        registry, "cluster_settings", ClusterSettings(tmp_path / "sessions", "llm-d-bench-", tmp_path)
+    )
+    first = registry.create_cluster("wip-cluster", "", "kubeconfig: {}", draft=True)
+    second = registry.create_cluster("wip-cluster", "", "kubeconfig: {}", draft=True)
+    registry.update_cluster(first.id, draft=False)
     with pytest.raises(ClusterOverviewError) as excinfo:
-        registry.create_cluster("wip-cluster", "", "kubeconfig: {}")
+        registry.update_cluster(second.id, draft=False)
     assert excinfo.value.code == "cluster_name_conflict"
 
 
