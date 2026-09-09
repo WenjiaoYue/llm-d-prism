@@ -119,13 +119,29 @@ class ExecutionLogArchive:
 
 
 def _readiness_is_transient(reasons: list[str]) -> bool:
-    """Return true only for bounded command waits that can be retried safely."""
+    """Return true for errors that reflect a temporary inability to reach the
+    cluster/control-plane rather than an actual workload failure, so a brief
+    network blip doesn't permanently flag a healthy deployment as failed."""
     timeout_markers = (
         "kubectl command timed out",
         "helm command timed out",
         "endpoint smoke test timed out",
     )
-    return any(any(marker in reason.lower() for marker in timeout_markers) for reason in reasons)
+    connectivity_markers = (
+        "was refused",
+        "connection refused",
+        "connection reset",
+        "no route to host",
+        "i/o timeout",
+        "dial tcp",
+        "eof",
+        "tls handshake timeout",
+        "unable to connect to the server",
+        "client.timeout exceeded",
+        "context deadline exceeded",
+    )
+    markers = timeout_markers + connectivity_markers
+    return any(any(marker in reason.lower() for marker in markers) for reason in reasons)
 
 
 class DeploymentService(Protocol):
@@ -508,7 +524,11 @@ class GuideAdapterDeploymentService:
         elif self._namespace_was_deleted(readiness.reasons):
             status = DeploymentStatus.CLEANED
         elif _readiness_is_transient(readiness.reasons):
-            status = DeploymentStatus.DEPLOYING
+            # A transient blip (command timeout, or the control-plane being
+            # briefly unreachable) says nothing about the workload itself --
+            # leave the previously observed status (e.g. READY) untouched
+            # instead of downgrading a healthy deployment.
+            pass
         elif execution.status not in {DeploymentStatus.CLEANED, DeploymentStatus.CLEANED_UP}:
             status = DeploymentStatus.FAILED
         return self._store(

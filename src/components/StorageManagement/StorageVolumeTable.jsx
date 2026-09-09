@@ -46,6 +46,20 @@ function CapacityBadge({ item }) {
     );
 }
 
+function InUseBadge({ item }) {
+    const blocked = deletionBlockedReason(item);
+    if (!blocked) return null;
+    return (
+        <span
+            className="inline-flex items-center gap-1 rounded-full border border-amber-700/60 bg-amber-900/20 px-1.5 py-0.5 text-[10px] text-amber-300"
+            title={blocked}
+        >
+            <Info size={11} className="shrink-0" aria-hidden="true" />
+            In use
+        </span>
+    );
+}
+
 function StatusDot({ status, title }) {
     const label = title || statusLabel(status);
     return (
@@ -170,6 +184,7 @@ export function StorageVolumeTable({ items, resourceStatuses = {}, mutatingId, c
                                             </span>
                                         </div>
                                         <PurposeBadges item={item} purposes={item.purposes} inline />
+                                        <InUseBadge item={item} />
                                         {item.status === 'failed' && item.failureDetail && (
                                             <div className="mt-0.5 line-clamp-2 text-[11px] text-rose-300" title={item.failureDetail}>
                                                 {item.failureDetail}
@@ -206,6 +221,7 @@ export function StorageVolumeTable({ items, resourceStatuses = {}, mutatingId, c
                                     </div>
                                     <div className="mt-0.5 text-[11px] text-slate-500">{kindLabel(item.kind)}</div>
                                     <PurposeBadges item={item} purposes={item.purposes} />
+                                    <div className="mt-1"><InUseBadge item={item} /></div>
                                 </div>
                             </div>
                             <dl className="mt-3 grid grid-cols-2 gap-2 text-[11px]">

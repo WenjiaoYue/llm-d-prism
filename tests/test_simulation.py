@@ -1770,6 +1770,53 @@ def test_resolve_incluster_target_only_applies_to_deployment_mode_with_namespace
     assert resolve_incluster_target(task) == ("my-namespace", "cluster-123")
 
 
+def test_incluster_image_defaults_aiperf_to_official_image(monkeypatch):
+    from llm_d_bench.simulation import incluster
+
+    monkeypatch.delenv("SIMULATION_INCLUSTER_IMAGE", raising=False)
+    monkeypatch.delenv("SIMULATION_AIPERF_INCLUSTER_IMAGE", raising=False)
+    assert incluster.incluster_image("aiperf") == "nvcr.io/nvidia/ai-dynamo/aiperf:0.12.0"
+    assert incluster.incluster_image("trace-replayer") == "python:3.12-slim"
+    assert incluster.incluster_image(None) == "python:3.12-slim"
+
+
+def test_incluster_image_aiperf_specific_override(monkeypatch):
+    from llm_d_bench.simulation import incluster
+
+    monkeypatch.delenv("SIMULATION_INCLUSTER_IMAGE", raising=False)
+    monkeypatch.setenv("SIMULATION_AIPERF_INCLUSTER_IMAGE", "example.com/custom/aiperf:test")
+    assert incluster.incluster_image("aiperf") == "example.com/custom/aiperf:test"
+    assert incluster.incluster_image("trace-replayer") == "python:3.12-slim"
+
+
+def test_incluster_image_global_override_wins_over_aiperf_default(monkeypatch):
+    from llm_d_bench.simulation import incluster
+
+    monkeypatch.setenv("SIMULATION_INCLUSTER_IMAGE", "example.com/custom/all:test")
+    monkeypatch.setenv("SIMULATION_AIPERF_INCLUSTER_IMAGE", "example.com/custom/aiperf:test")
+    assert incluster.incluster_image("aiperf") == "example.com/custom/all:test"
+    assert incluster.incluster_image("trace-replayer") == "example.com/custom/all:test"
+
+
+def test_pod_manifest_runs_as_root_for_arbitrary_path_staging():
+    from llm_d_bench.simulation.incluster import _pod_manifest
+
+    manifest = _pod_manifest("pod-name", "ns", "nvcr.io/nvidia/ai-dynamo/aiperf:0.12.0", 60)
+    container = manifest["spec"]["containers"][0]
+    assert container["securityContext"] == {"runAsUser": 0, "runAsGroup": 0}
+
+
+def test_pod_exec_command_aiperf_invokes_bare_name_without_copy():
+    from llm_d_bench.simulation.incluster import _pod_exec_command
+
+    command = _pod_exec_command("/home/user/.venv/bin/aiperf", ["profile"], executable_copied=False)
+    assert "aiperf profile" in command
+    # No self-install needed when it's already baked into the dedicated image,
+    # but the fallback check must still be present for image overrides.
+    assert "command -v aiperf" in command
+    assert "/home/user/.venv/bin/aiperf" not in command
+
+
 @pytest.mark.asyncio
 async def test_command_backend_runs_in_pod_for_deployment_endpoint(simulation_root, monkeypatch):
     task = task_record(simulation_root, "1234abcd")

@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useRef, useState } from 'react';
-import { Check, ChevronDown, ChevronRight, Copy, FileText, Info, Loader2, Pencil, Trash2 } from 'lucide-react';
+import { Check, ChevronDown, ChevronRight, Copy, FileText, Info, Link2, Loader2, Pencil, Trash2 } from 'lucide-react';
 import {
     deploymentInternalEndpoint,
     deploymentKind,
@@ -56,35 +56,27 @@ function EndpointCell({ value, copiedEndpoint, onCopy, emptyLabel = '—' }) {
     );
 }
 
-function LocalEndpointCell({ item, connecting, copiedEndpoint, onCopy, onConnectLocalEndpoint }) {
-    const localEndpoint = deploymentLocalEndpoint(item);
-    if (localEndpoint) {
-        return <EndpointCell value={localEndpoint} copiedEndpoint={copiedEndpoint} onCopy={onCopy} />;
-    }
-    if (item.pending || item.status !== 'ready' || !item.endpoint) {
-        return <span className="text-slate-600">—</span>;
-    }
-    return (
-        <button
-            type="button"
-            onClick={() => onConnectLocalEndpoint?.(item)}
-            disabled={connecting}
-            className="inline-flex items-center gap-1 rounded-md border border-slate-700 px-2 py-1 text-[10px] font-medium text-slate-300 transition-colors hover:border-cyan-500/40 hover:text-cyan-200 disabled:opacity-40"
-            title="Create local port-forward"
-        >
-            {connecting && <Loader2 size={11} className="animate-spin" aria-hidden="true" />}
-            Connect
-        </button>
-    );
-}
-
-function RowActions({ item, busy, onInspect, onViewPodsLogs, onEdit, onDelete, onNavigate }) {
+function RowActions({ item, busy, connecting, onInspect, onViewPodsLogs, onEdit, onDelete, onNavigate, onConnectLocalEndpoint }) {
     const name = deploymentTitle(item);
     const isInProgress = statusGroup(item.status) === 'In progress';
+    const localEndpoint = deploymentLocalEndpoint(item);
+    const canConnect = !localEndpoint && !item.pending && item.status === 'ready' && item.endpoint;
     return (
         <div className="flex items-center justify-end gap-1">
             <>
                 {busy && <Loader2 size={14} className="mr-1 animate-spin text-cyan-300" aria-hidden="true" />}
+                {canConnect && (
+                    <button
+                        type="button"
+                        onClick={() => onConnectLocalEndpoint?.(item)}
+                        disabled={busy || connecting}
+                        aria-label={`Connect local endpoint for ${name}`}
+                        title="Create local port-forward"
+                        className="rounded-lg p-1.5 text-slate-400 transition hover:bg-slate-800/70 hover:text-cyan-200 disabled:opacity-40"
+                    >
+                        {connecting ? <Loader2 size={14} className="animate-spin" aria-hidden="true" /> : <Link2 size={14} />}
+                    </button>
+                )}
                 <button
                     type="button"
                     onClick={() => onInspect(item)}
@@ -153,7 +145,7 @@ function PodsExpandPanel({ pods, loading, error }) {
                 <table className="w-full min-w-[40rem] border-collapse text-left text-[11px]">
                     <thead className="text-slate-500">
                         <tr>
-                            <th scope="col" className="py-1 pr-3 font-medium">Pod</th>
+                            <th scope="col" className="py-1 pl-10 pr-3 font-medium">Pod</th>
                             <th scope="col" className="py-1 pr-3 font-medium">Status</th>
                             <th scope="col" className="py-1 pr-3 font-medium">Restarts</th>
                             <th scope="col" className="py-1 pr-3 font-medium">Node</th>
@@ -163,7 +155,7 @@ function PodsExpandPanel({ pods, loading, error }) {
                     <tbody className="divide-y divide-slate-800/40">
                         {list.map((pod) => (
                             <tr key={pod.name}>
-                                <td className="py-1 pr-3 font-mono text-slate-300">{pod.name}</td>
+                                <td className="py-1 pl-10 pr-3 font-mono text-slate-300">{pod.name}</td>
                                 <td className="py-1 pr-3">
                                     <div className="flex items-center gap-1.5 text-slate-300">
                                         <PodStatusBadge phase={pod.phase} reason={pod.status_reason} ready={pod.ready} />
@@ -208,7 +200,22 @@ export function DeploymentTable({ items, mutatingId, connectingEndpointId = '', 
     const copyEndpoint = async (value) => {
         if (!value) return;
         try {
-            await navigator.clipboard.writeText(value);
+            // navigator.clipboard requires a secure context (HTTPS or
+            // localhost); on plain-HTTP hosts (e.g. http://<ip>:7979) it is
+            // undefined, so fall back to the legacy execCommand approach.
+            if (navigator.clipboard?.writeText) {
+                await navigator.clipboard.writeText(value);
+            } else {
+                const textarea = document.createElement('textarea');
+                textarea.value = value;
+                textarea.style.position = 'fixed';
+                textarea.style.opacity = '0';
+                document.body.appendChild(textarea);
+                textarea.focus();
+                textarea.select();
+                document.execCommand('copy');
+                document.body.removeChild(textarea);
+            }
             setCopiedEndpoint(value);
             setTimeout(() => setCopiedEndpoint(''), 1500);
         } catch {
@@ -258,10 +265,10 @@ export function DeploymentTable({ items, mutatingId, connectingEndpointId = '', 
                         <tr>
                             <th scope="col" className="px-4 py-3 text-[10px] font-semibold uppercase tracking-wider">Deployment</th>
                             <th scope="col" className="px-4 py-3 text-[10px] font-semibold uppercase tracking-wider">Model</th>
+                            <th scope="col" className="px-4 py-3 text-[10px] font-semibold uppercase tracking-wider">Backend</th>
                             <th scope="col" className="px-4 py-3 text-[10px] font-semibold uppercase tracking-wider">Type</th>
                             <th scope="col" className="px-4 py-3 text-[10px] font-semibold uppercase tracking-wider">Location</th>
                             <th scope="col" className="px-4 py-3 text-[10px] font-semibold uppercase tracking-wider">Internal endpoint</th>
-                            <th scope="col" className="px-4 py-3 text-[10px] font-semibold uppercase tracking-wider">Local endpoint</th>
                             <th scope="col" className="px-4 py-3 text-right text-[10px] font-semibold uppercase tracking-wider">Actions</th>
                         </tr>
                     </thead>
@@ -278,21 +285,26 @@ export function DeploymentTable({ items, mutatingId, connectingEndpointId = '', 
                                     aria-busy={busy}
                                     className="align-top transition-colors hover:bg-slate-800/40"
                                 >
-                                    <td className="max-w-[260px] px-4 py-3">
-                                        <div className="flex flex-wrap items-center gap-1.5">
-                                            {!item.pending && (
-                                                <ExpandToggle expanded={expanded} onToggle={() => toggleExpand(item.execution_id)} name={deploymentTitle(item)} />
-                                            )}
-                                            <StatusDot item={item} pods={pods} />
-                                            <span className="truncate font-semibold text-slate-100" title={deploymentTitle(item)}>
-                                                {deploymentTitle(item)}
-                                            </span>
-                                        </div>
-                                        <div className="mt-0.5 line-clamp-2 text-[11px] text-slate-500" title={item.description || ''}>
-                                            {item.description || 'No description'}
+                                    <td className="max-w-[260px] px-4 py-3 text-left">
+                                        <div className="flex items-start gap-2">
+                                            <div className="mt-0.5 flex w-8 shrink-0 items-center gap-1">
+                                                {!item.pending && (
+                                                    <ExpandToggle expanded={expanded} onToggle={() => toggleExpand(item.execution_id)} name={deploymentTitle(item)} />
+                                                )}
+                                                <StatusDot item={item} pods={pods} />
+                                            </div>
+                                            <div className="min-w-0 text-left">
+                                                <span className="block truncate text-sm font-semibold text-slate-100" title={deploymentTitle(item)}>
+                                                    {deploymentTitle(item)}
+                                                </span>
+                                                <div className="mt-0.5 line-clamp-2 text-left text-[11px] text-slate-500" title={item.description || ''}>
+                                                    {item.description || 'No description'}
+                                                </div>
+                                            </div>
                                         </div>
                                     </td>
                                     <td className="max-w-[180px] truncate px-4 py-3 text-slate-300" title={item.model || ''}>{item.model || '—'}</td>
+                                    <td className="px-4 py-3 text-slate-300">{item.backend || 'vLLM'}</td>
                                     <td className="px-4 py-3 text-slate-400">{deploymentKind(item)}</td>
                                     <td className="max-w-[200px] px-4 py-3">
                                         <div className="truncate text-slate-300" title={item.cluster_id || ''}>{clusterNameById[item.cluster_id] || item.cluster_id || '—'}</div>
@@ -308,17 +320,8 @@ export function DeploymentTable({ items, mutatingId, connectingEndpointId = '', 
                                     <td className="max-w-[220px] px-4 py-3">
                                         <EndpointCell value={internalEndpoint} copiedEndpoint={copiedEndpoint} onCopy={copyEndpoint} />
                                     </td>
-                                    <td className="max-w-[220px] px-4 py-3">
-                                        <LocalEndpointCell
-                                            item={item}
-                                            connecting={connecting}
-                                            copiedEndpoint={copiedEndpoint}
-                                            onCopy={copyEndpoint}
-                                            onConnectLocalEndpoint={onConnectLocalEndpoint}
-                                        />
-                                    </td>
                                     <td className="px-4 py-3">
-                                        <RowActions item={item} busy={busy} onInspect={onInspect} onViewPodsLogs={onViewPodsLogs} onEdit={onEdit} onDelete={onDelete} onNavigate={onNavigate} />
+                                        <RowActions item={item} busy={busy} connecting={connecting} onInspect={onInspect} onViewPodsLogs={onViewPodsLogs} onEdit={onEdit} onDelete={onDelete} onNavigate={onNavigate} onConnectLocalEndpoint={onConnectLocalEndpoint} />
                                     </td>
                                 </tr>
                                 {expanded && (
@@ -343,9 +346,8 @@ export function DeploymentTable({ items, mutatingId, connectingEndpointId = '', 
             <div className="flex flex-col gap-3 p-3 lg:hidden">
                 {items.map((item) => {
                     const busy = mutatingId === item.execution_id;
-                    const internalEndpoint = deploymentInternalEndpoint(item);
-                    const localEndpoint = deploymentLocalEndpoint(item);
                     const connecting = connectingEndpointId === item.execution_id;
+                    const internalEndpoint = deploymentInternalEndpoint(item);
                     const expanded = expandedId === item.execution_id;
                     const pods = podsById[item.execution_id];
                     return (
@@ -355,19 +357,22 @@ export function DeploymentTable({ items, mutatingId, connectingEndpointId = '', 
                             className="rounded-xl border border-slate-800/60 bg-slate-950/40 p-3"
                         >
                             <div className="flex items-start justify-between gap-2">
-                                <div className="min-w-0">
-                                    <div className="flex flex-wrap items-center gap-2">
+                                <div className="flex min-w-0 flex-1 items-start gap-2">
+                                    <div className="mt-0.5 flex w-8 shrink-0 items-center gap-1">
                                         {!item.pending && (
                                             <ExpandToggle expanded={expanded} onToggle={() => toggleExpand(item.execution_id)} name={deploymentTitle(item)} />
                                         )}
                                         <StatusDot item={item} pods={pods} />
-                                        <span className="truncate text-sm font-semibold text-slate-100">{deploymentTitle(item)}</span>
                                     </div>
-                                    <div className="mt-0.5 line-clamp-2 text-[11px] text-slate-500">{item.description || 'No description'}</div>
+                                    <div className="min-w-0 text-left">
+                                        <span className="block truncate text-sm font-semibold text-slate-100">{deploymentTitle(item)}</span>
+                                        <div className="mt-0.5 line-clamp-2 text-left text-[11px] text-slate-500">{item.description || 'No description'}</div>
+                                    </div>
                                 </div>
                             </div>
                             <dl className="mt-3 grid grid-cols-2 gap-2 text-[11px]">
                                 <div><dt className="text-slate-600">Model</dt><dd className="truncate text-slate-300">{item.model || '—'}</dd></div>
+                                <div><dt className="text-slate-600">Backend</dt><dd className="truncate text-slate-300">{item.backend || 'vLLM'}</dd></div>
                                 <div><dt className="text-slate-600">Type</dt><dd className="truncate text-slate-300">{deploymentKind(item)}</dd></div>
                                 <div><dt className="text-slate-600">Cluster</dt><dd className="truncate text-slate-300">{clusterNameById[item.cluster_id] || item.cluster_id || '—'}</dd></div>
                                 <div>
@@ -378,26 +383,16 @@ export function DeploymentTable({ items, mutatingId, connectingEndpointId = '', 
                                     </dd>
                                 </div>
                             </dl>
-                            {(internalEndpoint || localEndpoint || (!item.pending && item.status === 'ready')) && (
+                            {internalEndpoint && (
                                 <div className="mt-3 grid gap-2 text-[11px]">
                                     <div>
                                         <div className="mb-1 text-slate-600">Internal endpoint</div>
                                         <EndpointCell value={internalEndpoint} copiedEndpoint={copiedEndpoint} onCopy={copyEndpoint} />
                                     </div>
-                                    <div>
-                                        <div className="mb-1 text-slate-600">Local endpoint</div>
-                                        <LocalEndpointCell
-                                            item={item}
-                                            connecting={connecting}
-                                            copiedEndpoint={copiedEndpoint}
-                                            onCopy={copyEndpoint}
-                                            onConnectLocalEndpoint={onConnectLocalEndpoint}
-                                        />
-                                    </div>
                                 </div>
                             )}
                             <div className="mt-3 border-t border-slate-800/60 pt-2">
-                                <RowActions item={item} busy={busy} onInspect={onInspect} onViewPodsLogs={onViewPodsLogs} onEdit={onEdit} onDelete={onDelete} onNavigate={onNavigate} />
+                                <RowActions item={item} busy={busy} connecting={connecting} onInspect={onInspect} onViewPodsLogs={onViewPodsLogs} onEdit={onEdit} onDelete={onDelete} onNavigate={onNavigate} onConnectLocalEndpoint={onConnectLocalEndpoint} />
                             </div>
                             {expanded && (
                                 <div className="mt-3 rounded-lg border border-slate-800/60 bg-slate-950/60">

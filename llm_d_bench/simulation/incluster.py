@@ -38,19 +38,35 @@ from .traces import BaseTrace
 
 _IMAGE_ENV_VAR = "SIMULATION_INCLUSTER_IMAGE"
 _DEFAULT_INCLUSTER_IMAGE = "python:3.12-slim"
+_AIPERF_IMAGE_ENV_VAR = "SIMULATION_AIPERF_INCLUSTER_IMAGE"
+# AIPerf publishes a ready-to-run image with the exact pinned CLI version
+# already installed (at ``/opt/aiperf/venv/bin/aiperf``, already on ``PATH``),
+# so in-cluster aiperf runs use it directly instead of ``pip install``-ing
+# aiperf on top of a bare Python image on every pod launch.
+_DEFAULT_AIPERF_INCLUSTER_IMAGE = "nvcr.io/nvidia/ai-dynamo/aiperf:0.12.0"
 _POD_LABEL = "llm-d-prism-simulation-runner"
 _POD_STARTUP_TIMEOUT_SECONDS = 120
 _POD_STARTUP_POLL_SECONDS = 2
 
 
-def incluster_image() -> str:
+def incluster_image(tool_name: str | None = None) -> str:
     """Return the container image used for in-cluster simulation pods.
 
-    Defaults to ``python:3.12-slim`` where the backend runner auto-provisions
-    the required executable (e.g. ``pip install aiperf``) if not already present.
-    Can be overridden via the ``SIMULATION_INCLUSTER_IMAGE`` environment variable.
+    ``tool_name`` selects a tool-appropriate default: aiperf runs use the
+    official ``nvcr.io/nvidia/ai-dynamo/aiperf`` image (which already ships
+    the ``aiperf`` executable, at a path unrelated to any host/venv layout),
+    while every other tool keeps using ``python:3.12-slim``, where the
+    backend runner auto-provisions the executable if not already present.
+    ``SIMULATION_INCLUSTER_IMAGE`` unconditionally overrides both defaults
+    (e.g. for testing); ``SIMULATION_AIPERF_INCLUSTER_IMAGE`` overrides only
+    the aiperf default.
     """
-    return os.environ.get(_IMAGE_ENV_VAR, "").strip() or _DEFAULT_INCLUSTER_IMAGE
+    override = os.environ.get(_IMAGE_ENV_VAR, "").strip()
+    if override:
+        return override
+    if tool_name == "aiperf":
+        return os.environ.get(_AIPERF_IMAGE_ENV_VAR, "").strip() or _DEFAULT_AIPERF_INCLUSTER_IMAGE
+    return _DEFAULT_INCLUSTER_IMAGE
 
 
 #: Emitted (to the exec stream) immediately before the real backend command
@@ -80,6 +96,9 @@ def _pod_exec_command(executable: str, args: Sequence[str], *, executable_copied
         full_cmd = shlex.join([executable, *arg_list])
         return f"{bootstrap}{ready_marker}{full_cmd}"
     if tool_name == "aiperf":
+        # The official aiperf image already has this on PATH -- this branch
+        # only self-installs via pip as a fallback for callers who override
+        # the in-cluster image back to a bare Python one.
         full_cmd = shlex.join(["aiperf", *arg_list])
         bootstrap += (
             "if ! command -v aiperf >/dev/null 2>&1; then "
@@ -146,6 +165,13 @@ def _pod_manifest(name: str, namespace: str, image: str, timeout_seconds: int, c
         # Idle until we exec the real command in; bounded so a
         # leaked pod cannot run forever if cleanup fails.
         "command": ["sleep", str(int(timeout_seconds) + 900)],
+        # Task/trace/cache directories are staged at host-identical absolute
+        # paths (e.g. under /home or /var/lib) regardless of which image is
+        # in use, so every image must accept arbitrary mkdir/copy targets.
+        # ``python:3.12-slim`` runs as root by default already; images that
+        # default to a non-root user (e.g. the official aiperf image) need
+        # this override to keep that working.
+        "securityContext": {"runAsUser": 0, "runAsGroup": 0},
     }
     proxy_env = _cluster_proxy_env(cluster_id)
     if proxy_env:
@@ -327,7 +353,8 @@ async def execute_command_in_pod(
     artifact_dir.mkdir(parents=True, exist_ok=True)
     stdout_path = artifact_dir / "stdout.log"
     stderr_path = artifact_dir / "stderr.log"
-    image = incluster_image()
+    tool_name = Path(executable).name
+    image = incluster_image(tool_name)
     started_at = utc_now()
 
     context.log(f"Launching in-cluster simulation pod in namespace {namespace}")
@@ -340,7 +367,16 @@ async def execute_command_in_pod(
         tok_root = Path(tok_env).expanduser().resolve()
         cache_env = os.environ.get("SIMULATION_BACKEND_CACHE_DIR", "~/.cache/llm-d-bench/backends")
         backend_cache = Path(cache_env).expanduser().resolve()
-        exec_path = Path(executable).expanduser().resolve() if Path(executable).is_file() else None
+        # aiperf always runs from the dedicated image's own pre-installed
+        # copy (see `incluster_image`/`_pod_exec_command`), never from a
+        # host-copied file: a host venv's ``aiperf`` console-script has a
+        # shebang pointing at that venv's own Python interpreter, which
+        # doesn't exist inside the image, so copying it in would break it.
+        exec_path = (
+            Path(executable).expanduser().resolve()
+            if tool_name != "aiperf" and Path(executable).is_file()
+            else None
+        )
 
         await _pod_mkdirs(pod, [task_dir, trace_root, tok_root, backend_cache])
         await _copy_into_pod(pod, task_dir, context, required=True)

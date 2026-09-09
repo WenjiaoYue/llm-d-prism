@@ -46,11 +46,13 @@ class ClusterRecord(StrictModel):
 
 class ClusterSettingsUpdateRequest(StrictModel):
     """``PATCH /api/cluster/clusters/{id}`` payload; every field is optional,
-    only supplied keys are changed (name/description/kubeconfig stay
-    immutable for now -- this endpoint is scoped to the wizard's Step 2/3
-    settings, plus the wizard's final "Finish" step flipping ``draft`` to
-    ``False``)."""
+    only supplied keys are changed. Covers both the wizard's Step 2/3 settings
+    (plus the wizard's final "Finish" step flipping ``draft`` to ``False``)
+    and the Clusters overview page's "Edit cluster" action (name/description/
+    proxy/version refs). ``kubeconfig`` stays immutable for now."""
 
+    name: str | None = Field(default=None, min_length=1, max_length=253)
+    description: str | None = None
     proxy: ProxyConfigDTO | None = None
     llm_d_ref: str | None = Field(default=None, alias="llmDRef")
     llm_d_benchmark_ref: str | None = Field(default=None, alias="llmDBenchmarkRef")

@@ -28,7 +28,6 @@ import {
     createStorageVolume,
     getStorageVolume,
     listStorageNodes,
-    listStorageVolumes,
 } from './StorageManagement/storageManagementBackend';
 import { errorMessage } from './StorageManagement/storagePresentation';
 import { createModelCacheEntry } from './ModelCache/modelCacheBackend';
@@ -147,9 +146,6 @@ export function CreateClusterWizard({ onClose, onCreated }) {
     const [hfToken, setHfToken] = useState('');
     const [repoId, setRepoId] = useState('');
     const [revision, setRevision] = useState('main');
-    const [storageMode, setStorageMode] = useState('new'); // 'new' | 'existing'
-    const [existingVolumes, setExistingVolumes] = useState([]);
-    const [existingVolumeId, setExistingVolumeId] = useState('');
     const [storageKind, setStorageKind] = useState('local-disk');
     const [storageName, setStorageName] = useState('');
     const [storageCapacity, setStorageCapacity] = useState('');
@@ -168,6 +164,27 @@ export function CreateClusterWizard({ onClose, onCreated }) {
         firstFieldRef.current?.focus();
     }, [stepIndex]);
 
+    // Draft cleanup on hard navigation away (tab close/refresh/browser back).
+    // handleClose below covers the in-app cancel/close paths, but those never
+    // run if the user leaves the page outright, so the Step-1 draft would
+    // linger forever and permanently squat its name (see cluster_name_conflict
+    // in llm_d_bench/cluster/registry.py). `keepalive: true` lets the DELETE
+    // survive the page unloading, unlike a normal fetch.
+    const draftCleanupRef = useRef({ cluster: null, finished: false });
+    useEffect(() => {
+        draftCleanupRef.current = { cluster, finished };
+    }, [cluster, finished]);
+    useEffect(() => {
+        const cleanupDraft = () => {
+            const { cluster: currentCluster, finished: currentFinished } = draftCleanupRef.current;
+            if (currentCluster && !currentFinished) {
+                fetch(`/api/cluster/clusters/${encodeURIComponent(currentCluster.id)}`, { method: 'DELETE', keepalive: true }).catch(() => {});
+            }
+        };
+        window.addEventListener('pagehide', cleanupDraft);
+        return () => window.removeEventListener('pagehide', cleanupDraft);
+    }, []);
+
     // Default HF_TOKEN secret namespace is per-cluster to avoid collisions
     // across clusters sharing the same underlying k8s API server; keeps in
     // sync with the cluster id unless the user has typed their own value.
@@ -177,23 +194,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
     }, [cluster?.id, secretNamespaceTouched]);
 
     useEffect(() => {
-        if (stepIndex !== 4 || !modelCacheEnabled || storageMode !== 'existing' || !cluster) return undefined;
-        const controller = new AbortController();
-        (async () => {
-            try {
-                const items = await listStorageVolumes({ clusterId: cluster.id, status: 'ready', signal: controller.signal });
-                setExistingVolumes(items);
-                if (!existingVolumeId && items.length) setExistingVolumeId(items[0].id);
-            } catch {
-                // Non-fatal: user can still switch to "new volume".
-            }
-        })();
-        return () => controller.abort();
-        // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [stepIndex, modelCacheEnabled, storageMode, cluster]);
-
-    useEffect(() => {
-        if (stepIndex !== 4 || !modelCacheEnabled || storageMode !== 'new' || !cluster || storageKind !== 'local-disk') return undefined;
+        if (stepIndex !== 4 || !modelCacheEnabled || !cluster || storageKind !== 'local-disk') return undefined;
         const controller = new AbortController();
         (async () => {
             try {
@@ -205,7 +206,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
         })();
         return () => controller.abort();
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [stepIndex, modelCacheEnabled, storageMode, storageKind, cluster]);
+    }, [stepIndex, modelCacheEnabled, storageKind, cluster]);
 
     // Step 4: probe whether the selected access mode's driver/plugin is
     // already installed and ready on the target cluster (so we can offer
@@ -241,15 +242,14 @@ export function CreateClusterWizard({ onClose, onCreated }) {
     const basicsValid = name.trim().length > 0 && !!file;
     const proxyValid = proxyMode === 'auto' || Boolean(httpProxy.trim() || httpsProxy.trim() || noProxy.trim());
     const modelCacheStorageSpecValid = useMemo(() => {
-        if (storageMode === 'existing') return Boolean(existingVolumeId);
         if (storageKind === 'local-disk') return hostPath.trim().startsWith('/');
         if (storageKind === 'nfs') return Boolean(nfsServer.trim() && nfsPath.trim().startsWith('/'));
         return false;
-    }, [storageMode, existingVolumeId, storageKind, hostPath, nfsServer, nfsPath]);
+    }, [storageKind, hostPath, nfsServer, nfsPath]);
     const modelCacheValid =
         !modelCacheEnabled ||
         (modelCacheStorageSpecValid &&
-            (storageMode === 'existing' || CAPACITY_PATTERN.test(storageCapacity.trim())) &&
+            CAPACITY_PATTERN.test(storageCapacity.trim()) &&
             // The HF_TOKEN secret is independent of prewarming: it's always
             // required once Model Cache is enabled, since other modules
             // (Evaluate/Monitoring) can reuse it later even without a
@@ -400,7 +400,7 @@ export function CreateClusterWizard({ onClose, onCreated }) {
             ...(modelCacheEnabled
                 ? [
                     { key: 'secret', label: 'Create HF_TOKEN secret', state: 'pending' },
-                    ...(storageMode === 'new' ? [{ key: 'storage', label: 'Create storage volume', state: 'pending' }] : []),
+                    { key: 'storage', label: 'Create storage volume', state: 'pending' },
                     ...(prewarmEnabled ? [{ key: 'model-cache', label: 'Start model cache download', state: 'pending' }] : []),
                 ]
                 : []),
@@ -433,8 +433,8 @@ export function CreateClusterWizard({ onClose, onCreated }) {
             });
             setStepState('secret', 'done');
 
-            let volumeId = existingVolumeId;
-            if (storageMode === 'new') {
+            let volumeId;
+            {
                 setStepState('storage', 'running');
                 const volumePayload = {
                     clusterId: cluster.id,
@@ -788,84 +788,55 @@ export function CreateClusterWizard({ onClose, onCreated }) {
                     />
                     {modelCacheEnabled && (
                         <div className="space-y-4 rounded-lg border border-slate-700/70 bg-slate-800/40 px-4 py-4">
-                            <div>
+                            <div className="space-y-3">
                                 <Label>Storage volume</Label>
-                                <div className="mt-1.5 flex gap-2">
-                                    <label className="flex items-center gap-1.5 text-sm">
-                                        <input type="radio" name="storage-mode" checked={storageMode === 'existing'} onChange={() => setStorageMode('existing')} />
-                                        Use an existing volume
-                                    </label>
-                                    <label className="flex items-center gap-1.5 text-sm">
-                                        <input type="radio" name="storage-mode" checked={storageMode === 'new'} onChange={() => setStorageMode('new')} />
-                                        Create a new volume
-                                    </label>
-                                </div>
-                            </div>
-
-                            {storageMode === 'existing' && (
-                                <div>
-                                    <Select value={existingVolumeId} onChange={(event) => setExistingVolumeId(event.target.value)}>
-                                        <option value="">Select a ready storage volume</option>
-                                        {existingVolumes.map((volume) => (
-                                            <option key={volume.id} value={volume.id}>{volume.name || volume.id} ({volume.kind}, {volume.capacity})</option>
-                                        ))}
-                                    </Select>
-                                    {!existingVolumes.length && (
-                                        <p className="mt-1.5 text-[11px] text-amber-300">No ready storage volumes found on this cluster yet. Create a new one instead.</p>
-                                    )}
-                                </div>
-                            )}
-
-                            {storageMode === 'new' && (
-                                <div className="space-y-3">
-                                    <p className="text-[11px] leading-relaxed text-slate-400">
-                                        Same fields as the Storage page's manual "New storage volume" form -- there are
-                                        no default values, fill in everything below yourself.
-                                    </p>
-                                    <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                                        <div>
-                                            <Label htmlFor="wizard-storage-kind">Type</Label>
-                                            <Select id="wizard-storage-kind" value={storageKind} onChange={(event) => setStorageKind(event.target.value)}>
-                                                <option value="local-disk">hostPath</option>
-                                                <option value="nfs">NFS</option>
-                                            </Select>
-                                        </div>
-                                        <div>
-                                            <Label htmlFor="wizard-storage-capacity">Capacity</Label>
-                                            <Input id="wizard-storage-capacity" value={storageCapacity} onChange={(event) => setStorageCapacity(event.target.value.trim())} placeholder="100Gi" error={Boolean(storageCapacity) && !CAPACITY_PATTERN.test(storageCapacity.trim())} />
-                                        </div>
+                                <p className="text-[11px] leading-relaxed text-slate-400">
+                                    Same fields as the Storage page's manual "New storage volume" form -- there are
+                                    no default values, fill in everything below yourself.
+                                </p>
+                                <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                                    <div>
+                                        <Label htmlFor="wizard-storage-kind">Type</Label>
+                                        <Select id="wizard-storage-kind" value={storageKind} onChange={(event) => setStorageKind(event.target.value)}>
+                                            <option value="local-disk">hostPath</option>
+                                            <option value="nfs">NFS</option>
+                                        </Select>
                                     </div>
                                     <div>
-                                        <Label htmlFor="wizard-storage-name">Name (optional)</Label>
-                                        <Input id="wizard-storage-name" value={storageName} onChange={(event) => setStorageName(event.target.value)} placeholder="model-cache" />
+                                        <Label htmlFor="wizard-storage-capacity">Capacity</Label>
+                                        <Input id="wizard-storage-capacity" value={storageCapacity} onChange={(event) => setStorageCapacity(event.target.value.trim())} placeholder="100Gi" error={Boolean(storageCapacity) && !CAPACITY_PATTERN.test(storageCapacity.trim())} />
                                     </div>
-                                    {storageKind === 'local-disk' && (
-                                        <div>
-                                            <Label htmlFor="wizard-host-path">Host path</Label>
-                                            <Input id="wizard-host-path" value={hostPath} onChange={(event) => setHostPath(event.target.value.trim())} placeholder="/data/model-cache" />
-                                            {storageNodes.length > 0 && (
-                                                <div className="mt-1.5 flex flex-wrap gap-1.5">
-                                                    {storageNodes.map((node) => (
-                                                        <span key={node.name} className="rounded-full border border-slate-700 px-2 py-0.5 text-[11px] text-slate-300">{node.name}</span>
-                                                    ))}
-                                                </div>
-                                            )}
-                                        </div>
-                                    )}
-                                    {storageKind === 'nfs' && (
-                                        <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                                            <div>
-                                                <Label htmlFor="wizard-nfs-server">Server</Label>
-                                                <Input id="wizard-nfs-server" value={nfsServer} onChange={(event) => setNfsServer(event.target.value.trim())} placeholder="nfs.example.com" />
-                                            </div>
-                                            <div>
-                                                <Label htmlFor="wizard-nfs-path">Export path</Label>
-                                                <Input id="wizard-nfs-path" value={nfsPath} onChange={(event) => setNfsPath(event.target.value.trim())} placeholder="/export/models" />
-                                            </div>
-                                        </div>
-                                    )}
                                 </div>
-                            )}
+                                <div>
+                                    <Label htmlFor="wizard-storage-name">Name (optional)</Label>
+                                    <Input id="wizard-storage-name" value={storageName} onChange={(event) => setStorageName(event.target.value)} placeholder="model-cache" />
+                                </div>
+                                {storageKind === 'local-disk' && (
+                                    <div>
+                                        <Label htmlFor="wizard-host-path">Host path</Label>
+                                        <Input id="wizard-host-path" value={hostPath} onChange={(event) => setHostPath(event.target.value.trim())} placeholder="/data/model-cache" />
+                                        {storageNodes.length > 0 && (
+                                            <div className="mt-1.5 flex flex-wrap gap-1.5">
+                                                {storageNodes.map((node) => (
+                                                    <span key={node.name} className="rounded-full border border-slate-700 px-2 py-0.5 text-[11px] text-slate-300">{node.name}</span>
+                                                ))}
+                                            </div>
+                                        )}
+                                    </div>
+                                )}
+                                {storageKind === 'nfs' && (
+                                    <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                                        <div>
+                                            <Label htmlFor="wizard-nfs-server">Server</Label>
+                                            <Input id="wizard-nfs-server" value={nfsServer} onChange={(event) => setNfsServer(event.target.value.trim())} placeholder="nfs.example.com" />
+                                        </div>
+                                        <div>
+                                            <Label htmlFor="wizard-nfs-path">Export path</Label>
+                                            <Input id="wizard-nfs-path" value={nfsPath} onChange={(event) => setNfsPath(event.target.value.trim())} placeholder="/export/models" />
+                                        </div>
+                                    </div>
+                                )}
+                            </div>
 
                             <div className="border-t border-slate-700/60 pt-4">
                                 <p className="mb-3 text-xs font-semibold uppercase tracking-wide text-slate-400">HF_TOKEN secret</p>

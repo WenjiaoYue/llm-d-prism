@@ -116,8 +116,11 @@ class AIPerfBackend(CommandBackend):
     name = "aiperf"
     display_name = "AIPerf"
     VERSION = "0.12.0"
-    # aiperf is a pure Python PyPI package, so an in-cluster simulation pod
-    # can ``pip install`` it itself — the host does not need it at all.
+    # aiperf is a pure Python PyPI package. In-cluster runs use the official
+    # nvcr.io/nvidia/ai-dynamo/aiperf image (see
+    # llm_d_bench.simulation.incluster.incluster_image), which already has it
+    # pre-installed; ``pip install`` only kicks in as a fallback if that
+    # image is overridden to a bare Python one.
     pip_installable_in_pod = "aiperf"
     _install_lock = asyncio.Lock()
     trace_formats: ClassVar[list[str]] = [

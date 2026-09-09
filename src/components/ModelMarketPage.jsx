@@ -141,7 +141,15 @@ export default function ModelMarketPage({ onNavigate }) {
         // them entirely.
         listStorageVolumes({ clusterId: cluster, purpose: 'model-cache' })
             .then((volumes) => {
-                if (!cancelled) setModelCacheVolumes(volumes);
+                if (cancelled) return;
+                setModelCacheVolumes(volumes);
+                // Default to the first ready model-cache volume so the user
+                // doesn't have to manually pick one when the cluster only
+                // has a single (or an obvious) candidate -- matches
+                // StorageVolumeSelect's own selectability rule (only
+                // "ready" volumes have a usable PVC/PV to attach).
+                const firstReady = volumes.find((volume) => volume.status === 'ready');
+                if (firstReady) setStorageVolumeId(firstReady.id);
             })
             .catch((failure) => {
                 if (!cancelled) {

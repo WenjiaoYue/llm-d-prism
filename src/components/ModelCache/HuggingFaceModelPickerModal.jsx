@@ -88,11 +88,13 @@ export function HuggingFaceModelPickerModal({ onCancel, onSelect }) {
             return undefined;
         }
         const controller = new AbortController();
+        setDetail(null);
         setDetailLoading(true);
         setDetailError('');
         (async () => {
             try {
                 const payload = await getHuggingFaceModelDetail(selectedRepoId, { signal: controller.signal });
+                if (controller.signal.aborted) return;
                 setDetail(payload);
             } catch (failure) {
                 if (controller.signal.aborted) return;
@@ -105,7 +107,13 @@ export function HuggingFaceModelPickerModal({ onCancel, onSelect }) {
         return () => controller.abort();
     }, [selectedRepoId]);
 
-    const canConfirm = Boolean(selectedRepoId) && !detailLoading && !detailError;
+    // "Use this model" only needs the repo id itself, which is already known
+    // the instant a result row is clicked -- the right-hand README/tags panel
+    // is supplementary preview info, not a precondition. Detail (pipelineTag/
+    // tags) is included in the confirm payload opportunistically only if it
+    // has already loaded for this exact selection; otherwise it's omitted
+    // rather than blocking confirmation.
+    const canConfirm = Boolean(selectedRepoId);
 
     const emptyState = useMemo(() => {
         if (searching) return null;
@@ -128,12 +136,15 @@ export function HuggingFaceModelPickerModal({ onCancel, onSelect }) {
                     <Button
                         variant="sky"
                         disabled={!canConfirm}
-                        onClick={() => onSelect({
-                            repoId: selectedRepoId,
-                            revision: 'main',
-                            pipelineTag: detail?.pipelineTag || '',
-                            tags: detail?.tags || [],
-                        })}
+                        onClick={() => {
+                            const detailMatchesSelection = detail?.repoId === selectedRepoId;
+                            onSelect({
+                                repoId: selectedRepoId,
+                                revision: 'main',
+                                pipelineTag: detailMatchesSelection ? (detail.pipelineTag || '') : '',
+                                tags: detailMatchesSelection ? (detail.tags || []) : [],
+                            });
+                        }}
                     >
                         Use this model
                     </Button>
@@ -190,7 +201,7 @@ export function HuggingFaceModelPickerModal({ onCancel, onSelect }) {
                                 {detailError}
                             </p>
                         )}
-                        {selectedRepoId && detail && !detailLoading && !detailError && (
+                        {selectedRepoId && detail && detail.repoId === selectedRepoId && !detailLoading && !detailError && (
                             <div className="flex flex-col gap-3">
                                 <div>
                                     <div className="font-mono text-sm font-semibold text-slate-100">{detail.repoId}</div>

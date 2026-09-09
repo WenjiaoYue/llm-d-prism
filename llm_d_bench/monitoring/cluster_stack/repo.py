@@ -3,9 +3,16 @@
 The monitoring stack is managed by the upstream llm-d installer and dashboards,
 which Prism does not vendor. Prism resolves them from, in order:
 
-1. ``LLM_D_REPO_ROOT`` (an explicit, version-controlled checkout).
-2. A cached clone under ``~/.llm-d-bench/llm-d`` if one already exists.
-3. A fresh, shallow clone of the upstream ``main`` branch (downloaded lazily).
+1. The calling cluster's own pinned checkout -- ``llmDRepoPath`` on its cluster
+   record, populated by the Create Cluster wizard / Edit cluster's "llm-d
+   versions" step (see ``llm_d_bench.cluster.repo_downloads``). This ensures
+   the monitoring installer always runs against the exact llm-d version the
+   operator chose for that cluster, not some unrelated global checkout.
+2. ``LLM_D_REPO_ROOT`` (an explicit, version-controlled checkout), for
+   callers with no ``cluster_id`` (e.g. tests) or whose cluster has not
+   downloaded a pinned checkout yet.
+3. A cached clone under ``~/.llm-d-bench/llm-d`` if one already exists.
+4. A fresh, shallow clone of the upstream ``main`` branch (downloaded lazily).
 
 The download is performed once, memoized, and off the event loop so it does not
 block concurrent API requests.
@@ -56,6 +63,27 @@ def _repo_root_from_env() -> Path | None:
     if not value:
         return None
     return Path(value).expanduser().resolve()
+
+
+def _repo_root_from_cluster(cluster_id: str | None) -> Path | None:
+    """The cluster's own pinned llm-d checkout, if it has downloaded one.
+
+    Imported lazily to avoid a circular import: ``llm_d_bench.cluster``'s
+    package __init__ pulls in ``cluster/service.py``, which imports from
+    ``llm_d_bench.monitoring.cluster_stack`` (this module's parent package)
+    at module load time -- importing ``llm_d_bench.cluster.registry`` at the
+    top of this file would re-enter ``llm_d_bench.cluster``'s __init__ while
+    it's still mid-import.
+    """
+    if not cluster_id:
+        return None
+    from llm_d_bench.cluster.registry import get_cluster
+
+    cluster = get_cluster(cluster_id)
+    if cluster is None or not cluster.llm_d_repo_path:
+        return None
+    path = Path(cluster.llm_d_repo_path).expanduser().resolve()
+    return path if _is_repo(path) else None
 
 
 def _is_repo(path: Path) -> bool:
@@ -116,13 +144,20 @@ def _download(dest: Path) -> bool:
     return _clone_with_git(dest) or _download_tarball(dest)
 
 
-async def repo_root() -> Path | None:
+async def repo_root(cluster_id: str | None = None) -> Path | None:
     """Resolve the llm-d repository root, downloading the main branch if needed.
 
-    ``LLM_D_REPO_ROOT`` always wins. Otherwise a cached clone is reused, and a
-    missing clone triggers a one-time shallow download of ``main``. Failures are
-    retried at most every ``_RETRY_INTERVAL_SECONDS``.
+    A ``cluster_id`` whose cluster has already downloaded a pinned llm-d
+    checkout (via the Create Cluster wizard / Edit cluster's "llm-d versions"
+    step) always wins, so the monitoring installer runs against that exact
+    version. Otherwise ``LLM_D_REPO_ROOT`` wins; then a cached clone is
+    reused; a missing clone triggers a one-time shallow download of ``main``.
+    Failures are retried at most every ``_RETRY_INTERVAL_SECONDS``.
     """
+    cluster_root = _repo_root_from_cluster(cluster_id)
+    if cluster_root is not None:
+        return cluster_root
+
     env_root = _repo_root_from_env()
     if env_root is not None:
         return env_root

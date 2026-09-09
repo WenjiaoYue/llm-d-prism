@@ -300,19 +300,31 @@ export function CreateStorageVolumeModal({ clusters = [], defaultClusterId = '',
                 </div>
 
                 <div className="rounded-lg border border-slate-700/70 bg-slate-800/40 px-3 py-2.5">
-                    <Label htmlFor="storage-purpose">Purpose (optional)</Label>
-                    <Select
-                        id="storage-purpose"
-                        className="mt-1.5"
-                        value={purposes[0] || ''}
-                        onChange={(event) => setPurpose(event.target.value)}
-                        disabled={creating}
-                    >
-                        <option value="">None</option>
+                    <Label>Purpose (optional)</Label>
+                    <div className="mt-1.5 space-y-1.5">
+                        <label className="flex items-center gap-2 text-sm text-slate-200">
+                            <input
+                                type="radio"
+                                name="storage-purpose"
+                                checked={!purposes[0]}
+                                onChange={() => setPurpose('')}
+                                disabled={creating}
+                            />
+                            General
+                        </label>
                         {PURPOSE_OPTIONS.map((purpose) => (
-                            <option key={purpose} value={purpose} disabled={purpose === 'model-cache' && kind === 'dynamic-pvc'}>{purposeLabel(purpose)}</option>
+                            <label key={purpose} className="flex items-center gap-2 text-sm text-slate-200">
+                                <input
+                                    type="radio"
+                                    name="storage-purpose"
+                                    checked={purposes[0] === purpose}
+                                    onChange={() => setPurpose(purpose)}
+                                    disabled={creating || (purpose === 'model-cache' && kind === 'dynamic-pvc')}
+                                />
+                                {purposeLabel(purpose)}
+                            </label>
                         ))}
-                    </Select>
+                    </div>
                     <p className="mt-1.5 text-[11px] leading-relaxed text-slate-400">
                         Tag this volume so it appears as a candidate in matching workflows, e.g. Model Cache.
                     </p>
