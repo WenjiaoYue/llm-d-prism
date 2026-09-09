@@ -10,6 +10,7 @@ from pydantic import ValidationError
 
 from llm_d_bench.evaluate.models import BenchmarkPlan, BenchmarkSource
 from llm_d_bench.evaluate.router import (
+    _cluster_benchmark_runtime,
     _execution_accelerator_profile,
     _harness_proxy_override,
     _install_helm_proxy_wrapper,
@@ -105,6 +106,32 @@ def test_managed_benchmark_cache_is_source_specific(monkeypatch, tmp_path):
     second = _managed_benchmark_root("https://example.com/a.git", "v2")
     assert first != second
     assert first.parent == second.parent == tmp_path / "llmdbenchmark"
+
+
+def test_cluster_benchmark_runtime_uses_registered_checkout(monkeypatch, tmp_path):
+    checkout = tmp_path / "llm-d-benchmark"
+    checkout.mkdir()
+    monkeypatch.setattr(
+        evaluate_router,
+        "require_active_session",
+        lambda _session_id: SimpleNamespace(server_id="cluster-1"),
+    )
+    monkeypatch.setattr(
+        evaluate_router.cluster_registry,
+        "require_cluster",
+        lambda cluster_id: SimpleNamespace(
+            id=cluster_id,
+            name="test-cluster",
+            llm_d_benchmark_repo_path=str(checkout),
+            llm_d_benchmark_ref="v0.4.0",
+        ),
+    )
+
+    assert _cluster_benchmark_runtime("a" * 36) == {
+        "resolved_repository": str(checkout),
+        "ref": "v0.4.0",
+        "resolved_from": "cluster-registry",
+    }
 
 
 def test_helm_proxy_wrapper_scopes_proxy_to_helm(monkeypatch, tmp_path):

@@ -135,35 +135,9 @@ main span:has(> :only-child) + p.text-slate-600 {
   display: none;
 }
 
-/* Keep both Configuration entry paths visually prominent in the Evaluate
-   wizard. The existing-configuration picker follows the setup summary and
-   selected-configuration grid as the first details panel in this step. */
-.compact-evaluation-wizard main > div.min-w-0.space-y-6 > details:first-of-type {
-  border-color: rgb(34 211 238 / 0.55) !important;
-  background: linear-gradient(135deg, rgb(8 145 178 / 0.16), rgb(30 64 175 / 0.09)) !important;
-  box-shadow: 0 0 24px rgb(34 211 238 / 0.08);
-  transition: border-color 150ms ease, box-shadow 150ms ease, transform 150ms ease;
-}
-
-.compact-evaluation-wizard main > div.min-w-0.space-y-6 > details:first-of-type:hover {
-  border-color: rgb(103 232 249 / 0.8) !important;
-  box-shadow: 0 8px 30px rgb(34 211 238 / 0.14);
-  transform: translateY(-2px);
-}
-
-.compact-evaluation-wizard main > div.min-w-0.space-y-6 > details:first-of-type > summary {
-  min-height: 4.5rem;
-  border-radius: 0.75rem;
-  outline: none;
-}
-
-.compact-evaluation-wizard main > div.min-w-0.space-y-6 > details:first-of-type > summary:focus-visible {
-  box-shadow: 0 0 0 2px rgb(103 232 249);
-}
-
-.compact-evaluation-wizard main > div.min-w-0.space-y-6 > details:first-of-type > summary h3 {
-  font-size: 0.875rem;
-  color: rgb(207 250 254);
+.compact-evaluation-wizard .configuration-saved-panel > summary:focus-visible {
+  outline: 2px solid rgb(34 211 238 / 0.65);
+  outline-offset: -2px;
 }
 
 @source "./**/*.{js,jsx}";

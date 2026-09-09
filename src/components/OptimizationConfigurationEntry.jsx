@@ -2,6 +2,7 @@ import { useEffect } from 'react';
 import { X } from 'lucide-react';
 import OptimizationConfiguration from './OptimizationConfiguration';
 import { readEvaluationIntent } from '../features/evaluation/transfer';
+import { loadCluster } from './OptimizationWorkspace/clusterBackend';
 import { startLocalDeployment } from './OptimizationWorkspace/remoteDeployBackend';
 
 export default function OptimizationConfigurationEntry({ onNavigate }) {
@@ -13,10 +14,20 @@ export default function OptimizationConfigurationEntry({ onNavigate }) {
     const deployPublishedConfigurations = async ({ artifacts }) => {
         const configurations = (artifacts || []).map((artifact) => artifact.deployable_configuration).filter(Boolean);
         if (!configurations.length) throw new Error('No deployable configurations were generated');
+        const clusterId = sessionStorage.getItem('prism_cluster_server_id') || intent?.cluster_id;
+        if (!clusterId) throw new Error('Select a cluster before deploying');
+        const cluster = await loadCluster(clusterId);
+        if (!cluster.llmDRepoPath) {
+            throw new Error(`Cluster "${cluster.name || clusterId}" has no downloaded llm-d source. Configure and download its Software Versions before deploying.`);
+        }
         await startLocalDeployment(configurations, {
             cluster_session_id: sessionStorage.getItem('prism_cluster_session_id') || undefined,
-            cluster_server_id: sessionStorage.getItem('prism_cluster_server_id') || intent?.cluster_id || undefined,
-            deployment_source: { kind: 'model-market-advanced' },
+            cluster_server_id: clusterId,
+            deployment_source: {
+                kind: 'model-market-advanced',
+                resolved_repository: cluster.llmDRepoPath,
+                ref: cluster.llmDRef || undefined,
+            },
             deployment_name: intent?.deployment_name,
             description: intent?.deployment_description,
             model_market: { deployment_name: intent?.deployment_name },

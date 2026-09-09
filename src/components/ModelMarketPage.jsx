@@ -242,7 +242,7 @@ export default function ModelMarketPage({ onNavigate }) {
                     storage_volume_id: storageVolumeId,
                 },
             });
-            onNavigate('optimization-explore');
+            onNavigate('optimization-evaluate-new');
             return;
         }
         if (mode === 'agentic') {
@@ -321,7 +321,7 @@ export default function ModelMarketPage({ onNavigate }) {
                     </div>
                     {!selected.vllmSupported && <p role="alert" className="mt-5 text-sm text-amber-300">{selected.type} requires the {selected.runtime} runtime. Raw vLLM Standard deployment is unavailable until this provider is added.</p>}
                     {topologyError && <p role="alert" className="mt-5 text-sm text-amber-300">{topologyError} Modify replicas before creating this deployment.</p>}
-                    <fieldset className="mt-6"><legend className="text-sm text-slate-300">Mode</legend><div className="mt-2 grid gap-2 md:grid-cols-3">{[['standard', 'Standard', 'Raw vLLM baseline'], ['advanced', 'Advanced', 'Evaluate configuration'], ['agentic', 'Agentic', 'SLA-driven planning']].map(([value, label, description]) => <button key={value} type="button" disabled={value === 'agentic'} onClick={() => setMode(value)} className={`rounded-lg border p-3 text-left disabled:cursor-not-allowed disabled:opacity-45 ${mode === value ? 'border-cyan-400 bg-cyan-400/10' : 'border-slate-700 bg-slate-950'}`}><span className="block text-sm font-medium text-white">{label}</span><span className="mt-1 block text-xs text-slate-500">{value === 'agentic' ? 'Coming soon' : description}</span></button>)}</div></fieldset>
+                    <fieldset className="mt-6"><legend className="text-sm text-slate-300">Mode</legend><div className="mt-2 grid gap-2 md:grid-cols-3">{[['standard', 'Standard', 'Raw vLLM baseline'], ['advanced', 'Advanced', 'Custom configuration, deploy only'], ['agentic', 'Agentic', 'SLA-driven planning']].map(([value, label, description]) => <button key={value} type="button" disabled={value === 'agentic'} onClick={() => setMode(value)} className={`rounded-lg border p-3 text-left disabled:cursor-not-allowed disabled:opacity-45 ${mode === value ? 'border-cyan-400 bg-cyan-400/10' : 'border-slate-700 bg-slate-950'}`}><span className="block text-sm font-medium text-white">{label}</span><span className="mt-1 block text-xs text-slate-500">{value === 'agentic' ? 'Coming soon' : description}</span></button>)}</div></fieldset>
                     {error && <p role="alert" className="mt-5 text-sm text-rose-300">{error}</p>}
                     <div className="mt-7 flex justify-end"><Button type="submit" disabled={!cluster || (requiresModelCache && (!storageVolumeId || !cacheReady || cacheCheckLoading)) || !deployName || submitting || topologyError || (mode === 'standard' && !selected.vllmSupported)}><Rocket size={16} aria-hidden="true" />{submitting ? 'Creating deployment...' : mode === 'advanced' ? 'Configure deployment' : 'Create deployment'}</Button></div>
                 </form>

@@ -14,6 +14,7 @@ import {
     X,
 } from "lucide-react";
 import { loadConfigurationArtifacts } from "./OptimizationWorkspace/configurationBackend";
+import { loadCluster } from "./OptimizationWorkspace/clusterBackend";
 import { getDeploymentExecutions } from "./OptimizationWorkspace/remoteDeployBackend";
 import { TERMINAL_EVALUATION_STATUSES, evaluationStatusLabel, evaluationStatusTone } from "../features/evaluation/domain";
 import { clearEvaluationIntent, readEvaluationArtifact, readEvaluationIntent, readEvaluationPlans, storeEvaluationArtifact, storeEvaluationIntent } from "../features/evaluation/transfer";
@@ -398,9 +399,7 @@ export default function OptimizationEvaluateWorkspaceV2({ onNavigate }) {
     const [pendingIntent] = useState(() => readEvaluationIntent());
     const [name, setName] = useState(pendingIntent?.name || "Evaluation");
     const [runtime, setRuntime] = useState(pendingIntent?.runtime || defaultRuntime);
-    const [benchmarkDefaults, setBenchmarkDefaults] = useState(null);
-    const [benchmarkSourceMode, setBenchmarkSourceMode] = useState(pendingIntent?.benchmark_source ? "custom" : "default");
-    const [benchmarkSource, setBenchmarkSource] = useState(pendingIntent?.benchmark_source || { repository: "", revision: "" });
+    const [clusterRecord, setClusterRecord] = useState(null);
     const [prefilledCount] = useState(() => {
         const plans = readEvaluationPlans();
         return Array.isArray(plans) ? plans.length : 0;
@@ -488,7 +487,6 @@ export default function OptimizationEvaluateWorkspaceV2({ onNavigate }) {
                     workload: benchParams.workload,
                     parallelism: Number(benchParams.parallelism),
                     ...(benchParams.accelerator_profile ? { accelerator_profile: benchParams.accelerator_profile } : {}),
-                    ...(benchmarkSourceMode === "custom" ? { benchmark_source: benchmarkSource } : {}),
                 }),
             });
             setBenchNotice(`Benchmark ${benchmark.id} started against the selected deployment.`);
@@ -510,17 +508,13 @@ export default function OptimizationEvaluateWorkspaceV2({ onNavigate }) {
             loadBenchmarkRuns(),
             loadReadyDeployments(),
             loadSavedArtifacts(),
-            api("/api/v1/evaluate/benchmark-defaults").then((defaults) => {
-                setBenchmarkDefaults(defaults);
-                setBenchmarkSource((current) => ({
-                    repository: current.repository || defaults.repository || "",
-                    revision: current.revision || defaults.revision || "",
-                }));
-            }),
             sessionId
                 ? api(
                       `/api/cluster-overview/sessions/${encodeURIComponent(sessionId)}`,
-                  ).then(setSession)
+                  ).then(async (nextSession) => {
+                      setSession(nextSession);
+                      setClusterRecord(await loadCluster(nextSession.serverId));
+                  })
                 : Promise.resolve(),
         ]).catch((nextError) => setError(nextError.message));
     }, [sessionId]);
@@ -552,7 +546,6 @@ export default function OptimizationEvaluateWorkspaceV2({ onNavigate }) {
                     return_target: "optimization-evaluate",
                     name,
                     runtime,
-                    benchmark_source: benchmarkSourceMode === "custom" ? benchmarkSource : null,
                     workloads,
                     created_at: new Date().toISOString(),
                 });
@@ -565,7 +558,6 @@ export default function OptimizationEvaluateWorkspaceV2({ onNavigate }) {
                     name,
                     cluster_session_id: session.id,
                     runtime,
-                    ...(benchmarkSourceMode === "custom" ? { benchmark_source: benchmarkSource } : {}),
                     benchmark_plans: workloads.map((workload) => ({
                         id: workload.id,
                         configuration_artifact_id: workload.configuration_artifact_id || configurationArtifact?.artifact_id,
@@ -582,7 +574,6 @@ export default function OptimizationEvaluateWorkspaceV2({ onNavigate }) {
                 storeEvaluationIntent({
                     name,
                     runtime,
-                    benchmark_source: benchmarkSourceMode === "custom" ? benchmarkSource : null,
                     workloads,
                 });
                 onNavigate(nextError.details.action?.target || "optimization-explore");
@@ -638,7 +629,6 @@ export default function OptimizationEvaluateWorkspaceV2({ onNavigate }) {
                     storeEvaluationIntent({
                         name,
                         runtime,
-                        benchmark_source: benchmarkSourceMode === "custom" ? benchmarkSource : null,
                         workloads,
                     });
                     onNavigate("optimization-explore");
@@ -805,28 +795,10 @@ export default function OptimizationEvaluateWorkspaceV2({ onNavigate }) {
                     </section>
                     <section className="border border-slate-800 bg-slate-950/40 p-4">
                         <h2 className="text-sm font-semibold">llm-d-benchmark runtime</h2>
-                        <p className="mt-1 text-[10px] text-slate-500">Choose the backend-managed default, or test with a specific repository and version. Overrides are recorded with this evaluation.</p>
-                        <div className="mt-3 grid gap-3 md:grid-cols-2">
-                            <label className="text-xs text-slate-400 md:col-span-2">
-                                Source
-                                <select className={inputClass} value={benchmarkSourceMode} onChange={(event) => setBenchmarkSourceMode(event.target.value)}>
-                                    <option value="default">Backend default{benchmarkDefaults?.localRuntimeConfigured ? " (configured local runtime)" : ""}</option>
-                                    <option value="custom">Custom repository and version</option>
-                                </select>
-                            </label>
-                            {benchmarkSourceMode === "default" ? <div className="md:col-span-2 border border-slate-800 bg-slate-900/30 p-3 text-[11px] text-slate-400">
-                                <p><span className="text-slate-500">Repository:</span> {benchmarkDefaults?.repository || "Loading…"}</p>
-                                <p className="mt-1 break-all"><span className="text-slate-500">Version:</span> {benchmarkDefaults?.revision || "Loading…"}</p>
-                            </div> : <>
-                                <label className="text-xs text-slate-400">
-                                    Repository URL
-                                    <input className={inputClass} value={benchmarkSource.repository} placeholder="https://github.com/llm-d/llm-d-benchmark.git" onChange={(event) => setBenchmarkSource({ ...benchmarkSource, repository: event.target.value })} />
-                                </label>
-                                <label className="text-xs text-slate-400">
-                                    Version (commit, tag, or branch)
-                                    <input className={inputClass} value={benchmarkSource.revision} placeholder="commit, tag, or branch" onChange={(event) => setBenchmarkSource({ ...benchmarkSource, revision: event.target.value })} />
-                                </label>
-                            </>}
+                        <p className="mt-1 text-[10px] text-slate-500">Resolved from the connected cluster's Software Versions record.</p>
+                        <div className="mt-3 border border-slate-800 bg-slate-900/30 p-3 text-[11px] text-slate-400">
+                            <p><span className="text-slate-500">Local path:</span> {clusterRecord?.llmDBenchmarkRepoPath || "Not downloaded"}</p>
+                            <p className="mt-1 break-all"><span className="text-slate-500">Version:</span> {clusterRecord?.llmDBenchmarkRef || "Not configured"}</p>
                         </div>
                     </section>
                     <div className="flex justify-between">

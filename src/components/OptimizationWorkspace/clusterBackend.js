@@ -14,6 +14,13 @@ export function loadClusters() {
     return clusterRequest('/api/cluster/clusters');
 }
 
+export async function loadCluster(clusterId) {
+    const payload = await loadClusters();
+    const cluster = (payload?.items || []).find((item) => item.id === clusterId);
+    if (!cluster) throw new Error(`Cluster ${clusterId} was not found`);
+    return cluster;
+}
+
 export function selectCluster(clusterId) {
     const query = new URLSearchParams({ clusterId });
     return clusterRequest(`/api/cluster/session?${query.toString()}`);

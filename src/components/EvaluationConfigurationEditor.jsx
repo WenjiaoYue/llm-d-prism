@@ -29,7 +29,15 @@ function ParameterEditor({ textarea }) {
 export default function EvaluationConfigurationEditor({ onEditSetup, busy, ...props }) {
     const context = props.sharedContext;
     const editorRef = useRef(null);
+    const nextActionRef = useRef(null);
     const [controls, setControls] = useState({});
+
+    useEffect(() => {
+        if (!controls.generatedYaml) return;
+        window.requestAnimationFrame(() => window.requestAnimationFrame(() => {
+            nextActionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+        }));
+    }, [controls.generatedYaml]);
 
     useEffect(() => {
         const updateControls = () => {
@@ -53,7 +61,14 @@ export default function EvaluationConfigurationEditor({ onEditSetup, busy, ...pr
                 if (help) help.classList.add('hidden');
             }
             setControls((current) => {
-                const next = { replicas: findInput('Replica variants'), tp: findInput('TP variants'), prefillReplicas: findInput('Prefill replica variants'), prefillTp: findInput('Prefill TP variants'), textarea };
+                const next = {
+                    replicas: findInput('Replica variants'),
+                    tp: findInput('TP variants'),
+                    prefillReplicas: findInput('Prefill replica variants'),
+                    prefillTp: findInput('Prefill TP variants'),
+                    textarea,
+                    generatedYaml: root.querySelector('textarea[aria-label="Generated YAML"]'),
+                };
                 return Object.keys(next).every((key) => current[key] === next[key]) ? current : next;
             });
         };
@@ -65,21 +80,22 @@ export default function EvaluationConfigurationEditor({ onEditSetup, busy, ...pr
 
     return (
         <div className="space-y-3">
-            <button type="button" disabled={busy} onClick={props.onCancel} className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 px-3 py-2 text-xs text-slate-300 hover:border-cyan-500/40 hover:text-cyan-200"><ArrowLeft className="h-3.5 w-3.5" />Back to configurations</button>
+            {props.onCancel && <button type="button" disabled={busy} onClick={props.onCancel} className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 px-3 py-2 text-xs text-slate-300 hover:border-cyan-500/40 hover:text-cyan-200"><ArrowLeft className="h-3.5 w-3.5" />Back to configurations</button>}
             <div className="flex flex-wrap items-center gap-x-5 gap-y-2 rounded-xl border border-slate-800 bg-slate-950/45 px-4 py-3 text-xs">
                 <span><span className="text-slate-500">Model:</span> {context.model}</span>
                 <span><span className="text-slate-500">Cluster:</span> {context.cluster.name || context.cluster.id}</span>
                 <span><span className="text-slate-500">Runtime:</span> {context.modelServer}</span>
                 <span className="min-w-0 break-all"><span className="text-slate-500">Image:</span> {context.image}</span>
-                <button type="button" disabled={busy} onClick={onEditSetup} title="Edit setup" aria-label="Edit setup" className="ml-auto inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-cyan-300 hover:bg-cyan-500/10 hover:text-cyan-200"><Pencil className="h-3.5 w-3.5" /></button>
+                {onEditSetup && <button type="button" disabled={busy} onClick={onEditSetup} title="Edit setup" aria-label="Edit setup" className="ml-auto inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-cyan-300 hover:bg-cyan-500/10 hover:text-cyan-200"><Pencil className="h-3.5 w-3.5" /></button>}
             </div>
             <div ref={editorRef} data-evaluation-configuration-editor className="evaluation-configuration-editor">
                 <OptimizationConfiguration {...props} embedded />
-                {controls.replicas && <SweepAssist input={controls.replicas} presets={['1', '1,2', '1,2,3']} description="Serving pod counts. Choose one preset or type comma-separated positive integers." />}
-                {controls.tp && <SweepAssist input={controls.tp} presets={['1', '1,2', '1,2,4']} description="Accelerators per pod. Replica and TP selections are combined automatically." />}
-                {controls.prefillReplicas && <SweepAssist input={controls.prefillReplicas} presets={['1', '1,2', '1,2,3']} description="Prefill pod counts to compare." />}
+                {!props.singleConfiguration && controls.replicas && <SweepAssist input={controls.replicas} presets={['1', '1,2', '1,2,3']} description="Serving pod counts. Choose one preset or type comma-separated positive integers." />}
+                {!props.singleConfiguration && controls.tp && <SweepAssist input={controls.tp} presets={['1', '1,2', '1,2,4']} description="Accelerators per pod. Replica and TP selections are combined automatically." />}
+                {!props.singleConfiguration && controls.prefillReplicas && <SweepAssist input={controls.prefillReplicas} presets={['1', '1,2', '1,2,3']} description="Prefill pod counts to compare." />}
                 {controls.textarea && <ParameterEditor textarea={controls.textarea} />}
             </div>
+            <div ref={nextActionRef} aria-hidden="true" className="h-px" />
         </div>
     );
 }

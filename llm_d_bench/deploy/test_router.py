@@ -368,6 +368,32 @@ async def test_deployment_run_scheduling_is_idempotent():
     await manager._run_tasks["run-1"]
 
 
+def test_cluster_deployment_source_uses_registered_checkout(monkeypatch, tmp_path):
+    from llm_d_bench.deploy import application
+
+    checkout = tmp_path / "llm-d"
+    (checkout / "guides").mkdir(parents=True)
+    monkeypatch.setattr(
+        application.cluster_registry,
+        "require_cluster",
+        lambda cluster_id: SimpleNamespace(
+            id=cluster_id, name="test-cluster", llm_d_repo_path=str(checkout), llm_d_ref="v1.2.3"
+        ),
+    )
+
+    source = application.cluster_deployment_source(
+        SimpleNamespace(server_id="cluster-1"),
+        {"kind": "evaluation", "repository": "https://example.com/ignored.git", "branch": "main"},
+    )
+
+    assert source == {
+        "kind": "evaluation",
+        "resolved_repository": str(checkout),
+        "ref": "v1.2.3",
+        "resolved_from": "cluster-registry",
+    }
+
+
 def _execution(execution_id: str, status: DeploymentStatus, metadata=None):
     return SimpleNamespace(
         execution_id=execution_id,

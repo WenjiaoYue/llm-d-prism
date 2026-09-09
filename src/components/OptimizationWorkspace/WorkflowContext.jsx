@@ -24,6 +24,7 @@ import {
 } from './mockBackend';
 import { checkAicSupport, searchAicCandidates } from './candidateBackend';
 import { renderConfiguration, resolveConfigurations, saveConfiguration } from './configurationBackend';
+import { loadCluster } from './clusterBackend';
 import { loadGuideCatalog, planGuideDeployment } from './guidePlanningBackend';
 import {
     deployRemote, getLocalDeploymentRun, getLocalEvaluationRun, getRemoteDeploymentStatus, getRemoteDeploymentLogs, searchLocalDeploymentRuns, startLocalDeployment, startLocalEvaluation, teardownRemoteDeployment,
@@ -31,7 +32,7 @@ import {
 import { STAGES, WorkflowContext } from './workflowStore';
 
 const STORAGE_KEY = 'prism_deploy_workflow_v5';
-const DEPLOYMENT_ENVIRONMENT_DEFAULTS_VERSION = 2;
+const DEPLOYMENT_ENVIRONMENT_DEFAULTS_VERSION = 3;
 
 function canonicalJson(value) {
     if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
@@ -123,7 +124,7 @@ const DEFAULT_REMOTE_TARGET = {
 };
 
 const DEFAULT_DEPLOYMENT_ENVIRONMENT = {
-    repository: '/root/wenxin/llm-d', branch: 'tpc-llmdbench',
+    repository: '', branch: '',
     httpProxy: 'http://proxy.ims.intel.com:911', httpsProxy: 'http://proxy.ims.intel.com:911',
     noProxy: 'intel.com,.intel.com,localhost,127.0.0.1', modelSource: 'download', mountPath: '', mountModelName: '', storageVolumeId: '',
     imageMode: 'use-upstream-image', upstreamImage: 'ghcr.io/llm-d/llm-d-xpu:v0.9.0', buildSourceUrl: '', targetImageName: '',
@@ -320,13 +321,32 @@ export function WorkflowProvider({ children }) {
             if (cancelled) return;
             const defaults = config.deploymentDefaults || {};
             setDeploymentEnvironment((current) => Object.fromEntries(Object.entries({ ...current, ...defaults })
-                .map(([field, value]) => [
-                    field,
-                    persisted.deploymentEnvironmentDefaultsVersion === DEPLOYMENT_ENVIRONMENT_DEFAULTS_VERSION
-                        || !value ? current[field] : value,
-                ])));
+                .map(([field, value]) => {
+                    const keepCurrent = ['repository', 'branch'].includes(field)
+                        || persisted.deploymentEnvironmentDefaultsVersion === DEPLOYMENT_ENVIRONMENT_DEFAULTS_VERSION
+                        || !value;
+                    return [field, keepCurrent ? current[field] : value];
+                })));
         }).catch(() => {
             // Keep built-in defaults when the general configuration service is unavailable.
+        });
+        return () => { cancelled = true; };
+    }, []);
+
+    useEffect(() => {
+        const clusterId = sessionStorage.getItem('prism_cluster_server_id');
+        if (!clusterId) return undefined;
+        let cancelled = false;
+        loadCluster(clusterId).then((cluster) => {
+            if (cancelled) return;
+            setDeploymentEnvironment((current) => ({
+                ...current,
+                repository: cluster.llmDRepoPath || '',
+                branch: cluster.llmDRef || '',
+            }));
+        }).catch(() => {
+            // Deployment performs the authoritative lookup and reports a useful
+            // error if this cluster has no downloaded source checkout.
         });
         return () => { cancelled = true; };
     }, []);
@@ -708,8 +728,14 @@ export function WorkflowProvider({ children }) {
             if (plans.some((configuration) => !configuration.guide.trim() || !configuration.model.trim() || !Number.isInteger(configuration.replicas) || configuration.replicas < 1 || !Number.isInteger(configuration.tensorParallelSize) || configuration.tensorParallelSize < 1)) {
                 throw new Error('Every configuration requires a guide, model, replicas, and TP greater than zero');
             }
-            if (!deploymentEnvironment.repository || !deploymentEnvironment.branch || !deploymentEnvironment.httpProxy || !deploymentEnvironment.httpsProxy || !deploymentEnvironment.noProxy) {
-                throw new Error('Deployment source and model runtime environment are required');
+            const clusterId = sessionStorage.getItem('prism_cluster_server_id');
+            if (!clusterId) throw new Error('Select a cluster before deployment');
+            const sourceCluster = await loadCluster(clusterId);
+            if (!sourceCluster.llmDRepoPath) {
+                throw new Error(`Cluster "${sourceCluster.name || clusterId}" has no downloaded llm-d source. Configure and download its Software Versions before deploying.`);
+            }
+            if (!deploymentEnvironment.httpProxy || !deploymentEnvironment.httpsProxy || !deploymentEnvironment.noProxy) {
+                throw new Error('Model runtime environment is required');
             }
             const useMountedModel = Boolean(
                 !deploymentEnvironment.storageVolumeId && deploymentEnvironment.mountPath && deploymentEnvironment.mountModelName
@@ -760,10 +786,17 @@ export function WorkflowProvider({ children }) {
                 };
             });
             const run = await startLocalDeployment(configurations, {
-                deployment_source: deploymentEnvironment,
+                deployment_source: {
+                    ...deploymentEnvironment,
+                    repository: sourceCluster.llmDRepoPath,
+                    branch: sourceCluster.llmDRef || '',
+                    resolved_repository: sourceCluster.llmDRepoPath,
+                    benchmark_repository: sourceCluster.llmDBenchmarkRepoPath || undefined,
+                    benchmark_ref: sourceCluster.llmDBenchmarkRef || undefined,
+                },
                 cluster_node: remoteTarget.nodeSelection,
                 cluster_session_id: sessionStorage.getItem('prism_cluster_session_id') || undefined,
-                cluster_server_id: sessionStorage.getItem('prism_cluster_server_id') || undefined,
+                cluster_server_id: clusterId,
             });
             setLocalDeploymentRun(run);
             setStep('deployment', 'done');

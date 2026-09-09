@@ -874,10 +874,10 @@ function StageBody({ stageId, ctx }) {
                             setTarget={setRemoteTarget}
                         />
                         <div className="mt-4 border-t border-slate-800 pt-4">
-                            <Label>Working directory</Label>
+                            <Label>Cluster software checkout</Label>
                             <div className="mt-1 grid grid-cols-1 gap-3 md:grid-cols-2">
-                                <div><Label>Repository path or GitHub URL</Label><Input value={deploymentEnvironment.repository} placeholder="/workspace/llm-d or https://github.com/llm-d/llm-d.git" onChange={(event) => setDeploymentEnvironment({ ...deploymentEnvironment, repository: event.target.value.trim() })} /></div>
-                                <div><Label>Branch</Label><Input value={deploymentEnvironment.branch} placeholder="main" onChange={(event) => setDeploymentEnvironment({ ...deploymentEnvironment, branch: event.target.value.trim() })} /></div>
+                                <div><Label>llm-d path</Label><Input value={deploymentEnvironment.repository} placeholder="Download llm-d in Cluster settings" readOnly /></div>
+                                <div><Label>Version</Label><Input value={deploymentEnvironment.branch} placeholder="Configured by cluster" readOnly /></div>
                             </div>
                         </div>
                     </div>

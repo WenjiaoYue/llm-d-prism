@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from llm_d_bench.cluster import deployment_runtime_overrides, require_active_session
+from llm_d_bench.cluster import registry as cluster_registry
 from llm_d_bench.deploy.contracts import DeploymentRunCreateRequest
 from llm_d_bench.deploy.contracts import DeploymentCaseStatus, DeploymentRunStatus
 from llm_d_bench.deploy.plan_service import DeploymentPlanService
@@ -14,9 +15,33 @@ from llm_d_bench.deploy.run_store import JsonDeploymentRunStore
 from llm_d_bench.deploy.runtime.composition import (
     RuntimeConfigurationError,
     build_deployment_service_from_environment,
-    resolve_deployment_source,
 )
 from llm_d_bench.deploy.worker import DeploymentRunWorker
+
+
+def cluster_deployment_source(session, requested: dict | None = None) -> dict:
+    """Return the llm-d checkout registered for the session's cluster."""
+    cluster = cluster_registry.require_cluster(session.server_id)
+    if not cluster.llm_d_repo_path:
+        raise ValueError(
+            f'Cluster "{cluster.name or cluster.id}" has no downloaded llm-d source. '
+            "Configure and download its Software Versions before deploying."
+        )
+    checkout = Path(cluster.llm_d_repo_path).expanduser().resolve()
+    if not checkout.is_dir() or not (checkout / "guides").is_dir():
+        raise ValueError(
+            f'Cluster "{cluster.name or cluster.id}" llm-d source path is unavailable: {checkout}. '
+            "Download its Software Versions again before deploying."
+        )
+    source = dict(requested or {})
+    source.update(
+        resolved_repository=str(checkout),
+        ref=cluster.llm_d_ref,
+        resolved_from="cluster-registry",
+    )
+    source.pop("repository", None)
+    source.pop("branch", None)
+    return source
 
 
 class DeploymentRunManager:
@@ -53,6 +78,7 @@ class DeploymentRunManager:
 
     async def start_run(self, request: DeploymentRunCreateRequest):
         session_id = request.provenance.get("cluster_session_id")
+        session = None
         if session_id:
             session = require_active_session(session_id)
             requested_server_id = request.provenance.get("cluster_server_id")
@@ -69,12 +95,15 @@ class DeploymentRunManager:
                     raise ValueError(
                         "saved YAML belongs to a different cluster; select its original cluster before deploying"
                     )
-        elif any(configuration.format == "manifest" for configuration in request.configurations):
-            raise ValueError("manifest deployment requires an explicit active cluster session")
+        else:
+            raise ValueError("deployment requires an explicit active cluster session")
         deployment_source = request.provenance.get("deployment_source")
         if deployment_source is not None and not isinstance(deployment_source, dict):
             raise ValueError("provenance.deployment_source must be an object")
-        request.provenance["deployment_source"] = resolve_deployment_source(deployment_source)
+        # A connected cluster is the authority for the llm-d checkout used by
+        # every deployment path. Do not clone a second copy from an artifact's
+        # guide_source or reconstruct a cache path.
+        request.provenance["deployment_source"] = cluster_deployment_source(session, deployment_source)
         run = DeploymentPlanService(self.store).create_run(request)
         worker = self._worker(run)
         self._run_workers[run.id] = worker

@@ -21,9 +21,10 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field, model_validator
 
-from llm_d_bench.cluster import deployment_runtime_overrides, sessions
+from llm_d_bench.cluster import deployment_runtime_overrides, require_active_session, sessions
+from llm_d_bench.cluster import registry as cluster_registry
 from llm_d_bench.configuration.service import get_configuration_artifact
-from llm_d_bench.deploy.application import deployment_run_manager
+from llm_d_bench.deploy.application import cluster_deployment_source, deployment_run_manager
 from llm_d_bench.deploy.contracts import DeployableConfiguration, DeploymentRunCreateRequest, DeploymentStatus, RuntimeBinding
 from llm_d_bench.deploy.capabilities import provider_supports
 from llm_d_bench.deploy.usage import register_usage_probe
@@ -87,6 +88,28 @@ _DEFAULT_CONCURRENCY_STAGES = (
     ConcurrencyStage(concurrency=32, num_requests=96),
     ConcurrencyStage(concurrency=64, num_requests=192),
 )
+
+
+def _cluster_benchmark_runtime(session_id: str) -> dict[str, str]:
+    """Resolve llm-d-benchmark only from the connected cluster record."""
+    session = require_active_session(session_id)
+    cluster = cluster_registry.require_cluster(session.server_id)
+    if not cluster.llm_d_benchmark_repo_path:
+        raise ValueError(
+            f'Cluster "{cluster.name or cluster.id}" has no downloaded llm-d-benchmark source. '
+            "Configure and download its Software Versions before benchmarking."
+        )
+    checkout = Path(cluster.llm_d_benchmark_repo_path).expanduser().resolve()
+    if not checkout.is_dir():
+        raise ValueError(
+            f'Cluster "{cluster.name or cluster.id}" llm-d-benchmark source path is unavailable: {checkout}. '
+            "Download its Software Versions again before benchmarking."
+        )
+    return {
+        "resolved_repository": str(checkout),
+        "ref": cluster.llm_d_benchmark_ref or "",
+        "resolved_from": "cluster-registry",
+    }
 
 
 def _validate_evaluation_capacity(configuration: DeployableConfiguration) -> None:
@@ -948,25 +971,6 @@ def _apply_diagnosis(record: dict) -> bool:
     return changed
 
 
-def _deployment_source(case: dict) -> dict:
-    configuration = _embedded_configuration(case)
-    if configuration is None:
-        artifact = get_configuration_artifact(case.get("configuration_artifact_id", ""))
-        configuration = artifact.deployable_configuration if artifact is not None else None
-    if configuration is None:
-        return {}
-    guide_source = configuration.provenance.get("guide_source")
-    if not isinstance(guide_source, dict):
-        return {}
-    repository = str(guide_source.get("repository") or "").strip()
-    if repository and "://" not in repository and repository.count("/") == 1:
-        repository = f"https://github.com/{repository}"
-    return {
-        "repository": repository,
-        "branch": guide_source.get("ref") or guide_source.get("branch") or "main",
-    }
-
-
 def _ready_deployment_case(workflow_id: str, evaluation_case: dict):
     candidate_run_ids = []
     for run in sorted(_store.list_runs(), key=lambda item: item.created_at, reverse=True):
@@ -1562,9 +1566,9 @@ async def _execute_evaluation(workflow_id: str) -> None:
                         runtime_binding=_runtime_binding(workflow),
                         provenance={
                             "cluster_session_id": workflow["cluster_session_id"],
-                            "deployment_source": _deployment_source(case) or {
-                                "resolved_repository": workflow.get("source", {}).get("resolved_root")
-                            },
+                            # DeploymentRunManager resolves the actual checkout
+                            # from this session's durable cluster record.
+                            "deployment_source": {"kind": "evaluation-cluster-source"},
                             "evaluate_workflow": True,
                             "preserve_deployment": bool(case.get("preserve_deployment")),
                         },
@@ -2170,6 +2174,16 @@ def _install_benchmark(root: Path, repository: str, revision: str) -> None:
 
 
 async def _prepare_benchmark_runtime(source: dict | None = None) -> tuple[str, Path]:
+    resolved_repository = str((source or {}).get("resolved_repository") or "").strip()
+    if resolved_repository:
+        root = Path(resolved_repository).expanduser().resolve()
+        if not root.is_dir():
+            raise ValueError(f"cluster llm-d-benchmark source path is unavailable: {root}")
+        if not _benchmark_ready(root):
+            async with _benchmark_install_lock:
+                if not _benchmark_ready(root):
+                    await asyncio.to_thread(_install_benchmark_checkout, root)
+        return str(root / ".venv" / "bin" / "llmdbenchmark"), root
     repository = str((source or {}).get("repository") or _BENCHMARK_REPOSITORY)
     revision = str((source or {}).get("revision") or _BENCHMARK_REVISION)
     allow_configured = source is None
@@ -2183,6 +2197,38 @@ async def _prepare_benchmark_runtime(source: dict | None = None) -> tuple[str, P
         if not _benchmark_ready(root):
             await asyncio.to_thread(_install_benchmark, root, repository, revision)
         return str(root / ".venv" / "bin" / "llmdbenchmark"), root
+
+
+def _install_benchmark_checkout(root: Path) -> None:
+    """Install the CLI in the cluster-owned checkout without cloning another source tree."""
+    lock_path = root.parent / f".{root.name}.install.lock"
+    with lock_path.open("w", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if _benchmark_ready(root):
+            return
+        venv = root / ".venv"
+        shutil.rmtree(venv, ignore_errors=True)
+        subprocess.run([sys.executable, "-m", "venv", str(venv)], timeout=120, check=True)
+        install = subprocess.run(
+            [
+                str(venv / "bin" / "python"), "-m", "pip", "install",
+                "-e", str(root), _BENCHMARK_PLANNER,
+            ],
+            capture_output=True, text=True, timeout=1800, check=False,
+        )
+        if install.returncode:
+            shutil.rmtree(venv, ignore_errors=True)
+            raise RuntimeError(install.stderr.strip()[-2000:] or "benchmark dependency installation failed")
+        verify = subprocess.run(
+            [
+                str(venv / "bin" / "python"), "-c",
+                "import llmdbenchmark; from planner.capacity_planner import model_memory_req",
+            ],
+            capture_output=True, text=True, timeout=120, check=False,
+        )
+        if verify.returncode:
+            shutil.rmtree(venv, ignore_errors=True)
+            raise RuntimeError(verify.stderr.strip()[-2000:] or "benchmark dependency verification failed")
 
 
 def _harness_proxy_environment(run: dict) -> dict[str, str]:
@@ -2477,7 +2523,7 @@ async def _execute(run_id: str) -> None:
         # local process; the Harness Pod receives explicit scenario values below.
         for proxy_var in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy"):
             environment.pop(proxy_var, None)
-        cli, benchmark_root = await _prepare_benchmark_runtime(run.get("benchmark_source"))
+        cli, benchmark_root = await _prepare_benchmark_runtime(run.get("benchmark_runtime"))
         output = _results_root / run_id
         output.mkdir(parents=True, exist_ok=True)
         _install_helm_proxy_wrapper(output, environment, harness_environment)
@@ -2939,9 +2985,18 @@ async def create_run(request: EvaluateRunRequest) -> dict:
     try:
         if session_id:
             deployment_runtime_overrides(session_id)
+            benchmark_runtime = _cluster_benchmark_runtime(session_id)
+        else:
+            raise ValueError("benchmark requires an explicit active cluster session")
     except ValueError as error:
         raise HTTPException(status_code=409, detail=str(error)) from error
-    run = {"kind": "benchmark", "id": str(uuid4()), "status": "queued", "created_at": _now(), **request.model_dump(), "cluster_session_id": session_id}
+    run = {
+        "kind": "benchmark", "id": str(uuid4()), "status": "queued", "created_at": _now(),
+        **request.model_dump(), "cluster_session_id": session_id,
+        # The request's repository/revision is retained as user intent for
+        # compatibility, but execution always uses the cluster-owned checkout.
+        "benchmark_runtime": benchmark_runtime,
+    }
     _save(run)
     _tasks[run["id"]] = asyncio.create_task(_execute(run["id"]))
     return run
@@ -2951,6 +3006,7 @@ async def create_run(request: EvaluateRunRequest) -> dict:
 async def create_workflow_run(request: EvaluateWorkflowRequest) -> dict:
     try:
         deployment_runtime_overrides(request.cluster_session_id)
+        benchmark_runtime = _cluster_benchmark_runtime(request.cluster_session_id)
         content = {
             "model": {"name": request.model},
             "decode": {"replicaCount": request.replicas, "tensorParallelSize": request.tensor_parallel_size},
@@ -2969,6 +3025,7 @@ async def create_workflow_run(request: EvaluateWorkflowRequest) -> dict:
     workflow = {
         "kind": "workflow", "id": str(uuid4()), "status": "deploying", "created_at": _now(), "deployment_run_id": deployment.id,
         "model": request.model, "harness": request.harness, "workload": request.workload, "parallelism": request.parallelism,
+        "benchmark_runtime": benchmark_runtime,
     }
     _save(workflow)
     _workflow_tasks[workflow["id"]] = asyncio.create_task(_execute_workflow(workflow["id"]))
@@ -2979,6 +3036,8 @@ async def create_workflow_run(request: EvaluateWorkflowRequest) -> dict:
 async def create_evaluation(request: EvaluationCreateRequest) -> dict:
     try:
         deployment_runtime_overrides(request.cluster_session_id)
+        cluster_deployment_source(require_active_session(request.cluster_session_id))
+        benchmark_runtime = _cluster_benchmark_runtime(request.cluster_session_id)
         artifacts = {}
         for plan in request.benchmark_plans:
             artifact_id = plan.configuration_artifact_id
@@ -3002,6 +3061,7 @@ async def create_evaluation(request: EvaluationCreateRequest) -> dict:
         "status": "queued",
         "created_at": _now(),
         "cluster_session_id": request.cluster_session_id,
+        "benchmark_runtime": benchmark_runtime,
         "runtime": request.runtime.model_dump(mode="json"),
         "configuration_artifacts": {
             artifact_id: artifact.deployable_configuration.checksum

@@ -22,6 +22,7 @@ import asyncio
 import os
 import re
 import shutil
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -29,8 +30,6 @@ import yaml
 
 from llm_d_bench.common.hashing import stable_hash
 from llm_d_bench.deploy.providers.guide_adapter import GuideDefinition, GuideDeploymentArtifact, ValidationResult
-from llm_d_bench.deploy.providers.storage_mount import resolve_mount
-from llm_d_bench.utils.paths import prism_temp_root
 
 # Upstream sample calibration is used only during the short bootstrap interval
 # before the model is ready. Readiness always replaces it with a live measurement
@@ -61,7 +60,7 @@ class PrecisePrefixCacheRoutingAdapter:
         self._router_base_values = guide_root / "guides/recipes/router/base.values.yaml"
         self._router_values = guide_root / "guides/precise-prefix-cache-routing/router/precise-prefix-cache-routing.values.yaml"
         self._calibration_script = guide_root / "guides/recipes/router/calibration/calibrate.sh"
-        self._root = prism_temp_root("prism-precise-prefix-cache-routing")
+        self._root = Path(tempfile.gettempdir()) / "prism-precise-prefix-cache-routing"
         self._namespace_prefix = namespace_prefix
         self._timeout = timeout
         self._helm_path = helm_path
@@ -84,11 +83,6 @@ class PrecisePrefixCacheRoutingAdapter:
     def discover(self) -> GuideDefinition:
         return self._definition
 
-    def register_restored_namespace(self, namespace: str) -> None:
-        register = getattr(self._runner, "register_restored_namespace", None)
-        if callable(register):
-            register(namespace)
-
     def validate_inputs(self, definition, cluster_snapshot: dict[str, Any], overrides: dict[str, Any]) -> ValidationResult:
         try:
             self._parameters(overrides)
@@ -107,10 +101,6 @@ class PrecisePrefixCacheRoutingAdapter:
         if definition.guide_id != self._definition.guide_id:
             raise ValueError("adapter cannot render a different guide")
         parameters = self._parameters(overrides)
-        parameters["resolved_mount"] = await resolve_mount(
-            overrides.get("runtime") or {}, cluster_id=overrides.get("_cluster_id"),
-            namespace=overrides.get("_deployment_namespace"),
-        )
         digest = stable_hash(parameters)
         directory = self._root / digest
         if directory.exists():
@@ -296,7 +286,7 @@ class PrecisePrefixCacheRoutingAdapter:
         )
         await helm.communicate()
         status, stdout, stderr = await self._runner([
-            "kubectl", "delete", "namespace", execution["namespace"], "--ignore-not-found=true",
+            "kubectl", "delete", "namespace", execution["namespace"], "--wait=false", "--ignore-not-found=true",
         ])
         if artifact.manifest_ref:
             shutil.rmtree(Path(artifact.manifest_ref).parent, ignore_errors=True)
@@ -459,9 +449,7 @@ class PrecisePrefixCacheRoutingAdapter:
             item for item in deployment["spec"]["template"]["spec"]["containers"] if item["name"] == "modelserver"
         )
         args = list(container.get("args") or [])
-        resolved_mount = parameters.get("resolved_mount")
-        active_model_source = resolved_mount["model_source"] if resolved_mount else ("shared-path" if parameters["mount_path"] else None)
-        args[0] = "/model-cache" if active_model_source == "shared-path" else parameters["model"]
+        args[0] = "/model-cache" if parameters["mount_path"] else parameters["model"]
         for index, argument in enumerate(args):
             config_index = index + 1 if argument == "--kv-events-config" else index
             raw_config = (
@@ -503,15 +491,7 @@ class PrecisePrefixCacheRoutingAdapter:
         container["env"] = environment
         container["image"] = parameters["image"]
         claim["spec"]["spec"]["devices"]["requests"][0]["exactly"]["count"] = parameters["tensor_parallel_size"]
-        if resolved_mount is not None:
-            pod_spec = deployment["spec"]["template"]["spec"]
-            pod_spec.setdefault("volumes", []).append(
-                {"name": "model-cache", **resolved_mount["volume_source"]}
-            )
-            container.setdefault("volumeMounts", []).append(
-                {"name": "model-cache", "mountPath": resolved_mount["mount_path"], "readOnly": resolved_mount["read_only"]}
-            )
-        elif parameters["mount_path"]:
+        if parameters["mount_path"]:
             pod_spec = deployment["spec"]["template"]["spec"]
             pod_spec.setdefault("volumes", []).append(
                 {"name": "model-cache", "hostPath": {"path": parameters["mount_path"], "type": "DirectoryOrCreate"}}
